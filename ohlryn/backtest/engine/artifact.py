@@ -368,7 +368,7 @@ def _require_same_configuration(spec: BacktestSpec, engine: Backtester) -> None:
     for strategy_id in _stated_strategy_ids(spec):
         stated_cost = spec.cost_model_for(strategy_id)
         executed_cost = engine.executor.cost_model_for(strategy_id)
-        for component in ("commission", "slippage"):
+        for component in ("commission", "slippage", "effective_maker_commission"):
             stated_rate = getattr(stated_cost, component).rate
             executed_rate = getattr(executed_cost, component).rate
             if float(stated_rate) != float(executed_rate):

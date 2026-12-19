@@ -20,6 +20,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from ohlryn.application.live.config import MANUAL_OWNER
+from ohlryn.backtest.execution import resolve_take_profit_order
 from ohlryn.live import ExecutionEvent, ExecutionOrderRole, ExecutionStatus, OrderSide
 from ohlryn.models.trade import OrderType, Trade
 
@@ -241,6 +242,10 @@ class NotificationJournal:
                 else "익절"
                 if event.order_type is OrderType.TAKE_PROFIT_MARKET
                 or (
+                    event.order_type is OrderType.LIMIT
+                    and event.role is ExecutionOrderRole.PROTECTIVE
+                )
+                or (
                     trade.take_profit_request is not None
                     and trade.take_profit_request.tag is not None
                     and event.tag == trade.take_profit_request.tag
@@ -376,8 +381,20 @@ def protection_state(trade: Trade, orders) -> tuple[str, bool, dict]:
     ready = True
     for kind, label, level, order_type, decision in (
         ("stop_loss", "SL", trade.stop_loss, OrderType.STOP_MARKET, "vsl"),
-        ("take_profit", "TP", trade.take_profit, OrderType.TAKE_PROFIT_MARKET, "vtp"),
+        (
+            "take_profit",
+            "TP",
+            trade.take_profit,
+            resolve_take_profit_order(trade.take_profit_request.order_type, at_venue=True)
+            if trade.take_profit_request
+            else OrderType.TAKE_PROFIT_MARKET,
+            "vtp",
+        ),
     ):
+        # Include the previous target kind while a replacement is cancelling.
+        relevant = [
+            o for o in active if (o.order_type is OrderType.STOP_MARKET) == (kind == "stop_loss")
+        ]
         meta = trade.get_custom_data(f"live_notification_{kind}")
         evaluated = (
             isinstance(meta, dict)
@@ -386,8 +403,7 @@ def protection_state(trade: Trade, orders) -> tuple[str, bool, dict]:
         )
         placement = meta.get("placement") if isinstance(meta, dict) else None
         if evaluated and (level is None or level <= 0):
-            lingering = [o for o in active if o.order_type is order_type]
-            if not lingering:
+            if not relevant:
                 states[label] = {"ready": True, "level": None}
                 continue
         bits = []
@@ -399,11 +415,11 @@ def protection_state(trade: Trade, orders) -> tuple[str, bool, dict]:
             expected = meta.get("venue_price", level)
             amount = meta.get("venue_amount", trade.current_amount)
             owner = trade.get_custom_data(f"live_position_order_id:{decision}")
-            relevant = [o for o in active if o.order_type is order_type]
             candidates = [
                 o
                 for o in relevant
-                if o.client_order_id == owner
+                if o.order_type is order_type
+                and o.client_order_id == owner
                 and o.side is (OrderSide.SELL if trade.side.value == 1 else OrderSide.BUY)
                 and o.price is not None
                 and expected is not None
@@ -437,7 +453,7 @@ def protection_state(trade: Trade, orders) -> tuple[str, bool, dict]:
                 and venue
             )
         )
-        if (level is None or level <= 0) and any(o.order_type is order_type for o in active):
+        if (level is None or level <= 0) and relevant:
             item_ready = False
         ready = ready and bool(item_ready)
         states[label] = {

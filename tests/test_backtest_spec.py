@@ -182,6 +182,7 @@ def test_each_strategy_may_override_the_run_cost_model() -> None:
 
     profile = _profile_without_instruments()
     expensive = {
+        "maker_commission": 0.001,
         "commission": {"enabled": True, "model": "proportional", "rate": 0.002},
         "slippage": {"enabled": True, "model": "proportional", "rate": 0.003},
         "funding": {"enabled": True},
@@ -199,6 +200,7 @@ def test_each_strategy_may_override_the_run_cost_model() -> None:
 
     assert spec.cost_model_for("cheap") is spec.cost_model
     assert spec.cost_model_for("expensive").commission.rate == 0.002
+    assert spec.cost_model_for("expensive").effective_maker_commission.rate == 0.001
     assert spec.cost_model_for("expensive").slippage.rate == 0.003
     assert spec.cost_model_for("expensive").funding.enabled is True
 

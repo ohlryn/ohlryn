@@ -325,25 +325,27 @@ class CostModelSpec:
     commission: CostComponentSpec
     slippage: CostComponentSpec
     funding: FundingCostSpec
+    maker_commission: CostComponentSpec | None = None
 
     def __post_init__(self) -> None:
-        for field_name in ("commission", "slippage"):
-            if not isinstance(getattr(self, field_name), CostComponentSpec):
+        for field_name in ("commission", "slippage", "maker_commission"):
+            component = getattr(self, field_name)
+            if field_name == "maker_commission" and component is None:
+                continue
+            if not isinstance(component, CostComponentSpec):
                 raise SpecValidationError(f"cost_model {field_name} must be a cost component")
+            if component.enabled and component.model != "proportional":
+                raise SpecValidationError(
+                    f"enabled cost_model {field_name} model must be proportional"
+                )
         if not isinstance(self.funding, FundingCostSpec):
             raise SpecValidationError("cost_model funding must be a funding cost component")
-        expected_models = {
-            "commission": "proportional",
-            "slippage": "proportional",
-        }
-        for field_name, expected_model in expected_models.items():
-            component = getattr(self, field_name)
-            if component.enabled and component.model != expected_model:
-                raise SpecValidationError(
-                    f"enabled cost_model {field_name} model must be {expected_model}"
-                )
         if self.slippage.rate < 0:
             raise SpecValidationError("cost_model slippage rate must not be negative")
+
+    @property
+    def effective_maker_commission(self) -> CostComponentSpec:
+        return self.maker_commission or self.commission
 
 
 class CalendarKind(StrEnum):
@@ -961,9 +963,15 @@ def _coerce_cost_model(value: object, label: str) -> CostModelSpec:
         mapping,
         label,
         required={"commission", "slippage", "funding"},
+        optional={"maker_commission"},
     )
     return CostModelSpec(
         commission=_coerce_cost_component(mapping["commission"], "cost_model commission"),
+        maker_commission=_coerce_cost_component(
+            mapping["maker_commission"], "cost_model maker_commission"
+        )
+        if "maker_commission" in mapping
+        else None,
         slippage=_coerce_cost_component(mapping["slippage"], "cost_model slippage"),
         funding=_coerce_funding_cost(mapping["funding"], "cost_model funding"),
     )
@@ -1373,6 +1381,11 @@ def _to_plain(value: object) -> object:
     if isinstance(value, CostModelSpec):
         return {
             "commission": _to_plain(value.commission),
+            **(
+                {"maker_commission": _to_plain(value.maker_commission)}
+                if value.maker_commission is not None
+                else {}
+            ),
             "slippage": _to_plain(value.slippage),
             "funding": _to_plain(value.funding),
         }

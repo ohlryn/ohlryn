@@ -149,6 +149,40 @@ async def calculate_indicators(self, pair, dataframe):
 
 [콜백별 인자·반환 타입·오류 조건](../strategy-contract.md)
 
+## 지정가로 익절하기
+
+전략의 `live.take_profit`을 `"venue"`로 설정하고 `custom_take_profit`에서
+`OrderType.LIMIT`을 반환하세요. 아래 예시는 진입할 때 보유량의 절반을
+진입가보다 5% 유리한 가격에 미리 걸어 둡니다. 전량을 익절하려면 `percent`를 생략합니다.
+
+```python
+from ohlryn.models.trade import OrderType, StopLossTakeProfitContext, TakeProfitRequest
+
+async def custom_take_profit(self, current_time, trade, current_rate, side, context):
+    if context is StopLossTakeProfitContext.INITIAL_ENTRY:
+        return TakeProfitRequest(
+            price=trade.entry_price * (1 + 0.05 * side.value),
+            percent=0.5,
+            order_type=OrderType.LIMIT,
+        )
+    return None
+```
+
+| 전략 응답 | `local` | `venue` |
+|---|---|---|
+| 가격 또는 기본 `MARKET` 요청 | 엔진이 목표가 도달 시 시장가 청산 | 거래소 조건부 시장가 익절 |
+| `LIMIT` 요청 | 지원하지 않음 | 거래소에 청산 지정가 등록 |
+
+실제 적용 위치가 로컬이면 지정가 요청은 오류가 됩니다. 일반 청산 신호가 발생한 뒤
+어떻게 주문할지는 `get_exit_order`가 정합니다. 수동 보유분은 [운영자 가이드](operator-controls.md)를 참고하세요.
+
+Python 백테스트는 지정가에 닿으면 그 가격에, 더 유리한 가격으로 봉이 열리면
+시가에 체결합니다. 지정가 체결에는 슬리피지를 더하지 않습니다. 대기한 익절 주문에는
+선택 사항인 `cost_model.maker_commission`을 적용합니다. 예를 들어 0.02%는
+`0.0002`입니다. 이 값이 없거나 새 주문이 즉시 체결되면 `commission`을 적용합니다.
+봉 데이터는 실제 호가 순서나 부분 체결을 재현하지 않습니다. Rust 백테스트는
+이 수수료 옵션을 지원하지 않습니다.
+
 ## 가격이 닿는 순간 진입하기
 
 신호 행은 그 봉이 마감될 때 읽히고, 기본 진입은 그 즉시 시장가로 이루어집니다.

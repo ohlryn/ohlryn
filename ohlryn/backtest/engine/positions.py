@@ -14,7 +14,12 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 
-from ohlryn.backtest.accounting import CostEvent, calculate_fill_cost, calculate_funding_cost
+from ohlryn.backtest.accounting import (
+    CostEvent,
+    FillStyle,
+    calculate_fill_cost,
+    calculate_funding_cost,
+)
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.backtest.engine.numbers import EventSequence, exact_number
 from ohlryn.backtest.fx import FxRateBook
@@ -428,7 +433,9 @@ class PositionManager:
         logger.info("%s: %s ledger rejected entry: insufficient free margin", timestamp, pair)
         return None
 
-    def _ledger_close(self, key: object, price: float, timestamp: datetime) -> None:
+    def _ledger_close(
+        self, key: object, price: float, timestamp: datetime, fill_style: FillStyle
+    ) -> None:
         position_id = self._ledger_ids.pop(key, None)
         if position_id is None:
             logger.info(
@@ -437,6 +444,7 @@ class PositionManager:
             return
         moment = _as_utc(timestamp)
         fill, _trade = self._ledger.close_position(
+            fill_style=fill_style,
             position_id=position_id,
             reference_price=exact_number(price),
             timestamp=moment,
@@ -469,21 +477,22 @@ class PositionManager:
         return None
 
     def _ledger_reduce(
-        self, key: object, amount: float, price: float, timestamp: datetime
+        self, key: object, amount: float, price: float, timestamp: datetime, fill_style: FillStyle
     ) -> float | None:
         """Reduce in the ledger, answering the quantity or None if refused."""
         moment = _as_utc(timestamp)
         try:
-            self._ledger_reduce_call(key, amount, price, moment)
+            self._ledger_reduce_call(key, amount, price, moment, fill_style)
         except SpecValidationError as exc:
             logger.info("%s: %s ledger rejected reduce: %s", timestamp, key, exc)
             return None
         return amount
 
     def _ledger_reduce_call(
-        self, key: object, amount: float, price: float, moment: datetime
+        self, key: object, amount: float, price: float, moment: datetime, fill_style: FillStyle
     ) -> None:
         fill = self._ledger.reduce_position(
+            fill_style=fill_style,
             position_id=self._ledger_ids[key],
             quantity=exact_number(amount),
             reference_price=exact_number(price),
@@ -545,7 +554,11 @@ class PositionManager:
         return self._ohlryn_cost_model
 
     def _apply_slippage(
-        self, price: float, side: PositionSide, strategy_id: str | None = None
+        self,
+        price: float,
+        side: PositionSide,
+        strategy_id: str | None = None,
+        fill_style: FillStyle = FillStyle.MARKET,
     ) -> float:
         """Resolve the execution price through the canonical fill arithmetic.
 
@@ -559,11 +572,17 @@ class PositionManager:
             multiplier=1,
             side=side,
             effect=PositionEffect.OPEN,
+            fill_style=fill_style,
         ).execution_price
 
-    def _calculate_fees(self, position_value: float, strategy_id: str | None = None) -> float:
+    def _calculate_fees(
+        self,
+        position_value: float,
+        strategy_id: str | None = None,
+        fill_style: FillStyle = FillStyle.MARKET,
+    ) -> float:
         model = self.cost_model_for(strategy_id)
-        return position_value * (model.commission.rate if model.commission.enabled else 0)
+        return position_value * fill_style.commission_rate(model)
 
     def get_capital(
         self, strategy_id: str | None = None, *, include_unrealized: bool = False
@@ -678,6 +697,7 @@ class PositionManager:
         current_time: datetime,
         tag: str | None = None,
         strategy_id: str | None = None,
+        fill_style: FillStyle = FillStyle.MARKET,
     ) -> Trade | None:
         """Close the open position on a pair.
 
@@ -691,13 +711,28 @@ class PositionManager:
         if trade is None:
             return None
 
+        await self._fill_close(trade, price, current_time, tag, fill_style)
+        del self.current_trades[pair]
+        return trade
+
+    async def _fill_close(
+        self,
+        trade: Trade,
+        price: float,
+        current_time: datetime,
+        tag: str | None,
+        fill_style: FillStyle,
+    ) -> None:
         execution_price = self._apply_slippage(
-            price, PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG
+            price,
+            PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG,
+            trade.strategy_id,
+            fill_style=fill_style,
         )
 
         # Fees are charged on what remains of the position.
         position_value = execution_price * trade.current_amount * trade.multiplier
-        exit_fees = self._calculate_fees(position_value)
+        exit_fees = self._calculate_fees(position_value, trade.strategy_id, fill_style)
         exit_slippage = (
             abs(execution_price - price) / price * trade.current_stake_amount * trade.leverage
         )
@@ -707,7 +742,7 @@ class PositionManager:
             order_id=order_id,
             client_order_id=order_id,
             timestamp=current_time,
-            order_type=OrderType.MARKET,
+            order_type=fill_style.order_type,
             position_effect=PositionEffect.CLOSE,
             symbol=trade.pair,
             side=PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG,
@@ -722,12 +757,9 @@ class PositionManager:
         trade.add_order(exit_order)
 
         # Realized profit and fees settle in the ledger.
-        self._ledger_close(pair, price, current_time)
+        self._ledger_close(self._trade_key(trade), price, current_time, fill_style)
 
         await self.repository.save_trade(trade)
-
-        del self.current_trades[pair]
-        return trade
 
     def add_initial_equity(self, timestamp: datetime) -> float:
         """Seed the equity curve with the opening balance."""
@@ -812,6 +844,7 @@ class PositionManager:
         price: float,
         timestamp: datetime,
         tag: str | None = None,
+        fill_style: FillStyle = FillStyle.MARKET,
     ) -> Order | None:
         """Increase or reduce an open position by a stake amount.
 
@@ -844,7 +877,9 @@ class PositionManager:
 
             return await self._increase_position(trade, stake_amount, price, timestamp, tag)
         elif stake_amount < 0:
-            return await self._decrease_position(trade, abs(stake_amount), price, timestamp, tag)
+            return await self._decrease_position(
+                trade, abs(stake_amount), price, timestamp, tag, fill_style=fill_style
+            )
         else:
             return None
 
@@ -928,6 +963,7 @@ class PositionManager:
         timestamp: datetime,
         tag: str | None = None,
         quantity: float | None = None,
+        fill_style: FillStyle = FillStyle.MARKET,
     ) -> Order | None:
         """Reduce an open position, promoting an oversized reduce to a full close.
 
@@ -940,6 +976,7 @@ class PositionManager:
             price,
             PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG,
             trade.strategy_id,
+            fill_style=fill_style,
         )
 
         requested_amount = (
@@ -962,7 +999,7 @@ class PositionManager:
         # at the entry average. Only quantity determines whether this is a close.
         if requested_amount >= trade.current_amount:
             closed_trade = await self.close_position(
-                trade.pair, price, timestamp, strategy_id=trade.strategy_id
+                trade.pair, price, timestamp, strategy_id=trade.strategy_id, fill_style=fill_style
             )
             if closed_trade is None:
                 raise ValueError("Failed to close position")
@@ -972,7 +1009,7 @@ class PositionManager:
 
         amount = requested_amount
         position_value = execution_price * amount * trade.multiplier
-        fees = self._calculate_fees(position_value, trade.strategy_id)
+        fees = self._calculate_fees(position_value, trade.strategy_id, fill_style=fill_style)
         slippage = abs(execution_price - price) / price * stake_amount * trade.leverage
 
         order_id = str(next(self._order_id_counter))
@@ -980,7 +1017,7 @@ class PositionManager:
             order_id=order_id,
             client_order_id=order_id,
             timestamp=timestamp,
-            order_type=OrderType.MARKET,
+            order_type=fill_style.order_type,
             position_effect=PositionEffect.REDUCE,
             symbol=trade.pair,
             side=PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG,
@@ -994,7 +1031,10 @@ class PositionManager:
         )
 
         # The ledger fills first: if it refuses, the mirror is left untouched.
-        if self._ledger_reduce(self._trade_key(trade), order.amount, price, timestamp) is None:
+        if (
+            self._ledger_reduce(self._trade_key(trade), order.amount, price, timestamp, fill_style)
+            is None
+        ):
             return None
 
         previous = trade.current_amount
@@ -1410,6 +1450,7 @@ class EnsemblePositionManager(PositionManager):
         current_time: datetime,
         tag: str | None = None,
         strategy_id: str | None = None,
+        fill_style: FillStyle = FillStyle.MARKET,
     ) -> Trade | None:
         """Close one strategy's position on a pair."""
         sid = strategy_id
@@ -1420,37 +1461,7 @@ class EnsemblePositionManager(PositionManager):
         if trade is None:
             return None
 
-        execution_price = self._apply_slippage(
-            price,
-            PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG,
-            sid,
-        )
-        position_value = execution_price * trade.current_amount * trade.multiplier
-        exit_fees = self._calculate_fees(position_value, sid)
-        exit_slippage = (
-            abs(execution_price - price) / price * trade.current_stake_amount * trade.leverage
-        )
-
-        order_id = str(next(self._order_id_counter))
-        exit_order = Order(
-            order_id=order_id,
-            client_order_id=order_id,
-            timestamp=current_time,
-            order_type=OrderType.MARKET,
-            position_effect=PositionEffect.CLOSE,
-            symbol=trade.pair,
-            side=PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG,
-            price=price,
-            avg_price=execution_price,
-            amount=trade.current_amount,
-            stake_amount=trade.current_stake_amount,
-            fees=exit_fees,
-            slippage=exit_slippage,
-            tag=tag,
-        )
-        trade.add_order(exit_order)
-        self._ledger_close(key, price, current_time)
-        await self.repository.save_trade(trade)
+        await self._fill_close(trade, price, current_time, tag, fill_style)
         del self.current_trades[key]
         return trade
 
@@ -1464,6 +1475,7 @@ class EnsemblePositionManager(PositionManager):
         strategy_id: str | None = None,
         target_budget: float | None = None,
         quantity: float | None = None,
+        fill_style: FillStyle = FillStyle.MARKET,
     ) -> Order | None:
         """Increase or reduce one strategy's position on a pair."""
         sid = strategy_id
@@ -1479,7 +1491,7 @@ class EnsemblePositionManager(PositionManager):
             )
             value = (
                 quantity
-                * self._apply_slippage(price, order_side, sid)
+                * self._apply_slippage(price, order_side, sid, fill_style)
                 * trade.multiplier
                 * self._account_rate(pair, timestamp)
                 / trade.leverage
@@ -1514,7 +1526,13 @@ class EnsemblePositionManager(PositionManager):
             )
         elif stake_amount < 0:
             return await self._decrease_position(
-                trade, abs(stake_amount), price, timestamp, tag, quantity=quantity
+                trade,
+                abs(stake_amount),
+                price,
+                timestamp,
+                tag,
+                fill_style=fill_style,
+                quantity=quantity,
             )
         return None
 

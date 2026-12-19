@@ -100,6 +100,7 @@ def test_a_strategys_own_cost_model_is_the_one_its_backtest_charged(tmp_path: Pa
     document = _paper_document()
     document["strategies"][0]["cost_model"] = {
         "commission": 0.0004,
+        "maker_commission": 0.0002,
         "slippage": 0.0001,
         "funding": False,
     }
@@ -107,6 +108,7 @@ def test_a_strategys_own_cost_model_is_the_one_its_backtest_charged(tmp_path: Pa
     paper = load_live_run_config(write_bot(tmp_path, document)).venue.paper
 
     assert paper is not None
+    assert paper.maker_fee == 0.0002
     assert paper.taker_fee == 0.0004
     assert paper.slippage_bps == pytest.approx(1.0)
 

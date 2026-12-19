@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 
 from ohlryn.backtest._validation import SpecValidationError
+from ohlryn.backtest.accounting import FillStyle
 from ohlryn.backtest.engine.candle_cache import AFTER_CLOSE, CandleCache, build_candle_cache
 from ohlryn.backtest.engine.data import (
     HistoricalDataSource,
@@ -42,6 +43,7 @@ from ohlryn.backtest.execution import (
     resolve_short_entry_target_fill_price,
     resolve_stop_loss_fill_price,
     resolve_take_profit_fill_price,
+    resolve_take_profit_order,
 )
 from ohlryn.backtest.fx import FxRateBook
 from ohlryn.backtest.risk import resolve_isolated_liquidation_price
@@ -60,6 +62,7 @@ from ohlryn.models.trade import (
     EntryCandidate,
     EntryTargetContext,
     OrderSpec,
+    OrderType,
     PositionSide,
     StopLossTakeProfitContext,
     TakeProfitRequest,
@@ -966,7 +969,11 @@ class Backtester:
                 context=StopLossTakeProfitContext.INITIAL_ENTRY,
             )
             if custom_take_profit:
-                trade.take_profit_request = TakeProfitRequest.from_result(custom_take_profit)
+                request = TakeProfitRequest.from_result(custom_take_profit)
+                resolve_take_profit_order(
+                    request.order_type, at_venue=not self._watched_target[(pair, strategy_id)]
+                )
+                trade.take_profit_request = request
         return trade
 
     async def close_position(
@@ -976,9 +983,11 @@ class Backtester:
         current_time: datetime,
         strategy_id: str | None = None,
         tag: str | None = None,
+        fill_style: FillStyle = FillStyle.MARKET,
     ) -> Trade | None:
         strategy_id = self._resolve_strategy_id(pair, strategy_id)
         trade = await self.executor.close_position(
+            fill_style=fill_style,
             pair=pair,
             price=price,
             current_time=current_time,
@@ -1017,6 +1026,15 @@ class Backtester:
         request = position.take_profit_request
         if request is None:
             return True
+        fill_style = FillStyle.MARKET
+        if request.order_type is OrderType.LIMIT:
+            resolve_take_profit_order(
+                request.order_type, at_venue=not self._watched_target[(position.pair, strategy_id)]
+            )
+            # The prior session reached a resting limit. At the next accounting
+            # point use its limit, never a later open through that limit.
+            open_price = request.price
+            fill_style = FillStyle.RESTING_LIMIT
         quantity = position.current_amount
         if request.percent is not None:
             quantity *= request.percent
@@ -1030,6 +1048,7 @@ class Backtester:
                 current_time=current_time,
                 strategy_id=strategy_id,
                 tag=tag,
+                fill_style=fill_style,
             )
             if closed is not None:
                 closed.set_custom_data("protection_observed_at", pending["observed_at"])
@@ -1042,6 +1061,7 @@ class Backtester:
                 strategy_id=strategy_id,
                 quantity=quantity,
                 tag=tag,
+                fill_style=fill_style,
             )
             position.take_profit_request = None
             position.set_custom_data("protection_observed_at", pending["observed_at"])
@@ -1144,18 +1164,38 @@ class Backtester:
             else:
                 tp_req = TakeProfitRequest.from_result(tp_res)
 
-            # The canonical resolver owns trigger and gap fill semantics.
-            close_price = (
-                resolve_take_profit_fill_price(
+            fill_style = FillStyle.MARKET
+            close_price = None
+            if tp_req.order_type is OrderType.LIMIT and tp_req.price > 0:
+                resolve_take_profit_order(
+                    tp_req.order_type,
+                    at_venue=not self._watched_target[(current_position.pair, strategy_id)],
+                )
+                close_price = resolve_limit_order_fill_price(
+                    buying=current_position.side is PositionSide.SHORT,
+                    limit_price=exact_number(tp_req.price),
+                    open_price=exact_number(target_price),
+                    low_price=exact_number(low_price),
+                    high_price=exact_number(high_price),
+                )
+                # A carried limit is already on the book even if the market
+                # gaps through it. Only a newly marketable limit crosses.
+                carried = (
+                    current_position.entry_date < current_time
+                    and current_position.take_profit_request == tp_req
+                )
+                crosses = (target_price - tp_req.price) * current_position.side.value >= 0
+                fill_style = (
+                    FillStyle.CROSSING_LIMIT if crosses and not carried else FillStyle.RESTING_LIMIT
+                )
+            elif tp_req.price > 0:
+                close_price = resolve_take_profit_fill_price(
                     side=current_position.side,
                     trigger_price=exact_number(tp_req.price),
                     open_price=exact_number(target_price),
                     low_price=exact_number(low_price),
                     high_price=exact_number(high_price),
                 )
-                if tp_req.price > 0
-                else None
-            )
 
             if close_price is None:
                 current_position.take_profit_request = tp_req
@@ -1189,6 +1229,7 @@ class Backtester:
                     current_time=current_time,
                     strategy_id=strategy_id,
                     tag=tag,
+                    fill_style=fill_style,
                 )
                 return True  # The position is no longer open, so the loop ends.
             else:
@@ -1198,6 +1239,7 @@ class Backtester:
                     price=close_price,
                     timestamp=current_time,
                     tag=tag,
+                    fill_style=fill_style,
                     strategy_id=strategy_id,
                 )
                 if order is None:
@@ -1245,6 +1287,11 @@ class Backtester:
                     current_position.take_profit_request = TakeProfitRequest.from_result(
                         custom_take_profit
                     )
+
+                # A new resting order cannot reuse the range that filled
+                # the previous limit. Wait for the next market candle.
+                if tp_req.order_type is OrderType.LIMIT:
+                    break
 
         return executed_any
 

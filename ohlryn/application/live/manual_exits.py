@@ -44,6 +44,7 @@ from typing import Any, Literal, Protocol
 
 from ohlryn.application.live.config import MANUAL_OWNER
 from ohlryn.application.live.position_ledger import NET_TOLERANCE, LivePositionLedger
+from ohlryn.backtest.execution import resolve_take_profit_order
 from ohlryn.live import (
     ExchangeOrder,
     ExchangePositionSide,
@@ -779,9 +780,7 @@ class ManualExits:
     ) -> OrderIntent:
         side = OrderSide.SELL if holding.side is PositionSide.LONG else OrderSide.BUY
         order_type = (
-            OrderType.LIMIT
-            if level.kind == "limit"
-            else OrderType.TAKE_PROFIT_MARKET
+            resolve_take_profit_order(OrderType(level.kind.upper()), at_venue=True)
             if level.role == "tp"
             else OrderType.STOP_MARKET
         )

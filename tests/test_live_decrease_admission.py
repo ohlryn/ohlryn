@@ -85,7 +85,10 @@ async def test_cancel_pending_never_submits_a_signed_decrease(tmp_path) -> None:
     store.close()
 
 
-async def test_both_stop_and_take_profit_must_be_terminal_before_resume(tmp_path) -> None:
+@pytest.mark.parametrize("target_type", [OrderType.TAKE_PROFIT_MARKET, OrderType.LIMIT])
+async def test_both_stop_and_take_profit_must_be_terminal_before_resume(
+    tmp_path, target_type
+) -> None:
     store, _ledger, venue, _repository, coordinator, admission, close = await admission_setup(
         tmp_path
     )
@@ -93,7 +96,7 @@ async def test_both_stop_and_take_profit_must_be_terminal_before_resume(tmp_path
         client_order_id="take-profit",
         symbol=PAIR,
         side=OrderSide.SELL,
-        order_type=OrderType.TAKE_PROFIT_MARKET,
+        order_type=target_type,
         amount=1.0,
         price=110.0,
         reduce_only=True,
@@ -115,7 +118,7 @@ async def test_both_stop_and_take_profit_must_be_terminal_before_resume(tmp_path
         venue_order(
             client_order_id="take-profit",
             order_id="venue-2",
-            order_type=OrderType.TAKE_PROFIT_MARKET,
+            order_type=target_type,
             status=OrderStatus.CANCELED,
             executed=0.0,
         )
