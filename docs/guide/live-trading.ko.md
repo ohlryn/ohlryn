@@ -168,6 +168,18 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
 }
 ```
 
+**한 봇의 정산 통화**는 `account.settlement_currency`로 정합니다. Binance와
+Bybit 무기한 선물에서 USDC로 운용하려면 이 값을 `"USDC"`로 두고
+`instruments`에 `"BTC/USDC:USDC"`처럼 같은 통화의 종목을 적습니다.
+거래소에서 종목을 자동으로 고르는 전략은 `live.instrument_universe.quote`도
+`"USDC"`로 맞춥니다. 주문 크기는 선택한 통화의 지갑 잔고에 전략별
+`capital_weight`를 적용해 계산합니다. 다른 통화의 잔고를 합산하지 않습니다.
+
+같은 전략을 USDT와 USDC로 동시에 실행하려면 정산 통화별로 봇을 하나씩
+만들고 별도 계좌나 서브계좌의 인증 정보와 서로 다른 `runtime.directory`를
+사용하세요. 모의 거래도 통화별로 별도 디렉터리에서 시작하세요.
+설정값을 바꿔도 기존 모의 잔고가 환전되거나 거래소의 담보 설정이 바뀌지 않습니다.
+
 | 필드 | 무엇을 서술하는가 |
 |---|---|
 | `workspace.path` | 전략과 plugin을 푸는 동안 import 경로에 얹히는 디렉터리. 실행이 코드를 설정 옆에 둘 수 있게 한다 |

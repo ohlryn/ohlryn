@@ -104,6 +104,7 @@ class InstrumentUniverse:
             entry
             for entry in snapshot.entries
             if entry.quote == self.quote
+            and entry.settlement_currency in (None, self.quote)
             and entry.contract == self.contract
             and entry.status == self.status
             and entry.asset_class in self.asset_classes

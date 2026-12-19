@@ -288,6 +288,43 @@ def _demo_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
 # ---- assembling a run --------------------------------------------------------
 
 
+@pytest.mark.parametrize(("exchange", "wire"), [("binance", "BTCUSDC"), ("bybit", "BTCPERP")])
+def test_one_strategy_can_run_on_two_separate_wallets(tmp_path, exchange, wire):
+    venues = []
+    for currency in ("USDC", "USDT"):
+        pair = f"BTC/{currency}:{currency}"
+        path = write_paper_bot(tmp_path / currency, strategy={"instruments": [pair]})
+        document = json.loads(path.read_text())
+        document["account"]["settlement_currency"] = currency
+        document["venue"]["exchange"] = exchange
+        document["venue"].pop("connector")
+        path.write_text(json.dumps(document))
+
+        composition = compose_live_run(load_live_run_config(path))
+        venues.append(composition.venue)
+        assert composition.venue.clean_symbol(pair) == (wire if currency == "USDC" else "BTCUSDT")
+    assert [venue.balance_currency for venue in venues] == ["USDC", "USDT"]
+
+
+@pytest.mark.parametrize("mismatch", ["instruments", "instrument_universe"])
+def test_one_bot_cannot_trade_another_wallet(tmp_path, mismatch):
+    document = _paper_document()
+    document["venue"].pop("connector")
+    strategy = document["strategies"][0]
+    if mismatch == "instruments":
+        strategy["instruments"].append("ETH/USDC:USDC")
+    else:
+        strategy["live"]["instrument_universe"] = {
+            "source": "exchange",
+            "contract": "perpetual",
+            "quote": "USDC",
+            "status": "trading",
+            "refresh_interval_seconds": 300,
+        }
+    with pytest.raises(LiveConfigError, match="account.settlement_currency"):
+        compose_live_run(load_live_run_config(write_bot(tmp_path, document)))
+
+
 def test_a_paper_run_assembles_without_a_key_and_names_its_book(tmp_path: Path) -> None:
     config = load_live_run_config(write_paper_bot(tmp_path))
 
