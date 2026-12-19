@@ -1,8 +1,6 @@
 """Cancellation stops retries, archive workers and publication without losing cleanup."""
 
 import os
-import select
-import signal
 import subprocess
 import sys
 import textwrap
@@ -138,6 +136,9 @@ def test_sigint_stops_queued_jobs_and_retry_wait_and_closes_client(tmp_path):
         textwrap.dedent("""
         import signal
         import sys
+        from concurrent.futures import _base
+        from threading import Event
+
         import httpx
 
         # A shell that starts a job in the background starts it with SIGINT
@@ -145,51 +146,68 @@ def test_sigint_stops_queued_jobs_and_retry_wait_and_closes_client(tmp_path):
         # a program that has the default handler, so that is what it gets here.
         signal.signal(signal.SIGINT, signal.default_int_handler)
         import ohlryn.acquisition as acquisition
+        from ohlryn.acquisition import transfer
         from ohlryn.acquisition.transfer import TransferPolicy, fetch
         from ohlryn.cli import main
 
-        def download(pair, timeframe, **kwargs):
-            print("fixture request", flush=True)
-            with httpx.Client(transport=httpx.MockTransport(
-                lambda r: httpx.Response(429, headers={"Retry-After": "60"})
-            )) as client:
+        retry_started, retry_released = Event(), Event()
+        real_pause = transfer.pause
+        acquire_futures = _base._AcquireFutures.__enter__
+
+        def pause(seconds, sleep):
+            retry_started.set()
+            retry_released.wait()
+            real_pause(seconds, sleep)
+
+        def acquire_and_interrupt(self):
+            first_wait = not retry_released.is_set()
+            if first_wait:
+                retry_started.wait()
+            acquire_futures(self)
+            if first_wait:
                 try:
-                    fetch(client, "https://fixture.invalid", policy=TransferPolicy())
+                    # wait() still owns the future condition here, before its
+                    # with statement can arrange to release the lock.
+                    signal.raise_signal(signal.SIGINT)
+                    print("fixture signal returned", flush=True)
                 finally:
-                    client.close()
-                    print("fixture client closed", flush=True)
+                    retry_released.set()
+
+        def respond(request):
+            print("fixture request", flush=True)
+            return httpx.Response(429, headers={"Retry-After": "60"})
+
+        def download(pair, timeframe, **kwargs):
+            client = httpx.Client(transport=httpx.MockTransport(respond))
+            try:
+                with client:
+                    fetch(client, "https://fixture.invalid", policy=TransferPolicy())
+            finally:
+                assert client.is_closed
+                print("fixture client closed", flush=True)
+
+        transfer.pause = pause
+        _base._AcquireFutures.__enter__ = acquire_and_interrupt
         acquisition.download_binance_candles = download
         code = main(["download", "--jobs", "1", "--pair", "BTC/USDT", "ETH/USDT",
                      "--timeframe", "1h", "--start", "2025-03-01",
                      "--end", "2025-03-03", "--no-instrument-metadata"])
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
         sys.exit(code)
     """)
     )
-    process = subprocess.Popen(
+    process = subprocess.run(
         [sys.executable, str(probe)],
         cwd=tmp_path,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         env=os.environ | {"PYTHONPATH": str(repository)},
+        timeout=8,
     )
-    observed = b""
-    try:
-        deadline = time.monotonic() + 8
-        while b": retry" not in observed:
-            assert time.monotonic() < deadline, observed
-            if select.select([process.stdout], [], [], 0.1)[0]:
-                observed += os.read(process.stdout.fileno(), 65536)
-        started = time.monotonic()
-        process.send_signal(signal.SIGINT)
-        remaining, _ = process.communicate(timeout=3)
-        observed += remaining
-        assert process.returncode == 130, observed
-        assert time.monotonic() - started < 3
-        assert observed.count(b"fixture request") == 1
-        assert b"fixture client closed" in observed
-        assert b"cancelled=2" in observed
-        assert observed.count(b"download summary:") == 1
-    finally:
-        if process.poll() is None:
-            process.kill()
-        process.wait(timeout=5)
+    observed = process.stdout
+    assert process.returncode == 130, observed
+    assert observed.count(b"fixture request") == 1
+    assert b"fixture signal returned" in observed
+    assert b"fixture client closed" in observed
+    assert b"cancelled=2" in observed
+    assert observed.count(b"download summary:") == 1
