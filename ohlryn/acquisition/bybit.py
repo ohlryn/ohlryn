@@ -60,6 +60,7 @@ from ohlryn.acquisition.series import (
 from ohlryn.acquisition.store import CANDLE_COLUMNS, canonical_candle_frame, empty_candle_frame
 from ohlryn.acquisition.transfer import RequestBudget, TransferPolicy, fetch, open_client
 from ohlryn.data import parse_timeframe
+from ohlryn.linear_perpetuals import SETTLEMENT_CURRENCIES, bybit_symbol
 
 BYBIT_VENUE: Final = "bybit"
 KLINE_URL: Final = "https://api.bybit.com/v5/market/kline"
@@ -76,7 +77,6 @@ BYBIT_BUDGET: Final = RequestBudget(300, 5.0)
 MAX_CANDLES_PER_REQUEST: Final = 1000
 MAX_FUNDING_PER_REQUEST: Final = 200
 
-_SETTLE_CURRENCIES: Final = frozenset({"USDT", "USDC"})
 
 # Bybit spells intervals as whole minutes, plus letters for the long ones. It
 # publishes no 8h or 3d candle, so those timeframes are refused rather than
@@ -119,7 +119,7 @@ def category_for_pair(pair: str) -> BybitCategory:
     if ":" not in pair:
         return BybitCategory.SPOT
     settle = pair.rsplit(":", 1)[1].upper()
-    if settle in _SETTLE_CURRENCIES:
+    if settle in SETTLEMENT_CURRENCIES:
         return BybitCategory.LINEAR
     raise AcquisitionError(
         f"{pair} settles in {settle}; only spot and linear (USDT/USDC) pairs are supported"
@@ -129,7 +129,7 @@ def category_for_pair(pair: str) -> BybitCategory:
 def symbol_for_pair(pair: str) -> str:
     """``BTC/USDT:USDT`` -> ``BTCUSDT``."""
 
-    return pair.rsplit(":", 1)[0].replace("/", "").upper()
+    return bybit_symbol(pair.upper())
 
 
 def bybit_interval(timeframe: str) -> str:

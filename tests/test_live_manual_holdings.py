@@ -733,6 +733,7 @@ async def _anywhere_setup(tmp_path):
     app._trade_store = store
     app._leverage_admission = LeverageAdmission(leverage_venue, None, control.strategies, symbols)
     margin = AsyncMock()
+    app._composition.venue.balance_currency = "USDT"
     app._composition.venue.get_instrument_catalog = lambda: _catalog(
         (PAIR, "BTCUSDT", "trading"),
         (_ETH, "ETHUSDT", "trading"),
@@ -821,6 +822,17 @@ async def test_a_limit_order_on_an_instrument_no_strategy_trades_binds_it_and_re
         )
         await execute_accepted(control, context)
         assert inbox.get("eth-cancel")["status"] == "completed"
+    finally:
+        store.close()
+
+
+async def test_manual_search_uses_the_usdc_wallet_even_before_strategy_selection(tmp_path):
+    store, _, _, _, _, _, _, app, _, _ = await _anywhere_setup(tmp_path)
+    try:
+        app._composition.strategies = ()
+        app._composition.venue.balance_currency = "USDC"
+        rows = await app.manual_market().search("", 10)
+        assert [row["instrument_id"] for row in rows] == ["ETH/USDC:USDC"]
     finally:
         store.close()
 

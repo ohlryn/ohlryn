@@ -6,7 +6,10 @@ import { mergePriceIntoLiveKline, type CandleSeed, type LiveKline } from '../uti
 export type { LiveKline } from '../utils/liveKline';
 
 /** Convert pair like "BTC/USDT:USDT" → "BTCUSDT" */
-function cleanSymbol(pair: string): string {
+function cleanSymbol(pair: string, exchange: string): string {
+    if (exchange === 'bybit' && pair.endsWith('/USDC:USDC')) {
+        return pair.split('/')[0] + 'PERP';
+    }
     return pair.split(':')[0].replace('/', '');
 }
 
@@ -87,8 +90,8 @@ export function useExchangeStream(
         const publishPrice = (nextPrice: number) => publish({ price: nextPrice });
         const publishKline = (nextKline: LiveKline) => publish({ kline: nextKline });
 
-        const symbol = cleanSymbol(pair);
         const ex = exchange.toLowerCase();
+        const symbol = cleanSymbol(pair, ex);
         const tf = timeframe;
         let disposed = false;
 

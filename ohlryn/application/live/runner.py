@@ -2100,22 +2100,12 @@ class LiveApplication:
         return _MANUAL_CONTRACTS.get(self._composition.declarations.instrument_id_grammar)
 
     def _settles_in_account_currency(self, entry: Any) -> bool:
-        """Whether a contract is margined in the currency the account settles in.
+        """Use the same wallet for manual selection, even before a strategy has pairs."""
 
-        The venue lists USDC-margined perpetuals beside the USDT ones; ordering
-        one from a USDT account would draw on a balance the run does not follow.
-        """
-
-        settles = str(entry.settlement_currency or entry.quote).upper()
-        # The live config states no settlement currency of its own: the
-        # account's is the one its strategies' contracts settle in.
-        account = {
-            instrument.rsplit(":", 1)[1].upper()
-            for strategy in self._composition.strategies
-            for instrument in getattr(strategy, "instrument_ids", ())
-            if ":" in instrument
-        }
-        return not account or settles in account
+        if self._composition.declarations.instrument_id_grammar != LINEAR_PERPETUAL_ID:
+            return True
+        settles = entry.settlement_currency or entry.quote
+        return settles.upper() == self._composition.venue.balance_currency
 
     async def _prepare_manual_instrument(self, instrument: str) -> None:
         """Make an instrument only the operator trades known to this run, durably.

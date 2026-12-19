@@ -803,6 +803,24 @@ async def test_positions_keep_direction_slot_and_fractional_leverage() -> None:
     assert position.position_amount == pytest.approx(2.0)
 
 
+async def test_usdc_uses_the_settlement_coin_for_account_reads_and_perp_for_symbols():
+    from ohlryn.acquisition.bybit import symbol_for_pair
+
+    pair = "BTC/USDC:USDC"
+    client = BybitFuturesClient(*secret_pair(), balance_currency="USDC")
+    session = FakeSession([ok({"list": [], "nextPageCursor": ""}) for _ in range(3)])
+    client.async_session = session
+    assert symbol_for_pair(pair) == "BTCPERP"
+    assert symbol_for_pair("BTC/USDC") == "BTCUSDC"
+    assert await client.get_positions() == []
+    assert await client.get_open_orders_strict() == []
+    assert await client.get_open_orders_strict(pair) == []
+    positions, all_orders, selected = [request["params"] for request in session.requests]
+    assert positions["settleCoin"] == all_orders["settleCoin"] == "USDC"
+    assert selected["symbol"] == "BTCPERP"
+    assert "settleCoin" not in selected
+
+
 async def test_positions_page_by_opaque_cursor() -> None:
     base = {
         "symbol": "BTCUSDT",
