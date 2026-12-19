@@ -1,18 +1,17 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ManualQuote } from '../types';
 import { OrderTicket } from './OrderTicket';
 import { newLevel, type TicketState } from './model';
 
-const venue = { unit: 'USDT', cashAccount: false };
-beforeEach(() => { venue.unit = 'USDT'; venue.cashAccount = false; });
+const usdMargin = { unit: 'USDT', cashAccount: false };
 
 const ticket = (overrides: Partial<TicketState> = {}): TicketState => ({
     side: null, orderType: 'limit', price: '100', size: '4', unit: 'base', leverage: 1, tpsl: true,
     levels: [{ ...newLevel('sl'), price: '95' }], ...overrides,
 });
 
-const show = (state = ticket(), wallet: number | null = 1000, equity: number | null = 1200) => {
+const show = (state = ticket(), wallet: number | null = 1000, equity: number | null = 1200, venue = usdMargin) => {
     render(<OrderTicket venue={venue} instrument="SOL/USDT:USDT" ticket={state} onChange={vi.fn()} quote={null}
         available={800} wallet={wallet} equity={equity} marginPolicy="cross" blocks={[]}
         onPlace={vi.fn()} sending={false} failure={null} />);
@@ -23,7 +22,7 @@ const show = (state = ticket(), wallet: number | null = 1000, equity: number | n
 describe('OrderTicket SL preview', () => {
     it('uses one-percent steps for entry size without placing an order', () => {
         const change=vi.fn();const place=vi.fn();
-        render(<OrderTicket venue={venue} instrument="SOL/USDT:USDT" ticket={ticket()} onChange={change} quote={null}
+        render(<OrderTicket venue={usdMargin} instrument="SOL/USDT:USDT" ticket={ticket()} onChange={change} quote={null}
             available={800} wallet={1000} equity={1200} marginPolicy="cross" blocks={[]}
             onPlace={place} sending={false} failure={null}/>);
         const slider=screen.getByRole('slider',{name:'Share of available margin'});
@@ -85,8 +84,7 @@ describe('OrderTicket SL preview', () => {
     });
 
     it('현금 계좌는 자체 통화와 LONG 기준을 유지한다', () => {
-        venue.unit = 'KRW'; venue.cashAccount = true;
-        const { value } = show();
+        const { value } = show(ticket(), 1000, 1200, { unit: 'KRW', cashAccount: true });
         expect(value('Estimated loss at SL')).toHaveTextContent('20.00 KRW');
         expect(screen.getByLabelText('SL 1 estimated PnL')).toHaveTextContent('-20.00 KRW');
         expect(screen.queryByRole('button', { name: 'Sell / Short' })).not.toBeInTheDocument();
@@ -95,7 +93,7 @@ describe('OrderTicket SL preview', () => {
 
     it('USDT 주문의 증거금 검사는 종목에 고정된 레버리지를 사용한다', () => {
         const quote: ManualQuote = { instrument_id:'SOL/USDT:USDT',tradable:true,refusal:null,price:100,mark_price:100,funding_rate:null,next_funding_at:null,price_precision:2,min_quantity:null,min_notional:null,leverage:3,leverage_fixed_by:'manual_holding',declared_by:[],strategy_positions:[],strategy_net:null };
-        render(<OrderTicket venue={venue} instrument="SOL/USDT:USDT" ticket={ticket({unit:'usdt',size:'1000'})} onChange={vi.fn()} quote={quote} available={800} wallet={1000} equity={1200} marginPolicy="cross" blocks={[]} onPlace={vi.fn()} sending={false} failure={null} />);
+        render(<OrderTicket venue={usdMargin} instrument="SOL/USDT:USDT" ticket={ticket({unit:'usdt',size:'1000'})} onChange={vi.fn()} quote={quote} available={800} wallet={1000} equity={1200} marginPolicy="cross" blocks={[]} onPlace={vi.fn()} sending={false} failure={null} />);
         expect(screen.getByRole('button', { name:'Buy / Long' })).toBeEnabled();
         expect(screen.getByText('333.33')).toBeInTheDocument();
     });
