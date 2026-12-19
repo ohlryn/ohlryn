@@ -55,6 +55,7 @@ def boundary(tmp_path):
     git(repo, "commit", "-m", "base")
     env = {
         **os.environ,
+        "HOME": str(tmp_path / "home"),
         "OHLRYN_PRIVATE_NAME_KEY_FILE": str(key),
         "OHLRYN_PRIVATE_NAME_INVENTORY_FILE": str(inventory),
         "OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE": str(exceptions),
@@ -252,12 +253,61 @@ def check_tree(repo, env):
     )
 
 
+def test_default_key_uses_the_same_private_file_rules(boundary):
+    repo, env, _ = boundary
+    explicit_key = Path(env["OHLRYN_PRIVATE_NAME_KEY_FILE"])
+    env = {name: value for name, value in env.items() if name != "OHLRYN_PRIVATE_NAME_KEY_FILE"}
+    key = Path(env["HOME"]) / ".config/ohlryn/private-name-hmac-v1.key"
+    key.parent.mkdir(parents=True)
+
+    copyfile(explicit_key, key)
+    key.chmod(0o600)
+    result = check_tree(repo, env)
+    assert result.returncode == 0, result.stderr
+
+    key.unlink()
+    result = check_tree(repo, env)
+    assert result.returncode == 1
+    assert "Default HMAC key file ~/.config/ohlryn/private-name-hmac-v1.key is missing" in (
+        result.stderr
+    )
+
+    copyfile(explicit_key, key)
+    key.chmod(0o644)
+    result = check_tree(repo, env)
+    assert result.returncode == 1
+    assert "permissions at most 0600" in result.stderr
+
+    tracked = repo / "key"
+    copyfile(explicit_key, tracked)
+    tracked.chmod(0o600)
+    key.unlink()
+    key.symlink_to(tracked)
+    result = check_tree(repo, env)
+    assert result.returncode == 1
+    assert "outside Git repositories" in result.stderr
+
+
+def test_explicit_key_sources_take_precedence(boundary):
+    repo, env, _ = boundary
+    key = Path(env["HOME"]) / ".config/ohlryn/private-name-hmac-v1.key"
+    key.parent.mkdir(parents=True)
+    key.mkdir()
+    assert check_tree(repo, env).returncode == 0
+
+    secret_env = {**env, "OHLRYN_PRIVATE_NAME_HMAC_KEY": KEY.hex()}
+    result = check_tree(repo, secret_env)
+    assert result.returncode == 1
+    assert "Configure one HMAC key source." in result.stderr
+    del secret_env["OHLRYN_PRIVATE_NAME_KEY_FILE"]
+    assert check_tree(repo, secret_env).returncode == 0
+
+
 def test_private_lists_come_from_files_outside_git(boundary):
     repo, env, _ = boundary
     assert check_tree(repo, env).returncode == 0
 
     for variable in (
-        "OHLRYN_PRIVATE_NAME_KEY_FILE",
         "OHLRYN_PRIVATE_NAME_INVENTORY_FILE",
         "OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE",
     ):

@@ -29,7 +29,6 @@ a text file and pass that file to the hook. Use the same text when opening or
 updating the PR.
 
 ```sh
-export OHLRYN_PRIVATE_NAME_KEY_FILE=~/.config/ohlryn/private-name.key
 export OHLRYN_PRIVATE_NAME_INVENTORY_FILE=~/.config/ohlryn/private-name-hmac-sha256-v2.txt
 export OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE=~/.config/ohlryn/private-name-hmac-exceptions-v1.json
 OHLRYN_PR_BODY_FILE=/path/to/pr-text.md git push
@@ -37,10 +36,12 @@ OHLRYN_PR_BODY_FILE=/path/to/pr-text.md git push
 
 The key, the HMAC inventory and the exceptions list are private inputs. None of
 them is stored in this repository. The maintainer keeps each one in a regular
-file with permissions at most `0600` outside any Git repository, such as
-`~/.config/ohlryn/`, and names it with the variable above. The check fails if
-any of the three is missing or lies inside a Git repository. The exceptions
-file may contain an empty JSON array.
+file with permissions at most `0600` outside any Git repository. The inventory
+and exceptions use the variables above. With neither key variable set, the
+check reads `~/.config/ohlryn/private-name-hmac-v1.key`. To override it, set
+either `OHLRYN_PRIVATE_NAME_KEY_FILE` or `OHLRYN_PRIVATE_NAME_HMAC_KEY`.
+The check fails if a required input is missing or a private input file lies
+inside a Git repository. The exceptions file may contain an empty JSON array.
 
 The key is 32 bytes written as 64 lowercase hex characters. A single trailing
 newline is allowed. Keep the key out of command arguments and logs. The v2
