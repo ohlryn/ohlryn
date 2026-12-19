@@ -4362,6 +4362,33 @@ async def test_a_grid_plan_store_failure_prevents_the_first_venue_submission() -
     assert commands == ()
 
 
+@pytest.mark.parametrize("cancel_middle", [True, False])
+async def test_returning_grid_does_not_inherit_a_retired_attempt(cancel_middle: bool) -> None:
+    store = MemoryTradeStore()
+    original = [_level(1, 90.0)]
+    first, book = await _tick_ladder(original, store=store)
+    book.rest(first)
+    old_id = first[0].intent.client_order_id
+    middle = [_level(1, 85.0)]
+    await _tick_ladder(middle, book=book, store=store)
+    book.terminal(old_id, ExecutionStatus.CANCELED)
+    second, _ = await _tick_ladder(middle, book=book, store=store)
+    book.rest(second)
+    if cancel_middle:
+        await _tick_ladder(original, book=book, store=store)
+    book.terminal(second[0].intent.client_order_id, ExecutionStatus.CANCELED)
+    current, _ = await _tick_ladder(original, book=book, store=store)
+    assert len(current) == 1 and isinstance(current[0], SubmitOrder)
+    book.rest(current)
+
+    # The old cancellation ages out before the next decision.
+    book.retire(old_id)
+    unchanged, _ = await _tick_ladder(original, book=book, store=store)
+    assert unchanged == ()
+    moved, _ = await _tick_ladder(middle, book=book, store=store)
+    assert moved == (CancelOrder(current[0].intent.client_order_id),)
+
+
 async def test_a_flat_grid_waits_for_cancel_confirmation_before_replacing_a_moved_level() -> None:
     store = MemoryTradeStore()
     first, book = await _tick_ladder([_level(1, 90.0)], store=store)
