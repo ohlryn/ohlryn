@@ -11,6 +11,35 @@ replay, timeout, restart recovery를 소유하는 canonical single source of tru
 `IExchange`를 조합하며 connector를 대체하거나 전략이 무엇을 거래할지 결정하지
 않습니다.
 
+## 로컬 실행 로그 조회
+
+라이브 러너는 `bot.log`와 주문 원장이 있는 디렉터리에 `trace.jsonl`을 기록합니다.
+백그라운드 기록기는 매일 파일을 회전하고 최대 30개의 회전 파일을 보관합니다.
+저장소에서 Python 표준 라이브러리만으로 런타임 디렉터리 하나 또는 JSONL 파일
+하나를 조회할 수 있습니다.
+
+```sh
+python3 scripts/query_live_trace.py /path/to/runtime --summary --since 2026-12-19T00:00:00Z
+python3 scripts/query_live_trace.py /path/to/runtime --route '/api/v1/commands/{request_id}' --error-type 503
+python3 scripts/query_live_trace.py /path/to/runtime --trace-id TRACE_ID
+python3 scripts/query_live_trace.py /path/to/runtime --order-key ORDER_KEY
+```
+
+집계는 완료한 HTTP 요청을 메서드와 경로 템플릿별로 묶습니다. HTTP 400 이상,
+처리되지 않은 예외, 요청 취소를 오류로 세며 P50과 P95는 오름차순에서 해당
+백분위 순위를 올림해 구합니다. 기간의 시작은 포함하고 끝은 제외하며 완료 시각을
+기준으로 조회합니다.
+
+주문 키로 거래소 응답, 주문 원장 사건, 이후의 보호·대사 구간을 따라갈 수 있습니다.
+같은 원장 사건이 다시 기록되어도 한 건으로 집계합니다. 거래소 어댑터 호출 안에
+실제 HTTP 시도 구간이 기록되며 제한 대기와 재시도에는 별도 기록이 붙습니다.
+접수 기록은 거래소의 응답을, 체결 사건은 주문 코디네이터가 체결을 적용한 사실을
+나타냅니다. 페이퍼 주문은 HTTP 시도 없이 접수되고 체결될 수 있습니다. 명령
+영수증에는 바깥 API의 HTTP 결과와 별도로 장부에 저장된 명령 상태가 기록됩니다.
+
+회전, 기록 대기열 포화, 프로세스 중단으로 로그에 빈 구간이 생길 수 있습니다.
+지속되는 주문 상태는 주문 원장에서 확인합니다.
+
 ## 공개 경계
 
 ```python

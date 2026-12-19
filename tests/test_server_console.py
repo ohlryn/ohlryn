@@ -1868,6 +1868,29 @@ async def test_the_bot_app_serves_the_screen_beside_its_own_observation_routes(r
     assert [bot["pair"] for bot in screen.json()["bots"]] == ["BTC/USDT:USDT"]
 
 
+async def test_trades_503_records_the_reason_on_the_http_request(runtime):
+    from _hosted_observation import hosted_app
+
+    from ohlryn.live.trace import TraceStage, trace_run
+
+    path, root, _ = runtime
+    (root / "trades.db").write_bytes(b"invalid SQLite artifact")
+    app = hosted_app("fixture-runtime", root, bot_config=path, analyzed_rows=rows_accessor({}))
+    records = []
+    with trace_run(records.append):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get("/api/v1/console/trades")
+
+    assert response.status_code == 503
+    assert response.json()["detail"]["reason"] == "artifact-unreadable"
+    (request,) = [row for row in records if row["stage"] == TraceStage.HTTP_REQUEST]
+    assert request["attributes"]["http.route"] == "/api/v1/console/trades"
+    assert request["attributes"]["http.response.status_code"] == 503
+    assert request["attributes"]["ohlryn.api.unavailable_reason"] == "artifact-unreadable"
+
+
 @pytest.mark.asyncio
 async def test_the_screen_refuses_a_removed_live_sidecar(runtime, tmp_path):
     """화면의 라우트는 문서를 다시 읽는다 -- 그러므로 두 절반을 다 받아야 한다.
