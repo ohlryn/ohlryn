@@ -203,6 +203,7 @@ def test_live_run_logs_where_the_bot_document_says(tmp_path: Path, monkeypatch) 
     """
 
     from ohlryn.application.live.runtime_logs import RUNTIME_LOG_NAME
+    from ohlryn.application.live.trace_logs import TRACE_LOG_NAME
 
     config = _offline_run(tmp_path)
     document = json.loads(config.read_text(encoding="utf-8"))
@@ -228,6 +229,10 @@ def test_live_run_logs_where_the_bot_document_says(tmp_path: Path, monkeypatch) 
     # 해석된 credential 은 실제로 로그를 지난 줄에도 없다.
     assert "demo-key" not in written
     assert "demo-secret" not in written
+    traces = (tmp_path / "state" / TRACE_LOG_NAME).read_text(encoding="utf-8").splitlines()
+    (run,) = (trace for trace in map(json.loads, traces) if trace["stage"] == "live.run")
+    assert run["outcome"] == "ok"
+    assert run["parent_span_id"] is None
 
 
 def _deployed(tmp_path: Path, **serving) -> Path:

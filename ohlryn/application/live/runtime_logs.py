@@ -41,6 +41,7 @@ RUNTIME_LOG_NAME = "bot.log"
 
 #: How many days of rotated logs a run keeps.
 LOG_BACKUP_DAYS = 30
+LOG_ROTATION_WHEN = "midnight"
 
 #: Marks every handler this module installs, so a second call replaces its own
 #: work and leaves a handler somebody else installed alone. The CLI's own
@@ -73,7 +74,7 @@ def configure_runtime_logging(config: LiveRunConfig, *, level: str = "INFO") -> 
     stream = logging.StreamHandler(stream=sys.stderr)
     stream.setFormatter(_RedactingFormatter(_STREAM_FORMAT, secrets=secrets))
     rotating = logging.handlers.TimedRotatingFileHandler(
-        log_file, when="midnight", backupCount=LOG_BACKUP_DAYS, encoding="utf-8"
+        log_file, when=LOG_ROTATION_WHEN, backupCount=LOG_BACKUP_DAYS, encoding="utf-8"
     )
     rotating.setFormatter(_RedactingFormatter(_FILE_FORMAT, secrets=secrets))
 
