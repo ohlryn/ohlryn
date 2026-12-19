@@ -22,7 +22,8 @@ purpose: "전략 함수가 주고받는 포지션과 거래 데이터의 형식�
 - `OrderSpec.market(price)`와 `OrderSpec.limit(price, time_in_force_seconds=60)`가
   공개 팩토리 헬퍼로 남습니다.
 - `TakeProfitRequest.to_dict()`·`from_dict()`·`from_result()`는 스칼라 또는
-  구조화 take-profit 요청에 대해 legacy 소비자 모양을 보존합니다.
+  구조화 시장가 익절 요청에 대해 기존 형식을 유지합니다. 지정가 익절 요청에는
+  `"order_type": "LIMIT"`을 저장하며, 이 필드가 없으면 `MARKET`으로 복원합니다.
 - `Order.__post_init__()`는 `order_id`가 falsey면 UUID를 생성합니다.
 - `Order.to_dict()`는 legacy write 페이로드를 내보내며 `id`와 `order_type`을
   **의도적으로 생략**합니다. `Order.from_dict()`는 빠진 `order_type`을

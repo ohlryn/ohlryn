@@ -285,6 +285,8 @@ def _encode(value: Any) -> Any:
                         and f.name in {"quantity_step", "min_quantity", "min_notional"}
                         or isinstance(value, trade.Order)
                         and f.name == "reference_price"
+                        or isinstance(value, spec.CostModelSpec)
+                        and f.name == "maker_commission"
                     )
                     and getattr(value, f.name) is None
                 )
@@ -297,6 +299,11 @@ def _encode(value: Any) -> Any:
                     isinstance(value, trade.Order)
                     and f.name == "provenance"
                     and not value.provenance
+                )
+                and not (
+                    isinstance(value, trade.TakeProfitRequest)
+                    and f.name == "order_type"
+                    and value.order_type is trade.OrderType.MARKET
                 )
             },
         }
@@ -330,6 +337,10 @@ def _decode(value: Any) -> Any:
         if cls is trade.Order:
             saved_fields.setdefault("reference_price", None)
             saved_fields.setdefault("provenance", {"mapping": []})
+        if cls is spec.CostModelSpec:
+            saved_fields.setdefault("maker_commission", None)
+        if cls is trade.TakeProfitRequest:
+            saved_fields.setdefault("order_type", trade.OrderType.MARKET.value)
         if set(saved_fields) != {f.name for f in fields(cls)}:
             raise CheckpointError("engine_state_fields")
         decoded = {key: _decode(item) for key, item in saved_fields.items()}

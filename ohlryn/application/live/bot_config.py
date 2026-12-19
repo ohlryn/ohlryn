@@ -511,8 +511,7 @@ def _read_paper(document: Mapping[str, Any], value: object) -> PaperSettings:
     A paper run is the live path checked under the backtest's own assumptions,
     so what it leaves unstated is the backtest's: the starting cash in
     ``account.initial_cash``, and the commission and slippage in ``cost_model``.
-    The backtest charges one commission whether a fill made or took liquidity,
-    so it is both the maker and the taker fee here.
+    Maker fees default to the commission unless a maker rate was stated.
     """
 
     stated = _object(value, "bot config venue paper")
@@ -581,7 +580,12 @@ def _backtest_cost(document: Mapping[str, Any], component: str, field: str) -> f
                 f"bot config venue paper {field} is not stated and no cost_model says it"
             )
         try:
-            part = getattr(_coerce_cost_model(model, "cost_model"), component)
+            costs = _coerce_cost_model(model, "cost_model")
+            part = (
+                costs.effective_maker_commission
+                if field == "maker_fee"
+                else getattr(costs, component)
+            )
         except SpecValidationError as exc:
             raise LiveConfigError(f"bot config cost_model: {exc}") from exc
         # A disabled component carries rate zero; the spec refuses anything else.

@@ -98,6 +98,7 @@ def restated_trade(trade: Trade, ratio: Fraction) -> Trade:
                     percent=request.percent,
                     amount=None if request.amount is None else scaled(request.amount, ratio),
                     tag=request.tag,
+                    order_type=request.order_type,
                 ),
             )
     for order in restated.orders:
