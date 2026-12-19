@@ -1,3 +1,6 @@
+import { QueryFeedback } from '../components/QueryFeedback';
+import { useScopedQuery } from '../hooks/useScopedQuery';
+import { detailKey } from '../utils/botRoute';
 import { ReferenceSummary } from '../components/ReferenceSummary';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
@@ -26,7 +29,7 @@ import { CommandFailure } from '../components/CommandFailure';
 import { commandKey, failureOf, isPending } from '../utils/commands';
 import { usePolling } from '../hooks/usePolling';
 import { blockEntries, getBalance, getEntryBlocks, getManualQuote, getRiskStatus, getRiskStatusByConfig, getTrades, INITIAL_CANDLE_LIMIT, liftEntryBlock, type EntryBlockInput } from '../services/api';
-import type { TradeHistory, AccountBalance, RiskStatus, RiskReferenceTrade, EntryBlock } from '../types';
+import type { TradeHistory, RiskReferenceTrade, EntryBlock, Candle, Position, GridOrder } from '../types';
 import { getErrorMessage } from '../utils/errors';
 import { pricePrecisionOf } from '../utils/candles';
 import { ChartLegend } from '../components/charts/ChartLegend';
@@ -50,6 +53,11 @@ const TRADES_PERIOD_LIMIT = 2000;
 // two and a half times the drag for a third more wait. The server caps a
 // period at 5,000.
 const HISTORY_PAGE_BARS = 2500;
+const EMPTY_POSITIONS: Position[] = [];
+const EMPTY_GRID_ORDERS: GridOrder[] = [];
+const EMPTY_CANDLES: Candle[] = [];
+const EMPTY_TRADES: TradeHistory[] = [];
+const EMPTY_BLOCKS: EntryBlock[] = [];
 
 const botKey = (bot: { pair: string; config_name: string }) => `${bot.pair}::${bot.config_name}`;
 
@@ -73,17 +81,26 @@ export const BotDetail = () => {
     const { connectionId, pair } = useParams<{ connectionId: string; pair: string }>();
     const [searchParams] = useSearchParams();
     const selectedConfig = searchParams.get('config') ?? undefined;
-    const selectionKey = `${connectionId ?? ''}:${pair ?? ''}:${selectedConfig ?? ''}`;
+    const selectionKey = detailKey(connectionId ?? '', pair ?? '', selectedConfig);
     const navigate = useNavigate();
     const {
         bots, fetchBots,
-        selectedBotDetail, selectedBotCandles, connectionStatuses, streamStatuses: allStreamStatuses,
-        globalPositions, globalTrades, globalTradesConnectionId, globalGridOrders, fetchGlobalData, fetchGlobalTrades,
+        selectedBotDetail: loadedDetail, selectedBotCandles: loadedCandles, detailSelection, detailQuery, candleQuery,
+        connectionStatuses, streamStatuses: allStreamStatuses,
+        accountData, fetchGlobalData, fetchGlobalTrades,
         selectBot, refreshBot, cancelInflight, fetchOlderCandles,
         startBot, stopBot, closePosition, cancelPairOrders, cancelOrder, cancelGridOrders, closeAllPositions,
         manualEntry, manualAdd, manualReduce,
-        error, clearError, isLoading, commands
+        commands
     } = useBotStore();
+
+    const connection = useConnectionStore(state => state.connections.find(c => c.id === connectionId));
+    const account = connection && accountData.get(connection);
+    const globalPositions = account?.positions ?? EMPTY_POSITIONS;
+    const globalGridOrders = account?.gridOrders ?? EMPTY_GRID_ORDERS;
+    const selectedHere = detailSelection === selectionKey;
+    const selectedBotDetail = selectedHere ? loadedDetail : null;
+    const selectedBotCandles = selectedHere ? loadedCandles : EMPTY_CANDLES;
 
     const connStatus = connectionId ? connectionStatuses[connectionId] : undefined;
     const isDisconnected = connStatus?.status === 'error';
@@ -102,6 +119,7 @@ export const BotDetail = () => {
     const [chartPopover, setChartPopover] = useState<{ type: 'live'; trade: TradeHistory; x: number; y: number } | { type: 'bt'; trade: RiskReferenceTrade; x: number; y: number } | null>(null);
     const [referenceState, setReferenceState] = useState<{
         key: string;
+        owner?: typeof connection;
         mode: ReferenceMode;
         trades: RiskReferenceTrade[];
     }>({ key: selectionKey, mode: 'none', trades: [] });
@@ -113,6 +131,10 @@ export const BotDetail = () => {
         trades: Partial<Record<'step1', RiskReferenceTrade[]>>;
     }>({ key: selectionKey, trades: {} });
     const referenceRequestId = useRef(0);
+    useEffect(() => () => {
+        referenceRequestId.current++;
+        refTradeCache.current = { key: '', trades: {} };
+    }, [connection, selectionKey]);
 
     // Fetch bot list once if empty
     useEffect(() => {
@@ -125,16 +147,19 @@ export const BotDetail = () => {
     const [tradesLimitState, setTradesLimitState] = useState({ key: selectionKey, value: 100 });
     const tradesLimit = tradesLimitState.key === selectionKey ? tradesLimitState.value : 100;
     const setTradesLimit = (value: number) => setTradesLimitState({ key: selectionKey, value });
-    const selectedTradesKey = selectionKey;
-    const [selectedTradesState, setSelectedTradesState] = useState<{ key: string; trades: TradeHistory[] }>({
-        key: selectedTradesKey,
-        trades: [],
-    });
-    const selectedPairTrades = useMemo(
-        () => selectedTradesState.key === selectedTradesKey ? selectedTradesState.trades : [],
-        [selectedTradesState, selectedTradesKey],
-    );
-    const selectedTradesAbortRef = useRef<AbortController | null>(null);
+    const readSelectedTrades = useCallback((owner: NonNullable<typeof connection>, signal: AbortSignal) => {
+        const candles = selectedBotCandlesRef.current;
+        // The existing window bounds both the initial read and later refreshes.
+        return getTrades(owner, pair!, TRADES_PERIOD_LIMIT, selectedConfig, signal,
+            candles[0].time, candles[candles.length - 1].time + 1);
+    }, [pair, selectedConfig]);
+    const {
+        value: selectedPairTrades = EMPTY_TRADES, status: pairTradesQuery,
+        refresh: refreshPairTrades, update: updatePairTrades,
+    } = useScopedQuery(connection, readSelectedTrades, selectionKey);
+    const fetchSelectedTrades = useCallback(async () => {
+        if (pair && selectedBotCandlesRef.current.length) await refreshPairTrades();
+    }, [pair, refreshPairTrades]);
 
     // The screen loads in two waves. A browser opens at most six connections
     // to one bot, and opening this screen used to ask for ten things at once:
@@ -144,40 +169,38 @@ export const BotDetail = () => {
     // position on it are drawn from; the rest waits until both have answered.
     // Kept per connection, so switching pairs within one bot does not restart
     // its pollers. A wave a later selection has replaced does not report.
-    const [chartLoaded, setChartLoaded] = useState<{ connectionId: string; pair: string; config?: string } | null>(null);
-    const [positionsLoaded, setPositionsLoaded] = useState<string | null>(null);
+    const [chartLoaded, setChartLoaded] = useState<{ connection: typeof connection; pair: string; config?: string } | null>(null);
+    const [positionsLoaded, setPositionsLoaded] = useState<typeof connection>(undefined);
 
     useEffect(() => {
         if (!connectionId || !pair) return;
         let current = true;
         const timer = setTimeout(() => {
             void selectBot(connectionId, pair, selectedConfig).finally(() => {
-                if (current) setChartLoaded({ connectionId, pair, config: selectedConfig });
+                if (current) setChartLoaded({ connection, pair, config: selectedConfig });
             });
         }, 0);
         return () => { current = false; clearTimeout(timer); cancelInflight(); };
-    }, [connectionId, pair, selectedConfig, selectBot, cancelInflight]);
+    }, [connection, connectionId, pair, selectedConfig, selectBot, cancelInflight]);
 
     useEffect(() => {
-        if (!connectionId) return;
+        if (!connection) return;
         let current = true;
         const timer = setTimeout(() => {
-            void fetchGlobalData(connectionId).finally(() => {
-                if (current) setPositionsLoaded(connectionId);
+            void fetchGlobalData(connection.id).finally(() => {
+                if (current) setPositionsLoaded(connection);
             });
         }, 0);
         return () => { current = false; clearTimeout(timer); };
-    }, [connectionId, fetchGlobalData]);
+    }, [connection, fetchGlobalData]);
 
     useEffect(() => {
-        if (connectionId && activeTab === 'history') {
-            fetchGlobalTrades(connectionId, tradesLimit);
+        if (connection && activeTab === 'history') {
+            fetchGlobalTrades(connection.id, tradesLimit);
         }
-    }, [connectionId, activeTab, tradesLimit, fetchGlobalTrades]);
+    }, [connection, activeTab, tradesLimit, fetchGlobalTrades]);
 
     // Real-time price from exchange WebSocket
-    const connections = useConnectionStore(state => state.connections);
-    const connection = useMemo(() => connections.find(c => c.id === connectionId), [connections, connectionId]);
     const wsExchange = selectedBotDetail?.status.exchange;
     const wsTimeframe = selectedBotDetail?.status.timeframe;
     const useBrowserPriceStream = wsExchange === 'kis' || wsExchange === 'binance' || wsExchange === 'bybit';
@@ -193,48 +216,13 @@ export const BotDetail = () => {
         selectedBotDetail?.status.is_running ?? false,
     );
     const liveKline = streamLiveKline;
-    const secondWave = !!connection && chartLoaded?.connectionId === connection.id && positionsLoaded === connection.id;
+    const secondWave = !!connection && chartLoaded?.connection === connection && positionsLoaded === connection;
     const secondWaveForPair = secondWave && chartLoaded?.pair === pair;
-    const chartLoadedHere = chartLoaded?.connectionId === connectionId && chartLoaded?.pair === pair
+    const chartLoadedHere = chartLoaded?.connection === connection && chartLoaded?.pair === pair
         && chartLoaded?.config === selectedConfig;
     // When this pair's window has had the rest of its opening bars laid in front.
-    const [filled, setFilled] = useState<{ connectionId: string; pair: string } | null>(null);
-    const filledHere = filled?.connectionId === connectionId && filled?.pair === pair;
-
-    const fetchSelectedTrades = useCallback(async () => {
-        if (!connection || !pair) return;
-        // Bounded to the whole candle window currently on screen, not just a
-        // fixed recent count: the window already reaches back over whatever
-        // a scroll has prepended, so re-asking for exactly that range both
-        // picks up more than a fixed cap's worth of trades when the window
-        // holds that many and re-covers any older trades a scroll already
-        // brought in -- a later re-fetch (position changed, etc.) replacing
-        // the whole state is no longer a way to lose them.
-        //
-        // Nothing is asked before a window exists: on first entry, or a pair
-        // switch with no cached candles, this runs before the candle load
-        // resolves, and a period-less request here is the pair-wide one C6
-        // was built to remove. The effect below re-triggers once a window
-        // (`selectedBotCandles.length > 0`) appears.
-        const candles = selectedBotCandlesRef.current;
-        if (candles.length === 0) return;
-        selectedTradesAbortRef.current?.abort();
-        const controller = new AbortController();
-        selectedTradesAbortRef.current = controller;
-        const windowStart = candles[0].time;
-        const windowEnd = candles[candles.length - 1].time + 1;
-        try {
-            const trades = await getTrades(connection, pair, TRADES_PERIOD_LIMIT, selectedConfig, controller.signal, windowStart, windowEnd);
-            if (!controller.signal.aborted) {
-                setSelectedTradesState({ key: selectedTradesKey, trades });
-            }
-        } catch (err) {
-            const code = getErrorCode(err);
-            if (!controller.signal.aborted && code !== 'ERR_CANCELED') {
-                console.error('Failed to fetch selected trades', err);
-            }
-        }
-    }, [connection, pair, selectedConfig, selectedTradesKey]);
+    const [filled, setFilled] = useState<{ connection: typeof connection; pair: string } | null>(null);
+    const filledHere = filled?.connection === connection && filled?.pair === pair;
 
     // Load marker trades on selection changes and refresh after position changes.
     const selectedPairPositionCount = globalPositions.filter(position => position.pair === pair).length;
@@ -246,12 +234,8 @@ export const BotDetail = () => {
     useEffect(() => {
         if (!connection || !pair) return;
         const timer = setTimeout(() => { void fetchSelectedTrades(); }, 0);
-        return () => {
-            clearTimeout(timer);
-            selectedTradesAbortRef.current?.abort();
-            selectedTradesAbortRef.current = null;
-        };
-    }, [connection, pair, selectedConfig, selectedTradesKey, selectedPairPositionCount, hasBotCandles, fetchSelectedTrades]);
+        return () => clearTimeout(timer);
+    }, [connection, pair, selectedPairPositionCount, hasBotCandles, fetchSelectedTrades]);
 
     // Slow polling: detail + candles + positions/grid (5s, completion-based)
     const pollDetail = useCallback(async () => {
@@ -260,12 +244,10 @@ export const BotDetail = () => {
             refreshBot(connectionId, pair, selectedConfig),
             fetchGlobalData(connectionId),
         ];
-        if (activeTab === 'history') {
-            tasks.push(fetchSelectedTrades());
-            tasks.push(fetchGlobalTrades(connectionId, tradesLimit));
-        }
+        if (pairTradesQuery?.error || activeTab === 'history') tasks.push(fetchSelectedTrades());
+        if (activeTab === 'history') tasks.push(fetchGlobalTrades(connectionId, tradesLimit));
         await Promise.all(tasks);
-    }, [connectionId, pair, selectedConfig, refreshBot, fetchGlobalData, activeTab, fetchSelectedTrades, fetchGlobalTrades, tradesLimit]);
+    }, [connectionId, pair, selectedConfig, refreshBot, fetchGlobalData, activeTab, pairTradesQuery?.error, fetchSelectedTrades, fetchGlobalTrades, tradesLimit]);
     usePolling(pollDetail, 5000, !!connectionId && !!pair);
 
 
@@ -277,7 +259,7 @@ export const BotDetail = () => {
         () => tradeOrigin === 'signal' ? selectedPairTrades.filter(t => t.entry_origin !== 'operator') : selectedPairTrades,
         [selectedPairTrades, tradeOrigin],
     );
-    const visibleGlobalTrades = connectionId && globalTradesConnectionId === connectionId ? globalTrades : [];
+    const visibleGlobalTrades = account?.trades ?? EMPTY_TRADES;
     const chartGridOrders = useMemo(() => currentPair ? globalGridOrders.filter(o => o.pair === currentPair) : [], [globalGridOrders, currentPair]);
     const selectedGlobalPosition = useMemo(
         () => currentPair ? positionForStrategy(globalPositions, currentPair, configName) : null,
@@ -314,45 +296,13 @@ export const BotDetail = () => {
         setBotOrder(connectionId, reordered);
     }, [connectionBots, connectionId, setBotOrder]);
 
-    // Fetch account balance for position allocation chart
-    const [accountBalance, setAccountBalance] = useState<AccountBalance | null>(null);
+    const { value: accountBalance, status: balanceQuery, refresh: fetchBalance } = useScopedQuery(connection, getBalance);
+    const { value: allRiskStatuses, status: riskQuery, refresh: fetchRiskStatuses, update: updateRiskStatuses } = useScopedQuery(connection, getRiskStatus);
+    const { value: entryBlocks = EMPTY_BLOCKS, status: blocksQuery, refresh: fetchEntryBlocks } = useScopedQuery(connection, getEntryBlocks);
     const streamStatuses = useMemo(() => connectionId ? allStreamStatuses[connectionId] ?? [] : [], [allStreamStatuses, connectionId]);
     const [expandedStream, setExpandedStream] = useState<string | null>(null);
-
-    const fetchBalance = useCallback(async () => {
-        if (!connection) return;
-        try {
-            const balance = await getBalance(connection);
-            setAccountBalance(balance);
-        } catch { /* ignore - balance display is non-critical */ }
-    }, [connection]);
-
-    usePolling(fetchBalance, 10000, secondWave, true);
-
-    // Fetch all risk statuses (config별 매칭용, AbortController로 언마운트 시 취소)
-    const [allRiskStatuses, setAllRiskStatuses] = useState<RiskStatus[]>([]);
-    const riskAbortRef = useRef<AbortController | null>(null);
-    const fetchRiskStatuses = useCallback(async () => {
-        if (!connection) return;
-        riskAbortRef.current?.abort();
-        const controller = new AbortController();
-        riskAbortRef.current = controller;
-        try {
-            const statuses = await getRiskStatus(connection, controller.signal);
-            if (!controller.signal.aborted) setAllRiskStatuses(statuses);
-        } catch { /* non-critical */ }
-    }, [connection]);
+    usePolling(fetchBalance, 10_000, secondWave, true);
     usePolling(fetchRiskStatuses, RISK_STATUS_POLL_MS, secondWave, true);
-    useEffect(() => () => { riskAbortRef.current?.abort(); }, []);
-
-    // Entry blocks: the history, so the tab can show what ended too.
-    const [entryBlocks, setEntryBlocks] = useState<EntryBlock[]>([]);
-    const fetchEntryBlocks = useCallback(async () => {
-        if (!connection) return;
-        try {
-            setEntryBlocks(await getEntryBlocks(connection));
-        } catch { /* an older bot has no blocks to show */ }
-    }, [connection]);
     usePolling(fetchEntryBlocks, 10_000, secondWave, true);
     const [blockModal, setBlockModal] = useState(false);
     const [blockCommand, setBlockCommand] = useState<{ key: string; failure: string | null; sending: boolean } | null>(null);
@@ -398,20 +348,20 @@ export const BotDetail = () => {
 
     // 선택된 봇의 risk status
     const riskStatus = useMemo(
-        () => allRiskStatuses.find(rs => rs.strategy_id === configName) ?? null,
+        () => allRiskStatuses?.find(rs => rs.strategy_id === configName) ?? null,
         [allRiskStatuses, configName],
     );
 
     const referenceKey = `${selectionKey}:${riskStatus?.ref_generated_at ?? ''}:${riskStatus?.availability?.reference ?? ''}`;
     const referenceAvailable = riskStatus?.availability?.reference === 'available';
-    const referenceMode = referenceAvailable && referenceState.key === referenceKey ? referenceState.mode : 'none';
-    const referenceTrades = referenceAvailable && referenceState.key === referenceKey ? referenceState.trades : [];
+    const referenceMode = referenceAvailable && referenceState.owner === connection && referenceState.key === referenceKey ? referenceState.mode : 'none';
+    const referenceTrades = referenceAvailable && referenceState.owner === connection && referenceState.key === referenceKey ? referenceState.trades : [];
 
     // Scope cached overlays to the accepted artifact, including its generation time.
     const handleReferenceModeChange = useCallback(async (mode: ReferenceMode) => {
         const requestId = ++referenceRequestId.current;
         if (mode === 'none') {
-            setReferenceState({ key: referenceKey, mode, trades: [] });
+            setReferenceState({ owner: connection, key: referenceKey, mode, trades: [] });
             return;
         }
         const step = 'step1';
@@ -420,7 +370,7 @@ export const BotDetail = () => {
         }
         const cached = refTradeCache.current.trades[step];
         if (cached) {
-            setReferenceState({ key: referenceKey, mode, trades: cached });
+            setReferenceState({ owner: connection, key: referenceKey, mode, trades: cached });
             return;
         }
         if (!connection || !configName) return;
@@ -433,17 +383,17 @@ export const BotDetail = () => {
                 selectedBotCandles.length ? selectedBotCandles[selectedBotCandles.length - 1].time + 1 : undefined,
             );
             if (refTradeCache.current.key !== referenceKey || referenceRequestId.current !== requestId) return;
-            setAllRiskStatuses(previous => previous.map(status => status.strategy_id === configName ? rs : status));
+            updateRiskStatuses(previous => previous.map(status => status.strategy_id === configName ? rs : status));
             const key = `${selectionKey}:${rs.ref_generated_at ?? ''}:${rs.availability?.reference ?? ''}`;
             if (rs.availability?.reference !== 'available') {
-                setReferenceState({ key, mode: 'none', trades: [] });
+                setReferenceState({ owner: connection, key, mode: 'none', trades: [] });
                 return;
             }
             const trades = rs.vanilla_trades ?? [];
             refTradeCache.current = { key, trades: { ...(refTradeCache.current.key === key ? refTradeCache.current.trades : {}), [step]: trades } };
-            setReferenceState({ key, mode, trades });
+            setReferenceState({ owner: connection, key, mode, trades });
         } catch { /* non-critical: leave referenceTrades empty */ }
-    }, [connection, configName, pair, selectionKey, referenceKey, selectedBotCandles]);
+    }, [connection, configName, pair, selectionKey, referenceKey, selectedBotCandles, updateRiskStatuses]);
 
     // C6: one scroll-back page of candles, real trades and (if a reference
     // mode is on) backtest trades, bundled under one abort and one retry
@@ -456,24 +406,23 @@ export const BotDetail = () => {
     // A different selection cancels the whole in-flight bundle (candles +
     // both trade fetches share this one controller), matching selectBot's
     // own cancelInflight() just above for the detail/candle request.
-    useEffect(() => () => { olderAbortRef.current?.abort(); }, [connectionId, pair, selectedConfig]);
+    useEffect(() => () => { olderAbortRef.current?.abort(); }, [connection, connectionId, pair, selectedConfig]);
 
     const fetchOlderSelectedTrades = useCallback(async (start: number, end: number, signal: AbortSignal) => {
         if (!connection || !pair) return;
         try {
             const older = await getTrades(connection, pair, TRADES_PERIOD_LIMIT, selectedConfig, signal, start, end);
             if (signal.aborted) return;
-            setSelectedTradesState(current => {
-                if (current.key !== selectedTradesKey) return current;
-                const known = new Set(current.trades.map(t => t.trade_id));
+            updatePairTrades(current => {
+                const known = new Set(current.map(t => t.trade_id));
                 const additions = older.filter(t => !known.has(t.trade_id));
-                return additions.length === 0 ? current : { key: selectedTradesKey, trades: [...additions, ...current.trades] };
+                return additions.length === 0 ? current : [...additions, ...current];
             });
         } catch (err) {
             const code = getErrorCode(err);
             if (!signal.aborted && code !== 'ERR_CANCELED') console.error('Failed to fetch older trades', err);
         }
-    }, [connection, pair, selectedConfig, selectedTradesKey]);
+    }, [connection, pair, selectedConfig, updatePairTrades]);
 
     const fetchOlderReferenceTrades = useCallback(async (start: number, end: number, signal: AbortSignal) => {
         if (!connection || !configName || referenceMode === 'none') return;
@@ -581,8 +530,8 @@ export const BotDetail = () => {
         fillRequestedRef.current = selectionKey;
         const missing = INITIAL_CANDLE_LIMIT - selectedBotCandles.length;
         const filling = missing > 0 ? loadOlderHistory(missing) : Promise.resolve();
-        void filling.finally(() => setFilled({ connectionId, pair }));
-    }, [connectionId, pair, chartLoadedHere, selectionKey, selectedBotCandles.length, loadOlderHistory]);
+        void filling.finally(() => setFilled({ connection, pair }));
+    }, [connection, connectionId, pair, chartLoadedHere, selectionKey, selectedBotCandles.length, loadOlderHistory]);
 
     const starting = isPending(commands, commandKey.start);
     const stopping = isPending(commands, commandKey.stop);
@@ -593,7 +542,10 @@ export const BotDetail = () => {
     // (which stays on screen during a switch) uses it too.
     const livePrice = wsPrice ?? selectedBotDetail?.status.current_price ?? null;
     const candlePrecision = useMemo(() => pricePrecisionOf(selectedBotCandles), [selectedBotCandles]);
-    const loadingLabel = !isLoading && error
+    const detailStatus = selectedHere ? detailQuery : undefined;
+    const candlesStatus = selectedHere ? candleQuery : undefined;
+    const isLoading = !selectedHere || !!detailStatus?.pending;
+    const loadingLabel = detailStatus?.error
         ? `Unable to load ${pair ?? 'bot'}`
         : `Loading ${pair ?? ''}${selectedConfig ? ` · ${selectedConfig}` : ''}…`;
 
@@ -870,19 +822,23 @@ export const BotDetail = () => {
             {/* MAIN CONTENT */}
             <div className="flex-1 flex flex-col min-w-0 min-h-0">
                 {/* Error Banner */}
-                {(isDisconnected || error) && (
+                {isDisconnected && (
                     <div className="flex items-center justify-between px-4 py-2 bg-red-500/10 border-b border-red-500/20 text-red-400 text-sm shrink-0 animate-fade-in">
                         <div className="flex items-center gap-2">
                             <AlertTriangle className="w-4 h-4 shrink-0" />
-                            <span>{isDisconnected ? `Connection lost: ${connStatus?.error}` : error}</span>
+                            <span>Connection lost: {connStatus?.error}</span>
                         </div>
-                        {error && !isDisconnected && (
-                            <button onClick={clearError} className="text-red-400/60 hover:text-red-300 text-xs ml-4 transition-colors">
-                                Dismiss
-                            </button>
-                        )}
                     </div>
                 )}
+
+                <div className="flex flex-wrap shrink-0 border-b border-border-subtle">
+                    <QueryFeedback label="Detail" status={detailStatus} />
+                    <QueryFeedback label="Candles" status={candlesStatus} />
+                    {hasBotCandles && <QueryFeedback label="Chart trades" status={pairTradesQuery} />}
+                    <QueryFeedback label="Balance" status={balanceQuery} />
+                    <QueryFeedback label="Risk" status={riskQuery} />
+                    <QueryFeedback label="Entry blocks" status={blocksQuery} />
+                </div>
 
                 {blocksHere[0] && (
                     <EntryBlockBanner
@@ -1011,7 +967,7 @@ export const BotDetail = () => {
                                     />
                                 ) : (
                                     <div className="h-full flex items-center justify-center text-gray-600">
-                                        Loading Chart...
+                                        {candlesStatus?.lastSuccess !== undefined ? 'No candles available' : 'Waiting for candles…'}
                                     </div>
                                 )}
                             </div>
@@ -1064,7 +1020,7 @@ export const BotDetail = () => {
                             <div className="flex h-full min-h-0">
                                 <div className="flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col">
                                     <div className="shrink-0">
-                                        {selectedBotDetail ? (
+                                        {selectedBotDetail && account?.positions !== undefined ? (
                                             <>
                                                 <SignalBar signal={signal} timeframe={selectedBotDetail.status.timeframe} />
                                                 <StrategyOrderPanel
@@ -1096,23 +1052,26 @@ export const BotDetail = () => {
                                             <div className="text-center text-gray-600 py-4 text-xs">…</div>
                                         )}
                                     </div>
-                                    <PositionTable
+                                    <QueryFeedback label="Positions" status={account?.queries?.positions} />
+                                    {account?.positions !== undefined && <PositionTable
                                         positions={globalPositions}
                                         onClosePosition={(p, strategyId) => connectionId && closePosition(connectionId, p, strategyId)}
                                         onCloseAll={() => connectionId && closeAllPositions(connectionId)}
                                         commands={commands}
-                                    />
+                                    />}
                                 </div>
                                 {globalPositions.length > 0 && (
                                     <PositionAllocationChart
                                         positions={globalPositions}
-                                        accountBalance={accountBalance}
+                                        accountBalance={accountBalance ?? null}
                                     />
                                 )}
                             </div>
                         )}
-                        {activeTab === 'grid' && (
-                            <GridOrderTable
+                        {activeTab === 'grid' && <div className="flex flex-col h-full">
+                            <QueryFeedback label="Grid orders" status={account?.queries?.gridOrders} />
+                            {account?.gridOrders !== undefined && <div className="flex-1 min-h-0"><GridOrderTable
+                                key={connectionId}
                                 orders={globalGridOrders}
                                 onCancelOrder={(p, orderId) => connectionId && cancelOrder(connectionId, p, { order_id: orderId })}
                                 onCancelAll={() => {
@@ -1120,9 +1079,9 @@ export const BotDetail = () => {
                                     cancelGridOrders(connectionId);
                                 }}
                                 commands={commands}
-                            />
-                        )}
-                        {activeTab === 'blocks' && (
+                            /></div>}
+                        </div>}
+                        {activeTab === 'blocks' && blocksQuery?.lastSuccess !== undefined && (
                             <EntryBlocksTable
                                 blocks={entryBlocks}
                                 onNew={() => { setBlockCommand(null); setBlockModal(true); }}
@@ -1130,13 +1089,15 @@ export const BotDetail = () => {
                                 pending={id => !!blockCommand?.sending && blockCommand.key === `lift:${id}`}
                             />
                         )}
-                        {activeTab === 'history' && (
-                            <TradeHistoryTable
+                        {activeTab === 'history' && <div className="flex flex-col h-full">
+                            <QueryFeedback label="Trade history" status={account?.queries?.trades} />
+                            {account?.trades !== undefined && <div className="flex-1 min-h-0"><TradeHistoryTable
+                                key={connectionId}
                                 trades={visibleGlobalTrades}
                                 hasMore={tradesLimit > 0 && visibleGlobalTrades.length >= tradesLimit}
                                 onLoadAll={() => setTradesLimit(0)}
-                            />
-                        )}
+                            /></div>}
+                        </div>}
                     </div>
                 </div>
             </div>
