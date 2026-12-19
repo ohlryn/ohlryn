@@ -478,7 +478,9 @@ async def test_a_candle_read_that_gives_up_still_holds_the_next_one() -> None:
         range(_MAX_RETRIES + 1)
     )
     retries = [row for row in records if row["stage"] == TraceStage.EXCHANGE_RETRY]
-    assert len(retries) == _MAX_RETRIES
+    assert [row["attributes"]["http.request.resend_count"] for row in retries] == list(
+        range(_MAX_RETRIES)
+    )
     assert all(row["attributes"]["ohlryn.exchange.retry_reason"] == "rate_limit" for row in retries)
     assert all(row["trace_id"] == wire[0]["trace_id"] for row in records)
     assert sum(row["stage"] == TraceStage.EXCHANGE_WAIT for row in records) > len(wire)

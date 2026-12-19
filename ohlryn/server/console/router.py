@@ -101,7 +101,7 @@ _DISPLAY_PRECISION = 2
 
 
 def _unavailable(section: str, reason: str, *, trace_reason: str | None = None) -> HTTPException:
-    attributes = trace_current(TraceStage.HTTP_REQUEST)
+    attributes = trace_current(TraceStage.HTTP_REQUEST, include_ancestors=True)
     if attributes is not None:
         attributes["ohlryn.api.unavailable_reason"] = trace_reason or reason
     return HTTPException(

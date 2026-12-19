@@ -85,6 +85,7 @@ class _Span:
     span_id: str
     stage: TraceStage
     attributes: TraceAttributes
+    parent: _Span | None
 
 
 _run: ContextVar[_Run | None] = ContextVar("trace_run", default=None)
@@ -120,7 +121,7 @@ def trace_span(stage: TraceStage, *, root: bool = False) -> Iterator[TraceAttrib
 
     parent = None if root else _span.get()
     attributes: TraceAttributes = {}
-    span = _Span(_id(16) if parent is None else parent.trace_id, _id(8), stage, attributes)
+    span = _Span(_id(16) if parent is None else parent.trace_id, _id(8), stage, attributes, parent)
     span_token = _span.set(span)
     started = perf_counter_ns()
     started_at = time_ns()
@@ -160,10 +161,12 @@ def trace_span(stage: TraceStage, *, root: bool = False) -> Iterator[TraceAttrib
         run.submit(record)
 
 
-def trace_current(stage: TraceStage) -> TraceAttributes | None:
-    """Access the current span from a boundary that observes a handled result."""
+def trace_current(stage: TraceStage, *, include_ancestors: bool = False) -> TraceAttributes | None:
+    """Access the active span, optionally searching its nearest enclosing spans."""
     span = _span.get()
-    return span.attributes if span is not None and span.stage is stage else None
+    while span is not None and span.stage is not stage:
+        span = span.parent if include_ancestors else None
+    return span.attributes if span is not None else None
 
 
 def trace_key(kind: Literal["order", "event", "position", "instrument"], identity: str) -> str:
