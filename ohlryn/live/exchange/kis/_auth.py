@@ -31,6 +31,8 @@ from zoneinfo import ZoneInfo
 
 from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import KisAuthError
+from ohlryn.live.exchange._trace import exchange_response
+from ohlryn.live.trace import TraceStage, traced
 
 logger = logging.getLogger(__name__)
 
@@ -164,9 +166,11 @@ class KisAuth:
             "tr_id": tr_id,
         }
 
+    @traced(TraceStage.EXCHANGE_OPERATION)
     async def _post(self, path: str, payload: dict[str, str], session: Any) -> dict[str, Any]:
-        async with session.post(f"{self._base_url}{path}", json=payload) as response:
-            body = await response.read()
+        async with exchange_response(
+            session.post(f"{self._base_url}{path}", json=payload), venue="kis"
+        ) as (response, body):
             if response.status != 200:
                 raise KisAuthError(f"kis {path} refused with status {response.status}")
             return dict(json.loads(body))

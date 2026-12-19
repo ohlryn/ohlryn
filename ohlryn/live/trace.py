@@ -8,7 +8,7 @@ The completion timestamp uses the Unix clock and the duration is monotonic.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -16,7 +16,7 @@ from enum import StrEnum
 from functools import wraps
 from secrets import token_hex
 from time import perf_counter_ns, time_ns
-from typing import Literal, NotRequired, ParamSpec, TypedDict, TypeVar
+from typing import Any, Literal, NotRequired, ParamSpec, TypedDict, TypeVar
 
 
 class TraceStage(StrEnum):
@@ -28,6 +28,11 @@ class TraceStage(StrEnum):
     API_TRADE_READ = "api.trade_read"
     API_CHART_READ = "api.chart_read"
     API_COMMAND = "api.command"
+    EXCHANGE_OPERATION = "exchange.operation"
+    EXCHANGE_REQUEST = "exchange.request"
+    EXCHANGE_WIRE = "exchange.wire"
+    EXCHANGE_WAIT = "exchange.wait"
+    EXCHANGE_RETRY = "exchange.retry"
 
 
 _Outcome = Literal["ok", "error", "cancelled"]
@@ -149,8 +154,8 @@ def trace_current(stage: TraceStage) -> TraceAttributes | None:
 
 def traced(
     stage: TraceStage,
-) -> Callable[[Callable[_P, Awaitable[_T]]], Callable[_P, Awaitable[_T]]]:
-    def decorate(function: Callable[_P, Awaitable[_T]]) -> Callable[_P, Awaitable[_T]]:
+) -> Callable[[Callable[_P, Awaitable[_T]]], Callable[_P, Coroutine[Any, Any, _T]]]:
+    def decorate(function: Callable[_P, Awaitable[_T]]) -> Callable[_P, Coroutine[Any, Any, _T]]:
         @wraps(function)
         async def call(*args: _P.args, **kwargs: _P.kwargs) -> _T:
             with trace_span(stage):

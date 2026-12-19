@@ -71,6 +71,7 @@ from ohlryn.live.errors import (
     LiveDependencyError,
     OrderNotSent,
 )
+from ohlryn.live.exchange._trace import exchange_response, exchange_retry
 from ohlryn.live.exchange.base import (
     STEP_TOLERANCE,
     IExchange,
@@ -104,6 +105,7 @@ from ohlryn.live.models import (
     StreamType,
     TimeInForce,
 )
+from ohlryn.live.trace import TraceStage, trace_current, trace_span, traced
 from ohlryn.models.trade import OrderType
 
 logger = logging.getLogger(__name__)
@@ -556,6 +558,7 @@ class BinanceFuturesClient(IExchange):
                 self._candle_admission.observe(int(value), sent_at=sent_at)
                 self._history_admission.observe(int(value), sent_at=sent_at)
 
+    @traced(TraceStage.EXCHANGE_REQUEST)
     async def _request_async(
         self,
         method: str,
@@ -572,6 +575,9 @@ class BinanceFuturesClient(IExchange):
         the connector's explicit ``low_priority`` admission.
         """
 
+        trace = trace_current(TraceStage.EXCHANGE_REQUEST)
+        if trace is not None:
+            trace["ohlryn.exchange.venue"] = "binance"
         aiohttp = require_aiohttp()
         if not self.async_session:
             self.async_session = aiohttp.ClientSession(headers=self._headers())
@@ -599,6 +605,8 @@ class BinanceFuturesClient(IExchange):
 
         for attempt in range(max_retries + 1):
             if int(time.time() * 1000) < self._rate_limit_until_ms:
+                if trace is not None:
+                    trace["error.type"] = "rate_limit"
                 raise BinanceRateLimited(
                     _RATE_LIMITED,
                     f"Binance IP request limit active until {self._rate_limit_until_ms}",
@@ -640,11 +648,12 @@ class BinanceFuturesClient(IExchange):
                 async with (
                     self._history_budget.request_time(enabled=history is not None),
                     self._request_admission.slot(low_priority=low_priority),
-                    self.async_session.request(
-                        method, request_url, params=transport_params
-                    ) as response,
+                    exchange_response(
+                        self.async_session.request(method, request_url, params=transport_params),
+                        venue="binance",
+                        attempt=attempt,
+                    ) as (response, content),
                 ):
-                    content = await response.read()
                     self._record_rate_limit_headers(response.headers, sent_at=sent_at)
                     if response.ok:
                         try:
@@ -658,6 +667,8 @@ class BinanceFuturesClient(IExchange):
                             ) from exc
                         if history is not None and endpoint != _SERVER_TIME_ENDPOINT:
                             await history.save(endpoint, params, data)
+                        if trace is not None:
+                            trace["ohlryn.exchange.response"] = "accepted"
                         return data
 
                     try:
@@ -674,7 +685,11 @@ class BinanceFuturesClient(IExchange):
                         status=response.status,
                         endpoint=endpoint,
                     )
+                    if trace is not None:
+                        trace["ohlryn.exchange.response"] = "refused"
                     if error_code == _RATE_LIMITED or response.status in _RATE_LIMIT_STATUSES:
+                        if trace is not None:
+                            trace["error.type"] = "rate_limit"
                         expiry = _IP_BAN_UNTIL.search(str(error_msg))
                         if expiry is not None:
                             self._rate_limit_until_ms = max(
@@ -727,7 +742,9 @@ class BinanceFuturesClient(IExchange):
                                 attempt + 1,
                                 max_retries,
                             )
-                            await asyncio.sleep(delay)
+                            exchange_retry(attempt, "refused")
+                            with trace_span(TraceStage.EXCHANGE_WAIT):
+                                await asyncio.sleep(delay)
                             continue
 
                     if timestamp_error is None:
@@ -758,6 +775,7 @@ class BinanceFuturesClient(IExchange):
                     raise timestamp_error from None
                 if not synchronized:
                     raise timestamp_error
+                exchange_retry(attempt, "clock_sync")
                 timestamp_retry_used = True
                 continue
             except (TimeoutError, aiohttp.ClientError) as exc:
@@ -775,7 +793,9 @@ class BinanceFuturesClient(IExchange):
                         attempt + 1,
                         max_retries,
                     )
-                    await asyncio.sleep(retry_delay)
+                    exchange_retry(attempt, "transport")
+                    with trace_span(TraceStage.EXCHANGE_WAIT):
+                        await asyncio.sleep(retry_delay)
                     continue
                 logger.error("connection error to %s after %d retries", endpoint, max_retries)
                 raise

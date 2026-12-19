@@ -457,6 +457,7 @@ async def test_a_candle_read_that_gives_up_still_holds_the_next_one() -> None:
     """The last refusal is as much news about the next second as the first was."""
 
     from ohlryn.live.exchange.bybit._rest import _MAX_RETRIES
+    from ohlryn.live.trace import TraceStage, trace_run
 
     refusals = [_candles_refused() for _ in range(_MAX_RETRIES + 1)]
     client, session = client_with(*refusals, _candles())
@@ -464,12 +465,23 @@ async def test_a_candle_read_that_gives_up_still_holds_the_next_one() -> None:
     client._candle_pacing = pacing
     sent = _stamp_requests(session, pacing)
 
-    with pytest.raises(ExchangeRateLimited):
+    records = []
+    with trace_run(records.append), pytest.raises(ExchangeRateLimited):
         await client.fetch_ohlcv("BTC/USDT:USDT", "15m", limit=3)
     gave_up_at = pacing.now
     await client.fetch_ohlcv("ETH/USDT:USDT", "15m", limit=3)
 
     assert sent[-1][1] > gave_up_at
+
+    wire = [row for row in records if row["stage"] == TraceStage.EXCHANGE_WIRE]
+    assert [row["attributes"]["http.request.resend_count"] for row in wire] == list(
+        range(_MAX_RETRIES + 1)
+    )
+    retries = [row for row in records if row["stage"] == TraceStage.EXCHANGE_RETRY]
+    assert len(retries) == _MAX_RETRIES
+    assert all(row["attributes"]["ohlryn.exchange.retry_reason"] == "rate_limit" for row in retries)
+    assert all(row["trace_id"] == wire[0]["trace_id"] for row in records)
+    assert sum(row["stage"] == TraceStage.EXCHANGE_WAIT for row in records) > len(wire)
 
 
 async def test_an_account_read_is_not_held_by_a_candle_refusal() -> None:
