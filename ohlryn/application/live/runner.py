@@ -73,7 +73,7 @@ from ohlryn.application.live.errors import (
     LiveVenueError,
     SafetyControlError,
 )
-from ohlryn.application.live.grid_state import prepared_grid_intent
+from ohlryn.application.live.grid_state import prepared_grid_intent, retired_grid_cancellations
 from ohlryn.application.live.handler import (
     CancelOrder,
     LeadingHandler,
@@ -1624,7 +1624,13 @@ class LiveApplication:
                     "during startup recovery"
                 )
         if store is not None:
-            await self._recover_prepared_grid(coordinator, venue, store, ledger)
+            await self._recover_prepared_grid(
+                coordinator,
+                venue,
+                store,
+                ledger,
+                open_ids={order.client_order_id for order in exchange_snapshot},
+            )
         unprojected = [
             order.client_order_id
             for order in coordinator.orders()
@@ -1658,6 +1664,8 @@ class LiveApplication:
         venue: IExchange,
         store: SqliteTradeStore,
         ledger: LivePositionLedger | None,
+        *,
+        open_ids: set[str],
     ) -> None:
         """Adopt only prepared attempts proved to exist under their saved ID."""
 
@@ -1704,10 +1712,35 @@ class LiveApplication:
                     if order.cumulative_filled_quantity == 0
                     or order.client_order_id in trade_order_ids
                 )
+                attempts = state.get("prepared_attempts")
+                if (
+                    isinstance(attempts, dict)
+                    and self._composition.config.runtime.event_sink is None
+                ):
+                    retired = {
+                        identity
+                        for identity, order in registered.items()
+                        if order is None
+                        and identity not in confirmed
+                        and identity not in attempts
+                        and identity not in open_ids
+                        and is_compact_grid_order_id(identity)
+                        and not coordinator.has_pending_fill_projection(identity)
+                    }
+                    if retired:
+                        runtime = RuntimeDirectory(self._composition.config.runtime.directory)
+                        confirmed.update(
+                            await asyncio.to_thread(
+                                retired_grid_cancellations,
+                                runtime.event_log_path,
+                                retired,
+                                strategy_id=strategy_id,
+                                symbol=symbol,
+                            )
+                        )
                 if confirmed != set(state.get("confirmed_terminal_ids", ())):
                     state = {**state, "confirmed_terminal_ids": sorted(confirmed)}
                     await store.set_kv(f"grid_ladder:{strategy_id}:{symbol}", state)
-                attempts = state.get("prepared_attempts")
                 if not isinstance(attempts, dict):
                     continue
                 for client_order_id in attempt_ids:
