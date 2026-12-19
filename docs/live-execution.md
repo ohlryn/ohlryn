@@ -11,6 +11,37 @@ order's identity, state, cumulative fill watermark, replay, timeout, and
 restart recovery. It composes an `IExchange`; it does not replace the connector
 or decide what a strategy should trade.
 
+## Inspect local execution traces
+
+The live runner writes `trace.jsonl` beside `bot.log` and the order ledger.
+Its background writer rotates daily and retains up to 30 rotated files.
+Use the standard-library script from a repository checkout with one runtime
+directory or one JSONL file.
+
+```sh
+python3 scripts/query_live_trace.py /path/to/runtime --summary --since 2026-12-19T00:00:00Z
+python3 scripts/query_live_trace.py /path/to/runtime --route '/api/v1/commands/{request_id}' --error-type 503
+python3 scripts/query_live_trace.py /path/to/runtime --trace-id TRACE_ID
+python3 scripts/query_live_trace.py /path/to/runtime --order-key ORDER_KEY
+```
+
+The summary groups completed requests by HTTP method and declared route. It
+counts statuses 400 and above, uncaught exceptions and cancellations as errors,
+and computes P50 and P95 by nearest rank. Time filters use completion time,
+including the lower bound and excluding the upper bound.
+
+Use the order key to follow one order across venue responses, durable events
+and later protection or reconciliation spans. The query counts repeated
+observations of the same durable event once. The connector span records a call
+into the venue adapter. Its wire children record HTTP attempts, with separate
+wait and retry spans. An acknowledgement reports the venue's reply and the
+fill event records the coordinator's application of a fill. Paper orders can
+produce acknowledgements and fills without a wire span. Command receipts record
+the durable command status alongside the enclosing API's HTTP outcome.
+
+Rotation, queue pressure and interruptions can leave gaps in the trace. The
+order ledger remains the source for durable execution state.
+
 ## Public boundary
 
 ```python

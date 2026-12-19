@@ -30,7 +30,35 @@ from datetime import datetime
 from enum import IntEnum
 from typing import Any
 
+from ohlryn.live.trace import TraceStage, trace_span
+
 logger = logging.getLogger("ohlryn.live")
+
+
+_WORK_LABELS = frozenset(
+    {
+        "Manual protection reassessment",
+        "account audit",
+        "account quantity",
+        "candle close",
+        "lead entry",
+        "manual levels",
+        "monitor",
+        "operator command",
+        "order deadlines",
+        "order update",
+        "portfolio resume",
+        "portfolio retry",
+        "price watch",
+        "protection after fill",
+        "protection retry",
+        "safety convergence",
+        "settled submission",
+        "stream reconnection",
+        "sweep",
+        "universe refresh",
+    }
+)
 
 
 class Priority(IntEnum):
@@ -368,7 +396,13 @@ class LiveScheduler:
             self._running = picked
         started = loop.time()
         try:
-            await run(now, payloads)
+            with trace_span(TraceStage.SCHEDULED_WORK, root=True) as trace:
+                trace["ohlryn.scheduler.priority"] = (
+                    picked[0].priority.name if isinstance(picked, list) else picked.priority.name
+                )
+                trace["ohlryn.scheduler.work"] = label if label in _WORK_LABELS else "other"
+                trace["ohlryn.scheduler.late_ns"] = int(late * 1_000_000_000)
+                await run(now, payloads)
         except asyncio.CancelledError:
             raise
         except BaseException as exc:

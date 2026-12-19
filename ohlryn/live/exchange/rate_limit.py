@@ -16,6 +16,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Protocol
 
+from ohlryn.live.trace import TraceStage, trace_span
+
 logger = logging.getLogger(__name__)
 
 
@@ -108,7 +110,8 @@ class AsyncRateLimiter:
         while (full := self._claim()) is not None:
             wait, used = full
             logger.warning("rate limit reached (%d/%d), sleeping %.2fs", used, self.max_calls, wait)
-            await self._clock.sleep(wait)
+            with trace_span(TraceStage.EXCHANGE_WAIT):
+                await self._clock.sleep(wait)
 
     async def try_acquire(self) -> bool:
         """Claim a slot if one is free right now, and never sleep for one.
@@ -181,7 +184,8 @@ class UsedWeightAdmission:
                 self.ceiling,
                 remaining,
             )
-            await self._clock.sleep(remaining)
+            with trace_span(TraceStage.EXCHANGE_WAIT):
+                await self._clock.sleep(remaining)
 
     def try_acquire(self, weight: int) -> bool:
         """Reserve headroom now without making background work sleep."""
@@ -211,18 +215,19 @@ class AsyncRequestAdmission:
 
     @asynccontextmanager
     async def slot(self, *, low_priority: bool = False) -> AsyncIterator[None]:
-        if low_priority:
-            async with self._condition:
-                await self._condition.wait_for(lambda: not self._low_active)
-                if self._normal_active:
-                    raise LowPriorityRequestDeferred
-                self._low_active = True
-        else:
-            async with self._condition:
-                # Order and account recovery never wait for a background
-                # request that is already on the wire.
-                self._normal_active += 1
-                self._condition.notify_all()
+        with trace_span(TraceStage.EXCHANGE_WAIT):
+            if low_priority:
+                async with self._condition:
+                    await self._condition.wait_for(lambda: not self._low_active)
+                    if self._normal_active:
+                        raise LowPriorityRequestDeferred
+                    self._low_active = True
+            else:
+                async with self._condition:
+                    # Order and account recovery never wait for a background
+                    # request that is already on the wire.
+                    self._normal_active += 1
+                    self._condition.notify_all()
 
         try:
             yield

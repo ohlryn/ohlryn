@@ -16,6 +16,7 @@ from ohlryn.application.live.control import ControlStore
 from ohlryn.application.live.monitoring import RuntimeMonitorSource
 from ohlryn.application.live.observation import LiveObservationSource
 from ohlryn.application.live.performance import LivePerformanceReader
+from ohlryn.live.trace import TraceStage, traced
 from ohlryn.server.auth import (
     basic_is_authorized,
     bearer_token,
@@ -27,6 +28,7 @@ from ohlryn.server.control import install_control_routes
 from ohlryn.server.dto import ObservationValueDTO, PerformanceDTO, SnapshotDTO
 from ohlryn.server.operator_auth import OperatorAuthorization
 from ohlryn.server.runtime import OperatorDocumentSource, ServedRuntime
+from ohlryn.server.trace import ApiTraceMiddleware
 
 #: Below this a body is compressed on the loop rather than in a worker thread,
 #: where the hop would cost more than the compression. It is also Starlette's
@@ -231,6 +233,7 @@ def create_app(
         )
 
     @app.get("/api/v1/snapshot", response_model=SnapshotDTO)
+    @traced(TraceStage.API_SNAPSHOT)
     async def get_snapshot() -> SnapshotDTO:
         return SnapshotDTO.from_observation(runtime.id, await runtime.reader.snapshot())
 
@@ -238,11 +241,13 @@ def create_app(
         "/api/v1/performance",
         response_model=ObservationValueDTO[PerformanceDTO],
     )
+    @traced(TraceStage.API_PERFORMANCE)
     async def get_performance() -> ObservationValueDTO[PerformanceDTO]:
         return ObservationValueDTO[PerformanceDTO].model_validate(
             await LivePerformanceReader(runtime.path).read()
         )
 
+    console_routes = []
     if bot_config is not None:
         # Included on this app rather than beside it so the authentication
         # middleware above covers these routes too. It matches on `/api/v1/`,
@@ -254,16 +259,17 @@ def create_app(
         # serves no screen should not pay for loading them.
         from ohlryn.server.console import create_router
 
-        app.include_router(
-            create_router(
-                bot_config,
-                registered=runtime,
-                workspace=workspace,
-                reference_directory=reference_directory,
-                live_path=live_config,
-            )
+        console = create_router(
+            bot_config,
+            registered=runtime,
+            workspace=workspace,
+            reference_directory=reference_directory,
+            live_path=live_config,
         )
+        app.include_router(console)
+        console_routes = console.routes
 
+    app.add_middleware(ApiTraceMiddleware, routes=lambda: [*app.routes, *console_routes])
     return app
 
 

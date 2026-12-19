@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Event
+from threading import Event, current_thread, main_thread
 from typing import Any
 
 from ohlryn.acquisition import AcquisitionError, TransferPolicy
@@ -290,6 +292,26 @@ def result_messages(job: DownloadJob, result: Any) -> tuple[str, list[tuple[str,
     return ("failed" if not result.complete else "success" if result.written else "skip"), messages
 
 
+@contextmanager
+def _defer_default_sigint() -> Iterator[Callable[[], bool]]:
+    requested = False
+
+    def record_request(_signum: int, _frame: Any) -> None:
+        # Raising here can interrupt futures.wait while it holds future locks.
+        nonlocal requested
+        requested = True
+
+    previous = signal.getsignal(signal.SIGINT)
+    if current_thread() is not main_thread() or previous is not signal.default_int_handler:
+        yield lambda: False
+        return
+    signal.signal(signal.SIGINT, record_request)
+    try:
+        yield lambda: requested
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 def run_download(args: argparse.Namespace) -> int:
     from ohlryn.application.download_progress import DownloadProgress
 
@@ -332,7 +354,7 @@ def run_download(args: argparse.Namespace) -> int:
         with acquisition_scope(control):
             return jobs[identifier].action()
 
-    with DownloadProgress(jobs, workers) as progress:
+    with _defer_default_sigint() as interrupted, DownloadProgress(jobs, workers) as progress:
 
         def finish(future: Future[Any], identifier: int) -> None:
             job = jobs[identifier]
@@ -362,10 +384,10 @@ def run_download(args: argparse.Namespace) -> int:
             progress.finished(identifier, state, messages)
 
         try:
-            while pending or running:
+            while (pending or running) and not interrupted():
                 for identifier in list(pending):
                     job = jobs[identifier]
-                    if len(running) >= workers:
+                    if interrupted() or len(running) >= workers:
                         break
                     if not job.dependencies <= results.keys() or held & job.destinations:
                         continue
@@ -376,8 +398,14 @@ def run_download(args: argparse.Namespace) -> int:
                         continue
                     held.update(job.destinations)
                     progress.started(identifier)
+                    if interrupted():
+                        break
                     running[pool.submit(execute, identifier)] = identifier
+                if interrupted():
+                    break
                 done, _ = wait(running, timeout=0.1, return_when=FIRST_COMPLETED)
+                if interrupted():
+                    break
                 while True:
                     try:
                         identifier, phase, detail = events.get_nowait()
@@ -390,13 +418,14 @@ def run_download(args: argparse.Namespace) -> int:
                 progress.refresh()
         except KeyboardInterrupt:
             cancelled.set()
-            for future in running:
-                future.cancel()
-            progress.cancelled()
         finally:
             # Cooperative request/budget/backoff/write checks stop extra work;
             # an in-flight HTTP operation retains its configured transport timeout.
-            if cancelled.is_set():
+            if interrupted() or cancelled.is_set():
+                cancelled.set()
+                for future in running:
+                    future.cancel()
+                progress.cancelled()
                 while unfinished := [future for future in running if not future.done()]:
                     wait(unfinished, timeout=0.1, return_when=FIRST_COMPLETED)
                     progress.refresh()
@@ -416,7 +445,7 @@ def run_download(args: argparse.Namespace) -> int:
             + ", ".join(plan.unclassified),
             flush=True,
         )
-    if cancelled.is_set():
+    if interrupted() or cancelled.is_set():
         return 130
     if refused:
         print(f"not acquired: {len(refused)} of {len(refused) + len(acquired)}", file=sys.stderr)

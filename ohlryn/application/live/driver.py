@@ -135,6 +135,7 @@ from ohlryn.live._order_identity import (
     new_position_order_id,
 )
 from ohlryn.live._quantity import quantity_difference
+from ohlryn.live.trace import TraceStage, trace_current, trace_key, traced
 from ohlryn.models.trade import (
     EntryCandidate,
     EntryTargetContext,
@@ -4067,6 +4068,7 @@ class LiveStrategyDriver:
             for order in context.order_book.pending(symbol, strategy_id=self.strategy_id)
         )
 
+    @traced(TraceStage.STRATEGY_SIGNAL)
     async def _candle_decision(
         self,
         context: LiveContext,
@@ -4075,8 +4077,13 @@ class LiveStrategyDriver:
     ) -> tuple[OrderCommand, ...]:
         """What this instrument's last closed candle asked for, asked once."""
 
+        trace = trace_current(TraceStage.STRATEGY_SIGNAL)
+        if trace is not None:
+            trace["ohlryn.instrument.key"] = trace_key("instrument", symbol)
         raw = view.load_ohlcv_data(symbol, self._requirements.primary_timeframe)
         if raw.empty:
+            if trace is not None:
+                trace["ohlryn.strategy.result"] = "no_candle"
             return ()
         closed_at = _as_utc(raw.index[-1])
         working = self._working.get(symbol)
@@ -4092,6 +4099,8 @@ class LiveStrategyDriver:
             # answered. What it asked for does not change while that is true,
             # so the next attempt is placed rather than the decision re-taken.
             commands = self._place(context, symbol, working)
+            if trace is not None:
+                trace["ohlryn.strategy.result"] = "planned" if commands else "waiting"
             if symbol not in self._working:
                 self._decided_through[symbol] = closed_at
             return commands
@@ -4104,15 +4113,21 @@ class LiveStrategyDriver:
             # that declines this time is not asked again until another one.
             refused = self._refused_entry(context, symbol, closed_at)
             if refused is None:
+                if trace is not None:
+                    trace["ohlryn.strategy.result"] = "already_decided"
                 return ()
 
         await self._publish_analysis(symbol, view, raw, closed_at)
 
         row = view.get_latest_bar(symbol, self._requirements.primary_timeframe, self._data_as_of())
         if row is None:  # pragma: no cover - a published prefix always has a last row
+            if trace is not None:
+                trace["ohlryn.strategy.result"] = "no_candle"
             return ()
 
         if self._missed_after_close(closed_at):
+            if trace is not None:
+                trace["ohlryn.strategy.result"] = "missed_close"
             # A strategy filling after the close decides a session's last
             # candle then or not at all: its backtest never acts on it at the
             # next session's open, which is where this run now is.
@@ -4126,12 +4141,16 @@ class LiveStrategyDriver:
             self._decided_through[symbol] = closed_at
             return ()
         if not is_order_eligible(self._calendar, self._now) and not self._after_close(symbol):
+            if trace is not None:
+                trace["ohlryn.strategy.result"] = "session_closed"
             # Outside this strategy's own sessions. A deferral rather than an
             # answer: the candle is left undecided, so the standing signal is
             # acted on when the session opens instead of being walked past.
             self._session_closed = True
             return ()
         if context.order_book.has_pending(symbol, strategy_id=self.strategy_id):
+            if trace is not None:
+                trace["ohlryn.strategy.result"] = "order_pending"
             # An order this process already asked for is still working, so
             # deciding would be asking for a second position on one signal.
             # This is a deferral and not an answer: the candle is left
@@ -4148,6 +4167,15 @@ class LiveStrategyDriver:
             self._reasked.setdefault(symbol, set()).add(refused)
         commands = await self._decide(context, symbol, row, position, closed_at)
         self._record_signal(symbol, row, position, closed_at, commands)
+        if trace is not None:
+            if commands:
+                trace["ohlryn.strategy.result"] = "planned"
+            elif "ohlryn.strategy.result" not in trace:
+                trace["ohlryn.strategy.result"] = (
+                    "entry_not_planned"
+                    if self._signals[symbol]["decision"] and position is None
+                    else "no_signal"
+                )
         if symbol not in self._working and not self._in_lead_window(self._candle):
             # A candle decided early was decided on a bar still being written.
             # Leaving the cursor where it was is what lets the same candle be
@@ -5081,6 +5109,7 @@ class LiveStrategyDriver:
         price: float,
         closed_at: datetime,
     ) -> tuple[OrderCommand, ...]:
+        trace = trace_current(TraceStage.STRATEGY_SIGNAL)
         for side in entry_signals(
             enter_long=_flag(row, "enter_long"),
             enter_short=_flag(row, "enter_short"),
@@ -5091,8 +5120,12 @@ class LiveStrategyDriver:
             # why this walks a sequence rather than resolving to one side.
             target = await self._entry_target(context, symbol, side, price, row)
             if target is None:
+                if trace is not None:
+                    trace["ohlryn.strategy.result"] = "no_entry_target"
                 continue
             if self._ranks:
+                if trace is not None:
+                    trace["ohlryn.strategy.result"] = "ranking_candidate"
                 # A ranking strategy chooses between instruments, so this one
                 # is a candidate rather than a decision. An unreached breakout
                 # is not offered at all: a candidate is an entry that would
@@ -5113,6 +5146,8 @@ class LiveStrategyDriver:
                 pair=symbol,
                 side=side,
             ):
+                if trace is not None:
+                    trace["ohlryn.strategy.result"] = "entry_declined"
                 continue
             # Asked only where no level has been chosen. A target the price had
             # to reach is already the strategy's answer to how this entry
@@ -5143,6 +5178,8 @@ class LiveStrategyDriver:
             )
             amount = _entry_amount(stake, entry_price, self._sizing_leverage())
             if amount is None:
+                if trace is not None:
+                    trace["ohlryn.strategy.result"] = "entry_size_unavailable"
                 continue
             decision = _ENTRY_LONG if side is PositionSide.LONG else _ENTRY_SHORT
             order_side = OrderSide.BUY if side is PositionSide.LONG else OrderSide.SELL
