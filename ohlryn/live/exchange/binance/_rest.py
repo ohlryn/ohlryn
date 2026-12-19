@@ -52,6 +52,7 @@ import pandas as pd
 
 from ohlryn.data.timeframes import parse_timeframe
 from ohlryn.instrument_classification import binance_product_class
+from ohlryn.linear_perpetuals import linear_balance_currency
 from ohlryn.live._quantity import quantity_total
 from ohlryn.live.catalog import (
     InstrumentCatalogEntry,
@@ -410,6 +411,8 @@ class BinanceFuturesClient(IExchange):
         api_key: Secret | None = None,
         secret_key: Secret | None = None,
         testnet: bool = False,
+        *,
+        balance_currency: str = "USDT",
     ) -> None:
         if (api_key is None) != (secret_key is None):
             raise TypeError("api_key and secret_key are given together or not at all")
@@ -418,6 +421,7 @@ class BinanceFuturesClient(IExchange):
         ):
             raise TypeError("api_key and secret_key must be Secret values")
         self.name = "binance"
+        self.balance_currency = linear_balance_currency(balance_currency)
         self.api_key = api_key
         self.secret_key = secret_key
         self.testnet = testnet
@@ -977,18 +981,19 @@ class BinanceFuturesClient(IExchange):
         return f"{floor_to_step(amount, step, tolerance=tolerance):f}"
 
     def get_all_futures_pairs(self) -> list[str]:
-        """Every trading USDT perpetual, in Ohlryn pair spelling."""
+        """Every trading perpetual for this wallet, in Ohlryn pair spelling."""
 
         pairs = []
+        currency = self.balance_currency
         for symbol_data in self.exchange_info.get("symbols", []):
             raw = symbol_data["symbol"]
-            if not raw.endswith("USDT"):
+            if not raw.endswith(currency) or symbol_data.get("marginAsset", currency) != currency:
                 continue
             if symbol_data.get("status") != "TRADING":
                 continue
             if symbol_data.get("contractType") != "PERPETUAL":
                 continue
-            pairs.append(f"{raw[: -len('USDT')]}/USDT:USDT")
+            pairs.append(instrument_id(raw.removesuffix(currency), currency))
         return pairs
 
     def get_instrument_catalog(self) -> InstrumentCatalogSnapshot:

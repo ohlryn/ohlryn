@@ -31,7 +31,7 @@ export const PositionAllocationChart = ({ positions, accountBalance }: Props) =>
 
         const posSlices = positions.map((pos, i) => {
             const margin = Math.abs(pos.amount * pos.entry_price) / pos.leverage;
-            const label = pos.pair.replace('/USDT:USDT', '').replace('/USDT', '');
+            const label = pos.pair.replace(/\/(USDT|USDC)(?::\1)?$/, '');
             return { label, value: margin, percent: 0, color: COLORS[i % COLORS.length] };
         });
 

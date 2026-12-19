@@ -28,6 +28,7 @@ from urllib.parse import urlencode
 import pandas as pd
 
 from ohlryn.data.timeframes import parse_timeframe
+from ohlryn.linear_perpetuals import bybit_symbol, linear_balance_currency
 from ohlryn.live._quantity import quantity_total
 from ohlryn.live.catalog import (
     InstrumentCatalogEntry,
@@ -252,7 +253,16 @@ class BybitFuturesClient(IExchange):
     REQUIRED_CREDENTIALS = ("api_key", "secret_key")
     INSTRUMENT_CATALOG_SUPPORTED = True
 
-    def __init__(self, api_key: Secret | None = None, secret_key: Secret | None = None) -> None:
+    def clean_symbol(self, symbol: str) -> str:
+        return bybit_symbol(symbol)
+
+    def __init__(
+        self,
+        api_key: Secret | None = None,
+        secret_key: Secret | None = None,
+        *,
+        balance_currency: str = "USDT",
+    ) -> None:
         if (api_key is None) != (secret_key is None):
             raise TypeError("api_key and secret_key are given together or not at all")
         if api_key is not None and (
@@ -260,6 +270,7 @@ class BybitFuturesClient(IExchange):
         ):
             raise TypeError("api_key and secret_key must be Secret values")
         self.name = "bybit"
+        self.balance_currency = linear_balance_currency(balance_currency)
         self.api_key = api_key
         self.secret_key = secret_key
         self._session: Any = None
@@ -955,7 +966,7 @@ class BybitFuturesClient(IExchange):
         while True:
             params: dict[str, Any] = {
                 "category": "linear",
-                "settleCoin": "USDT",
+                "settleCoin": self.balance_currency,
                 "limit": 200,
             }
             if cursor:
@@ -1082,7 +1093,7 @@ class BybitFuturesClient(IExchange):
         if symbol:
             params["symbol"] = self.clean_symbol(symbol)
         else:
-            params["settleCoin"] = "USDT"
+            params["settleCoin"] = self.balance_currency
         orders: list[ExchangeOrder] = []
         cursor: str | None = None
         seen: set[str] = set()

@@ -173,6 +173,19 @@ example directory. Its demo connector is offline and orders stay disabled:
 }
 ```
 
+**One settlement currency per bot.** For USDC perpetuals on Binance or Bybit,
+set `account.settlement_currency` to `"USDC"` and list matching contracts such
+as `"BTC/USDC:USDC"` in `instruments`. For an exchange-selected universe, set
+`live.instrument_universe.quote` to `"USDC"` as well. Position sizing applies
+each strategy's `capital_weight` to the selected wallet balance. Balances in
+other currencies do not contribute.
+
+To run the same strategy in both USDT and USDC, use one bot per currency,
+separate account or subaccount credentials, and a distinct `runtime.directory`
+for each bot. Start a separate paper book for each currency too. Changing the
+setting does not convert an existing paper balance or change the exchange's
+collateral settings.
+
 | Field | What it states |
 |---|---|
 | `workspace.path` | Directory put on the import path while your strategy and plugins resolve, so a run keeps its code beside its config |

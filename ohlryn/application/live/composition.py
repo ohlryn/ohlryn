@@ -50,6 +50,7 @@ from ohlryn.live.exchange.declarations import (
     VenueDeclarations,
     credential_names,
 )
+from ohlryn.live.instruments import LINEAR_PERPETUAL_ID
 from ohlryn.strategy import IStrategy
 from ohlryn.strategy.loader import (
     DiagnosticStatus,
@@ -115,6 +116,7 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
             testnet=venue_settings.testnet,
             token_cache_path=_token_cache_path(config),
             public_only=paper,
+            balance_currency=config.account.settlement_currency,
         )
         _validate_execution_policies(delegate, config.strategies)
         # Read here, where the venue first exists, so a malformed declaration is
@@ -130,6 +132,7 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
             declarations = VenueDeclarations.of(delegate)
         except (VenueDeclarationError, AttributeError) as exc:
             raise LivePluginError(f"live connector {reference!r} declares {exc}") from exc
+        _validate_settlement(declarations, delegate, config)
         _validate_dynamic_universe(declarations, delegate, config)
         _validate_cash_account(declarations, delegate, config)
         # One copy of each candle series for the whole run: strategies reading
@@ -264,6 +267,35 @@ def _validate_execution_policies(
                 f"venue {venue.name!r} does not support {policy.order_type.value}/"
                 f"{policy.time_in_force.value} for strategy {shared.strategy_id!r}; "
                 f"supported time_in_force values: {stated}"
+            )
+
+
+def _validate_settlement(
+    declarations: VenueDeclarations, venue: IExchange, config: LiveRunConfig
+) -> None:
+    """One linear account sizes all its strategies against one wallet."""
+    if declarations.instrument_id_grammar != LINEAR_PERPETUAL_ID:
+        return
+    currency = venue.balance_currency
+    configured = config.account.settlement_currency
+    if configured is not None and configured != currency:
+        raise LiveConfigError(
+            f"account.settlement_currency {configured!r} does not match "
+            f"the {venue.name} connector's balance currency {currency!r}"
+        )
+    for strategy in config.strategies:
+        for instrument in strategy.instrument_ids:
+            match = LINEAR_PERPETUAL_ID.pattern.fullmatch(instrument)
+            if match and match["quote"] != currency:
+                raise LiveConfigError(
+                    f"strategy {strategy.strategy_id!r} instrument {instrument!r} "
+                    f"does not settle in account.settlement_currency {currency!r}"
+                )
+        universe = strategy.instrument_universe
+        if universe is not None and universe.quote != currency:
+            raise LiveConfigError(
+                f"strategy {strategy.strategy_id!r} instrument_universe.quote {universe.quote!r} "
+                f"does not match account.settlement_currency {currency!r}"
             )
 
 
@@ -432,20 +464,22 @@ def _token_cache_path(config: LiveRunConfig) -> Path:
 
 
 def _accepts_token_cache(factory: object) -> bool:
-    """Whether this connector keeps a token between processes at all.
+    return _declares_keyword(factory, "token_cache_path")
 
-    Same benefit of the doubt as :func:`_accepts_testnet`: a signature that
-    cannot be read, or one taking arbitrary keywords, is left alone. A
-    connector that does not take the keyword is simply not offered a path.
-    """
+
+def _declares_keyword(factory: object, name: str) -> bool:
+    """Pass optional settings only to a factory that explicitly names them."""
 
     try:
         parameters = inspect.signature(factory).parameters  # type: ignore[arg-type]
     except (TypeError, ValueError):  # pragma: no cover - builtins and C callables
         return False
-    if any(parameter.kind is parameter.VAR_KEYWORD for parameter in parameters.values()):
+    if any(p.kind is p.VAR_KEYWORD for p in parameters.values()):
         return False
-    return "token_cache_path" in parameters
+    return name in parameters and parameters[name].kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
 
 
 def _venue(
@@ -455,6 +489,7 @@ def _venue(
     testnet: bool,
     token_cache_path: Path | None = None,
     public_only: bool = False,
+    balance_currency: str | None = None,
 ) -> IExchange:
     """Build the connector, asking for a rehearsal endpoint only when one is stated.
 
@@ -479,6 +514,8 @@ def _venue(
     keywords: dict[str, object] = {**credentials}
     if testnet:
         keywords["testnet"] = True
+    if balance_currency is not None and _declares_keyword(factory, "balance_currency"):
+        keywords["balance_currency"] = balance_currency
     if token_cache_path is not None and _accepts_token_cache(factory):
         keywords["token_cache_path"] = token_cache_path
     try:

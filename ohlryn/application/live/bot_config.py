@@ -318,6 +318,7 @@ class AccountSettings:
 
     margin_policy: str
     max_leverage: float | None
+    settlement_currency: str | None = None
 
 
 def read_account(document: Mapping[str, Any]) -> AccountSettings:
@@ -331,6 +332,9 @@ def read_account(document: Mapping[str, Any]) -> AccountSettings:
     account = document.get("account")
     if not isinstance(account, Mapping):
         raise LiveConfigError("bot config requires an account")
+    currency = account.get("settlement_currency")
+    if "settlement_currency" in account and (not isinstance(currency, str) or not currency.strip()):
+        raise LiveConfigError("account.settlement_currency must be a non-empty currency code")
     margin = account.get("margin")
     if not isinstance(margin, Mapping):
         raise LiveConfigError("bot config requires account.margin")
@@ -338,11 +342,15 @@ def read_account(document: Mapping[str, Any]) -> AccountSettings:
     if policy not in _MARGIN_POLICIES:
         raise LiveConfigError(f"account.margin.policy must be one of {list(_MARGIN_POLICIES)}")
     stated = margin.get("max_leverage")
-    if stated is None:
-        return AccountSettings(margin_policy=policy, max_leverage=None)
-    if type(stated) is bool or not isinstance(stated, (int, float)) or not stated > 0:
+    if stated is not None and (
+        type(stated) is bool or not isinstance(stated, (int, float)) or not stated > 0
+    ):
         raise LiveConfigError("account.margin.max_leverage must be a number above zero")
-    return AccountSettings(margin_policy=policy, max_leverage=float(stated))
+    return AccountSettings(
+        margin_policy=policy,
+        max_leverage=None if stated is None else float(stated),
+        settlement_currency=currency,
+    )
 
 
 def read_venue(document: Mapping[str, Any]) -> VenueSettings:
