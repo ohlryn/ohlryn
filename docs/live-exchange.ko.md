@@ -59,7 +59,7 @@ artifact로 새어 나갈 수 없습니다. 이 패키지는 계좌와 비밀값
 ### credential 없이: 공개 시장만
 
 Binance와 Bybit 커넥터는 credential 없이도 만들 수 있습니다. 모의 거래(paper)
-실행이 시장을 읽는 방식입니다([모의 거래](guide/live-trading.md#모의-거래paper)).
+실행이 시장을 읽는 방식입니다([모의 거래](guide/paper-trading.md)).
 
 ```python
 market = BinanceFuturesClient()  # both keys or neither

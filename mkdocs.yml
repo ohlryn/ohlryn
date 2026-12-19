@@ -106,6 +106,13 @@ nav:
   - Live operations:
       - guide/account-and-trading.md
       - guide/live-trading.md
+      - guide/live-configuration.md
+      - guide/live-orders.md
+      - guide/live-protection.md
+      - guide/paper-trading.md
+      - guide/live-safety.md
+      - guide/live-recovery.md
+      - guide/live-costs.md
       - guide/monitoring-and-notifications.md
       - guide/deploying.md
       - guide/operator-controls.md

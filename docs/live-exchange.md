@@ -64,7 +64,7 @@ mapping between an account and its secret.
 
 Binance and Bybit connectors can be built with no credentials at all, which
 is how a paper run reads the market (see
-[Paper trading](guide/live-trading.md#paper-trading)):
+[Paper trading](guide/paper-trading.md)):
 
 ```python
 market = BinanceFuturesClient()  # both keys or neither

@@ -251,7 +251,7 @@ SERVER_NAME=trading1
 
 KIS 봇은 `venue.market: "stock"`과 인증 변수 이름을 기록합니다. `KIS_HTS_ID`는 값이 있을 때만 포함합니다. `account.margin.policy: "cash"`가 필수이며 검증 백테스트도 레버리지 1·공매도 금지로 실행합니다.
 
-- [모의 거래](live-trading.md#모의-거래paper) — `ACCOUNT=paper`에는 시세 인증용 `KIS_APP_KEY`와 `KIS_APP_SECRET`만 넣으세요. **`KIS_ACCOUNT_NO`를 넣으면 실제 주문에 필요한 정보가 모두 갖춰집니다.** 모의 계좌도 거래소 시간을 따릅니다.
+- [모의 거래](paper-trading.md) — `ACCOUNT=paper`에는 시세 인증용 `KIS_APP_KEY`와 `KIS_APP_SECRET`만 넣으세요. **`KIS_ACCOUNT_NO`를 넣으면 실제 주문에 필요한 정보가 모두 갖춰집니다.** 모의 계좌도 거래소 시간을 따릅니다.
 - 활성 봇끼리 앱 키를 공유하지 마세요. 앱마다 요청 한도가 있으며 배포 검사가 중복 키와 모의 계좌번호를 확인합니다.
 - [Reference 갱신](#reference-갱신) — 봇과 같은 환경 파일과 토큰으로 초당 최대 2회 요청합니다.
 
@@ -263,7 +263,7 @@ KIS 봇은 `venue.market: "stock"`과 인증 변수 이름을 기록합니다. `
 `ACCOUNT=paper`이면 조립 문서는 `runtime.orders: "enabled"`를 그대로 두고 자격증명
 대신 `venue.paper`를 적는다. 그래서 봇은 거래소의 실제 시장으로 판단하고, 주문은
 runtime 디렉터리의 paper 계좌에서 백테스트가 가정한 시작 현금·수수료·슬리피지로 체결한다
-([모의 거래](live-trading.md#모의-거래paper)).
+([모의 거래](paper-trading.md)).
 
 같은 verified run gate를 거친다. 거래소
 시세를 읽는 데 필요한 키만 있으면 되고(Binance·Bybit는 없음, KIS는 앱 키 둘), 어떤
@@ -442,7 +442,7 @@ ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest> --yes
 
 1. 패키지와 봉인된 후보, 검증 실행을 두 묶음으로 보냅니다. 대상에서 파일별 지문을 대조하고 환경 파일은 개별 검증합니다.
 2. 릴리스를 설치하고 `live doctor`를 실행합니다. 후보 활성화 후 서비스 설정을 `.before`에 백업하고 needrestart 제외를 확인합니다.
-3. **봇을 시작하는 배포는 첫 진입을 허용할 수 있습니다.** 재시작 직전에 처음 만든 런타임의 `uninitialized` 잠금만 해제합니다. `enabled = false`이거나 잠금을 읽지 못하면 해제하지 않습니다. 기존 사고는 해당 ID로 `live safety re-arm`해야 합니다. [안전 제어](live-trading.md#runtime-safety-control)
+3. **봇을 시작하는 배포는 첫 진입을 허용할 수 있습니다.** 재시작 직전에 처음 만든 런타임의 `uninitialized` 잠금만 해제합니다. `enabled = false`이거나 잠금을 읽지 못하면 해제하지 않습니다. 기존 사고는 해당 ID로 `live safety re-arm`해야 합니다. [안전 제어](live-safety.md#실행-중-안전-제어)
 
 **결과 확인**
 

@@ -25,6 +25,10 @@ The market example uses `examples/trading-workflow/bot.jsonc`. Its settings diff
 
 Live orders can cause financial loss. Review [supported behavior](live-trading.md) and [account checks](account-and-trading.md) first. See [monitoring and alerts](monitoring-and-notifications.md) for an operating bot.
 
+- [Bot and exchange settings](live-configuration.md) · [Strategy and order settings](live-orders.md) · [Stops, targets and shared accounts](live-protection.md)
+- [Paper trading](paper-trading.md) · [Order permissions and safety controls](live-safety.md) · [Restart, recovery and logs](live-recovery.md)
+- [Trading costs and verification](live-costs.md)
+
 [Configuration fields](../backtest-config-reference.md) · [Troubleshooting](troubleshooting.md)
 
 ## Look up details when needed

@@ -76,7 +76,7 @@ With the virtual environment active, run `ohlryn init my-project` outside the ch
 
 - [Write a strategy](https://ohlryn.github.io/ohlryn/guide/writing-a-strategy/) · [Prepare data](https://ohlryn.github.io/ohlryn/guide/data/) · [Configure a backtest](https://ohlryn.github.io/ohlryn/guide/configuration/)
 - [Check supported markets and limits](https://ohlryn.github.io/ohlryn/#current-support) · [Trading calendars](https://ohlryn.github.io/ohlryn/trading-calendar/) ([source](docs/trading-calendar.md))
-- [Try paper trading](https://ohlryn.github.io/ohlryn/guide/live-trading/#paper-trading) · [Monitor a bot](https://ohlryn.github.io/ohlryn/guide/monitoring-and-notifications/)
+- [Try paper trading](https://ohlryn.github.io/ohlryn/guide/paper-trading/) · [Monitor a bot](https://ohlryn.github.io/ohlryn/guide/monitoring-and-notifications/)
 
 **Live orders are disabled by default.** Before connecting an account, review the [live trading requirements](https://ohlryn.github.io/ohlryn/guide/account-and-trading/). To install the optional connectors from the repository root, run `python -m pip install -e '.[live]'`.
 
