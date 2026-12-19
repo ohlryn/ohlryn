@@ -8,22 +8,32 @@ The completion timestamp uses the Unix clock and the duration is monotonic.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import wraps
 from secrets import token_hex
 from time import perf_counter_ns, time_ns
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, NotRequired, ParamSpec, TypedDict, TypeVar
 
 
 class TraceStage(StrEnum):
     LIVE_RUN = "live.run"
+    HTTP_REQUEST = "http.server.request"
+    API_SNAPSHOT = "api.snapshot"
+    API_PERFORMANCE = "api.performance"
+    API_VENUE_READ = "api.venue_read"
+    API_TRADE_READ = "api.trade_read"
+    API_CHART_READ = "api.chart_read"
+    API_COMMAND = "api.command"
 
 
 _Outcome = Literal["ok", "error", "cancelled"]
-_ErrorCode = Literal["timeout", "exception"]
+TraceAttributes = dict[str, str | int]
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
 
 
 TraceRecord = TypedDict(
@@ -35,9 +45,11 @@ TraceRecord = TypedDict(
         "parent_span_id": str | None,
         "timestamp_ns": int,
         "duration_ns": int,
+        "started_at_ns": NotRequired[int],
+        "attributes": NotRequired[TraceAttributes],
         "stage": TraceStage,
         "outcome": _Outcome,
-        "error.type": NotRequired[_ErrorCode],
+        "error.type": NotRequired[str],
     },
 )
 
@@ -52,6 +64,8 @@ class _Run:
 class _Span:
     trace_id: str
     span_id: str
+    stage: TraceStage
+    attributes: TraceAttributes
 
 
 _run: ContextVar[_Run | None] = ContextVar("trace_run", default=None)
@@ -78,21 +92,23 @@ def trace_run(submit: Callable[[TraceRecord], None]) -> Iterator[None]:
 
 
 @contextmanager
-def trace_span(stage: TraceStage, *, root: bool = False) -> Iterator[None]:
+def trace_span(stage: TraceStage, *, root: bool = False) -> Iterator[TraceAttributes]:
     """Record the completed span. Use root for independent work in the run."""
     run = _run.get()
     if run is None or type(stage) is not TraceStage:
-        yield
+        yield {}
         return
 
     parent = None if root else _span.get()
-    span = _Span(_id(16) if parent is None else parent.trace_id, _id(8))
+    attributes: TraceAttributes = {}
+    span = _Span(_id(16) if parent is None else parent.trace_id, _id(8), stage, attributes)
     span_token = _span.set(span)
     started = perf_counter_ns()
+    started_at = time_ns()
     outcome: _Outcome = "ok"
-    error: _ErrorCode | None = None
+    error: str | None = None
     try:
-        yield
+        yield attributes
     except asyncio.CancelledError:
         outcome = "cancelled"
         raise
@@ -102,16 +118,44 @@ def trace_span(stage: TraceStage, *, root: bool = False) -> Iterator[None]:
         raise
     finally:
         _span.reset(span_token)
+        classified = attributes.pop("error.type", None)
+        if isinstance(classified, str):
+            error = classified
+            if outcome == "ok":
+                outcome = "error"
         record: TraceRecord = {
             "run_id": run.run_id,
             "trace_id": span.trace_id,
             "span_id": span.span_id,
             "parent_span_id": None if parent is None else parent.span_id,
             "timestamp_ns": time_ns(),
+            "started_at_ns": started_at,
             "duration_ns": perf_counter_ns() - started,
             "stage": stage,
             "outcome": outcome,
         }
         if error is not None:
             record["error.type"] = error
+        if attributes:
+            record["attributes"] = attributes.copy()
         run.submit(record)
+
+
+def trace_current(stage: TraceStage) -> TraceAttributes | None:
+    """Access the current span from a boundary that observes a handled result."""
+    span = _span.get()
+    return span.attributes if span is not None and span.stage is stage else None
+
+
+def traced(
+    stage: TraceStage,
+) -> Callable[[Callable[_P, Awaitable[_T]]], Callable[_P, Awaitable[_T]]]:
+    def decorate(function: Callable[_P, Awaitable[_T]]) -> Callable[_P, Awaitable[_T]]:
+        @wraps(function)
+        async def call(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+            with trace_span(stage):
+                return await function(*args, **kwargs)
+
+        return call
+
+    return decorate

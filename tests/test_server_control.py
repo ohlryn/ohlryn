@@ -333,3 +333,48 @@ def test_a_pause_done_before_the_inbox_got_busy_reads_as_done(tmp_path, monkeypa
     )
 
     assert response.json()["status"] == "completed"
+
+
+def test_api_trace_separates_http_and_command_results(tmp_path):
+    from ohlryn.live.trace import TraceStage, trace_run
+
+    app = client_for(tmp_path).app
+
+    @app.get("/api/v1/fixture/{key}")
+    async def fixture(key: str):
+        if key == "unavailable":
+            from ohlryn.server.console.router import _unavailable
+
+            raise _unavailable("market", "runtime-stale")
+        raise RuntimeError(key)
+
+    records = []
+    with trace_run(records.append), TestClient(app, raise_server_exceptions=False) as client:
+        assert client.get("/api/v1/commands/private-key").status_code == 401
+        assert client.get("/api/v1/snapshot", headers=basic()).status_code == 200
+        assert client.get("/api/v1/fixture/unavailable", headers=basic()).status_code == 503
+        assert client.get("/api/v1/fixture/private-key", headers=basic()).status_code == 500
+        assert (
+            client.post(
+                "/api/v1/commands",
+                headers=basic(),
+                json={"request_id": "private-key", "action": "stop"},
+            ).status_code
+            == 202
+        )
+
+    requests = [row for row in records if row["stage"] == TraceStage.HTTP_REQUEST]
+    assert [row["attributes"]["http.response.status_code"] for row in requests] == [
+        401,
+        200,
+        503,
+        500,
+        202,
+    ]
+    assert requests[0]["attributes"]["http.route"] == "/api/v1/commands/{request_id}"
+    assert requests[2]["attributes"]["ohlryn.api.unavailable_reason"] == "runtime-stale"
+    assert requests[3]["attributes"]["http.response.started"] == 0
+    receipt = next(row for row in records if row["stage"] == TraceStage.API_COMMAND)
+    assert receipt["attributes"]["ohlryn.command.status"] == "completed"
+    assert receipt["parent_span_id"] == requests[-1]["span_id"]
+    assert "private-key" not in repr(records)

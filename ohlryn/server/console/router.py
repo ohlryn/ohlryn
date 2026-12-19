@@ -50,6 +50,7 @@ from ohlryn.application.live.trade_store import (
 )
 from ohlryn.data import parse_timeframe
 from ohlryn.live import is_compact_grid_order_id
+from ohlryn.live.trace import TraceStage, trace_current, traced
 from ohlryn.reference import build_reference_identity
 from ohlryn.server.console.capital import with_capital
 from ohlryn.server.console.files import event_logs, runtime_logs, strategy_sources
@@ -99,7 +100,10 @@ logger = logging.getLogger(__name__)
 _DISPLAY_PRECISION = 2
 
 
-def _unavailable(section: str, reason: str) -> HTTPException:
+def _unavailable(section: str, reason: str, *, trace_reason: str | None = None) -> HTTPException:
+    attributes = trace_current(TraceStage.HTTP_REQUEST)
+    if attributes is not None:
+        attributes["ohlryn.api.unavailable_reason"] = trace_reason or reason
     return HTTPException(
         503, detail={"availability": "unavailable", "section": section, "reason": reason}
     )
@@ -114,13 +118,20 @@ async def _asked_of_the_venue(section: str, answer: Awaitable[Any]) -> Any:
     """
 
     try:
-        return await answer
+        return await _venue_answer(answer)
     except HTTPException:
         raise
     except Exception as exc:
         logger.warning("%s: the venue could not answer", section, exc_info=True)
         # The venue's own message can carry its request or response; it stays in the log.
-        raise _unavailable(section, f"venue-error:{type(exc).__name__}") from None
+        raise _unavailable(
+            section, f"venue-error:{type(exc).__name__}", trace_reason="venue-error"
+        ) from None
+
+
+@traced(TraceStage.API_VENUE_READ)
+async def _venue_answer(answer: Awaitable[Any]) -> Any:
+    return await answer
 
 
 def _epoch_to_utc(value: int, *, field: str) -> datetime:
@@ -296,6 +307,7 @@ class _Runtime:
         )
         return rows, charts
 
+    @traced(TraceStage.API_CHART_READ)
     async def history_window(self, strategy, symbol, *, start, end):
         """Candles in ``[start, end)``: memory with indicators where retained,
         the run's stored seed file (OHLCV only, no indicators) before that.
@@ -411,6 +423,7 @@ class _Runtime:
         except (OSError, ValueError):
             raise _unavailable("control", "control-state-unreadable") from None
 
+    @traced(TraceStage.API_TRADE_READ)
     async def trades(
         self,
         *,
@@ -1256,6 +1269,7 @@ def create_router(
         return await runtime.positions()
 
     @router.get("/trades")
+    @traced(TraceStage.API_TRADE_READ)
     async def trades(limit: int = Query(100, ge=0, le=10000)):
         rows = sorted(await runtime.trades(), key=lambda row: row[0].entry_date, reverse=True)
         return [trade_history(*row) for row in (rows[:limit] if limit else rows)]
