@@ -2,12 +2,13 @@ import { useEffect, useState } from 'react';
 import { AlertTriangle, Search, Star, X } from 'lucide-react';
 import type { BotConnection } from '../store/connectionStore';
 import type { AccountOrderObservation, ManualInstrumentRow, ManualSection } from '../types';
-import { searchManualInstruments } from '../services/api';
+import type { searchManualInstruments } from '../services/api';
 import { fmt, qty, openAccountOrder } from './model';
-import { useVenue } from '../hooks/useVenue';
 
 interface Props {
     connection: BotConnection;
+    cashAccount: boolean;
+    search: typeof searchManualInstruments;
     section: ManualSection;
     selected: string;
     onSelect: (instrument: string) => void;
@@ -18,11 +19,10 @@ interface Props {
 }
 
 /** The operator's account at a glance, their positions, a search and their watchlist. */
-export const ManualSidebar = ({ connection, section, selected, onSelect, onWatch, onCancelOrder, onCancelExternal, onReview }: Props) => {
+export const ManualSidebar = ({ connection, cashAccount, search, section, selected, onSelect, onWatch, onCancelOrder, onCancelExternal, onReview }: Props) => {
     const [query, setQuery] = useState('');
     const [found, setFound] = useState<ManualInstrumentRow[]>([]);
     // A cash account has no leverage, and what a holding ties up is its cost.
-    const { cashAccount } = useVenue(connection.id);
     const account = section.account;
     const wallet = account?.wallet ?? null;
     const margin = section.holdings.reduce((sum, h) => sum + (h.average_price * h.amount) / Math.max(h.leverage, 1), 0);
@@ -38,10 +38,10 @@ export const ManualSidebar = ({ connection, section, selected, onSelect, onWatch
         if (!query.trim()) return;
         const controller = new AbortController();
         const timer = setTimeout(() => {
-            searchManualInstruments(connection, query, controller.signal).then(setFound).catch(() => setFound([]));
+            search(connection, query, controller.signal).then(setFound).catch(() => setFound([]));
         }, 200);
         return () => { clearTimeout(timer); controller.abort(); };
-    }, [connection, query]);
+    }, [connection, query, search]);
 
     const row = (instrument: string, note?: string) => {
         const watched = watchlist.includes(instrument);

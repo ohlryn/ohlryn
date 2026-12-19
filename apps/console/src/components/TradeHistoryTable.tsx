@@ -5,18 +5,19 @@ import { Inbox, ChevronDown } from 'lucide-react';
 import { riskPctColorClass, formatRiskPct, riskPctOf } from '../utils/customData';
 import { costColorClass, deriveCostSummary } from '../utils/cost';
 import { OriginChip } from './OriginChip';
-import { useVenue } from '../hooks/useVenue';
+import { DEFAULT_VENUE, type Venue } from '../utils/venue';
 
 interface TradeHistoryTableProps {
+    venue?: Venue;
     trades: TradeHistory[];
     hasMore?: boolean;
     onLoadAll?: () => void;
 }
 
-export const TradeHistoryTable = ({ trades, hasMore, onLoadAll }: TradeHistoryTableProps) => {
+export const TradeHistoryTable = ({ venue = DEFAULT_VENUE, trades, hasMore, onLoadAll }: TradeHistoryTableProps) => {
     const [selectedTrade, setSelectedTrade] = useState<TradeHistory | null>(null);
     // A cash account has no leverage to show and no funding to charge.
-    const { cashAccount } = useVenue();
+    const { cashAccount } = venue;
     const [selectedPair, setSelectedPair] = useState<string>('all');
 
     const pairs = useMemo(() => {
@@ -153,6 +154,7 @@ export const TradeHistoryTable = ({ trades, hasMore, onLoadAll }: TradeHistoryTa
 
             {selectedTrade && (
                 <TradeDetailModal
+                    venue={venue}
                     trade={selectedTrade}
                     onClose={() => setSelectedTrade(null)}
                 />

@@ -6,9 +6,10 @@ import { costColorClass, deriveCostSummary } from '../utils/cost';
 import { OrderSlippage } from './OrderSlippage';
 import { formatSlippage } from '../utils/slippage';
 import { RiskManagementSection } from './RiskManagementSection';
-import { useVenue } from '../hooks/useVenue';
+import { DEFAULT_VENUE, type Venue } from '../utils/venue';
 
 interface TradeDetailModalProps {
+    venue?: Venue;
     trade: TradeHistory;
     onClose: () => void;
 }
@@ -29,11 +30,11 @@ const formatTradePct = (value: number | null, trade: TradeHistory): string => {
     return `${((value / totalNotional) * 100).toFixed(4)}%`;
 };
 
-export const TradeDetailModal = ({ trade, onClose }: TradeDetailModalProps) => {
+export const TradeDetailModal = ({ venue = DEFAULT_VENUE, trade, onClose }: TradeDetailModalProps) => {
     const riskPct = riskPctOf(trade);
     const riskPctEquity = trade.risk_pct_equity ?? undefined;
     // A cash account has no leverage to show and no funding to charge.
-    const { cashAccount } = useVenue();
+    const { cashAccount } = venue;
     const customEntries = getStrategyEntries(trade.custom_data);
     const { funding: fundingFee, totalCosts, netPnl } = deriveCostSummary({
         pnl: trade.pnl,

@@ -5,20 +5,7 @@ import { getVenue } from '../services/api';
 import { useConnectionStore, type BotConnection } from '../store/connectionStore';
 import type { VenueFacts } from '../types';
 
-/** How the screen counts and labels amounts for one connection. */
-export interface Venue {
-    /** The unit to print beside an amount; empty while a cash account's is not yet read. */
-    unit: string;
-    /** No margin: leverage, funding, margin and short inputs mean nothing here. */
-    cashAccount: boolean;
-}
-
-/**
- * What a connection answers before it says anything, and what a server that
- * predates `/venue` keeps answering: the margin venue this screen was written
- * for, counting in USDT. A crypto bot therefore reads exactly as it always did.
- */
-const UNKNOWN: Venue = { unit: 'USDT', cashAccount: false };
+import { DEFAULT_VENUE, type Venue } from '../utils/venue';
 
 interface VenueState {
     facts: Record<string, VenueFacts>;
@@ -54,9 +41,9 @@ export const useVenueStore = create<VenueState>()((set, get) => ({
 }));
 
 export function venueOf(facts: VenueFacts | undefined): Venue {
-    if (!facts) return UNKNOWN;
+    if (!facts) return DEFAULT_VENUE;
     return {
-        unit: facts.currency ?? (facts.cash_account ? '' : UNKNOWN.unit),
+        unit: facts.currency ?? (facts.cash_account ? '' : DEFAULT_VENUE.unit),
         cashAccount: facts.cash_account,
     };
 }

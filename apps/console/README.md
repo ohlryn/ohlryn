@@ -20,11 +20,16 @@ base URL, and the bot's Basic credentials.
 
 ## Design preview
 
-With the Vite development server running, open `/design-preview.html`. Use
-the state links to view the dashboard and shared components in Normal, Empty,
-Loading, or Error. The controls use local sample state that resets on reload.
-The preview uses synthetic fixtures in `src/preview/fixtures.ts` and renders
-the same `src/pages/DashboardView.tsx` and shared UI components as the console.
+With the Vite development server running, open `/design-preview.html`. Select
+a screen and a state to inspect it with synthetic data. The screen links cover
+the dashboard, connection list, bot detail and its chart and order tabs,
+performance, capital, strategy, universe, logs, and manual trading.
+
+The preview renders the same screen components as the console. Its fixtures
+live in `src/preview/`, and controls use page-local sample data and mock
+actions. Reloading resets those changes. You can link to a particular case
+using `?screen=bot&state=loading`. The preview entry is served by Vite in
+development and is excluded from the production build.
 
 ## What a bot has to serve
 

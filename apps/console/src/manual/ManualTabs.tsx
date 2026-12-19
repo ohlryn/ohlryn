@@ -2,9 +2,9 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { AlertTriangle, Inbox, Pencil, X } from 'lucide-react';
 import type { BotConnection } from '../store/connectionStore';
 import type { AccountOrderObservation, ManualClosedPosition, ManualExitLevel, ManualHolding, ManualOrder, ManualQuote, ManualRiskEvent, ManualSection } from '../types';
-import { getManualHistory, getManualQuote, getManualRisk } from '../services/api';
+import type { getAccountOrderPage, getManualHistory, getManualQuote, getManualRisk } from '../services/api';
 import { SOURCE_LABEL, holdingExitPnl, openAccountOrder, managedExits, visibleExits, base, fmt, netPnl, qty, reduceCloses, sizeLabel, wouldFireNow, type EditedLevel, type Side } from './model';
-import { useVenue } from '../hooks/useVenue';
+import type { Venue } from '../utils/venue';
 import { AccountOrders } from './AccountOrders';
 import { AccountOrderHistory } from './AccountOrderHistory';
 import { originLabel, originSummary } from './provenance';
@@ -58,6 +58,11 @@ const levelsSummary = (holding: ManualHolding, role: 'tp' | 'sl', digits: number
 
 interface Props {
     connection: BotConnection;
+    venue: Venue;
+    readHistory: typeof getManualHistory;
+    readOrders: typeof getAccountOrderPage;
+    readQuote: typeof getManualQuote;
+    readRisk: typeof getManualRisk;
     section: ManualSection;
     tab: ManualTab;
     onTab: (tab: ManualTab) => void;
@@ -85,9 +90,9 @@ type Modal =
     | { kind: 'order'; order: ManualOrder };
 
 export const ManualTabs = (props: Props) => {
-    const { connection, section, tab, onTab, precision, onSelect } = props;
+    const { connection, section, tab, onTab, precision, onSelect, venue, readHistory, readOrders } = props;
     // A cash account has no leverage and pays no funding; a holding ties up its cost.
-    const { cashAccount } = useVenue(connection.id);
+    const { cashAccount } = venue;
     const [closed, setClosed] = useState<ManualClosedPosition[]>([]);
     const [modal, setModal] = useState<Modal | null>(null);
     const orders = section.orders ?? [];
@@ -95,9 +100,9 @@ export const ManualTabs = (props: Props) => {
     useEffect(() => {
         if (tab !== 'closed') return;
         const controller = new AbortController();
-        getManualHistory(connection, controller.signal).then(setClosed).catch(() => setClosed([]));
+        readHistory(connection, controller.signal).then(setClosed).catch(() => setClosed([]));
         return () => controller.abort();
-    }, [connection, tab]);
+    }, [connection, tab, readHistory]);
 
     const tabs: [ManualTab, string, number][] = [
         ['positions', 'Positions', section.holdings.length],
@@ -198,7 +203,7 @@ export const ManualTabs = (props: Props) => {
             </>
         );
     } else if (tab === 'activity') {
-        body = <AccountOrderHistory key={connection.id} connection={connection} latest={section.account_orders ?? []} />;
+        body = <AccountOrderHistory readPage={readOrders} key={connection.id} connection={connection} latest={section.account_orders ?? []} />;
     } else if (tab === 'closed') {
         body = (
             <table className="w-full text-left text-xs text-gray-400">
@@ -311,8 +316,8 @@ const RiskEvents = ({ events, digits }: { events: ManualRiskEvent[]; digits: num
     </table>
 );
 
-const ManualModal = ({ modal, setModal, connection, section, precision, onReduce, onClose, onRelease, onSaveLevels, onCancelExit }: Props & { modal: Modal; setModal: (modal: Modal | null) => void }) => {
-    const { unit, cashAccount } = useVenue(connection.id);
+const ManualModal = ({ modal, setModal, connection, venue, readQuote, readRisk, section, precision, onReduce, onClose, onRelease, onSaveLevels, onCancelExit }: Props & { modal: Modal; setModal: (modal: Modal | null) => void }) => {
+    const { unit, cashAccount } = venue;
     const [events, setEvents] = useState<ManualRiskEvent[]>([]);
     const [amount, setAmount] = useState('');
     const [draft, setDraft] = useState<EditedLevel[]>(modal.kind === 'levels' ? modal.draft : []);
@@ -324,9 +329,9 @@ const ManualModal = ({ modal, setModal, connection, section, precision, onReduce
     useEffect(() => {
         if (!reducing) return;
         const controller = new AbortController();
-        getManualQuote(connection, reducing, controller.signal).then(setMinimums).catch(() => setMinimums(null));
+        readQuote(connection, reducing, controller.signal).then(setMinimums).catch(() => setMinimums(null));
         return () => controller.abort();
-    }, [connection, reducing]);
+    }, [connection, reducing, readQuote]);
     const close = () => setModal(null);
     // The holding as the bot holds it now, not as it was when the dialog opened.
     const current = (held: ManualHolding) => section.holdings.find(item => item.instrument_id === held.instrument_id) ?? held;
@@ -344,9 +349,9 @@ const ManualModal = ({ modal, setModal, connection, section, precision, onReduce
     useEffect(() => {
         if (positionId == null) return;
         const controller = new AbortController();
-        getManualRisk(connection, positionId, controller.signal).then(setEvents).catch(() => setEvents([]));
+        readRisk(connection, positionId, controller.signal).then(setEvents).catch(() => setEvents([]));
         return () => controller.abort();
-    }, [connection, positionId]);
+    }, [connection, positionId, readRisk]);
 
     const cell = (label: string, value: ReactNode) => (
         <div className="bg-surface-elevated rounded-lg px-3 py-2"><div className="text-[11px] text-gray-500">{label}</div><div className="font-mono text-sm text-white">{value}</div></div>

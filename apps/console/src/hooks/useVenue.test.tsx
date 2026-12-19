@@ -47,6 +47,9 @@ afterEach(() => {
     vi.restoreAllMocks();
 });
 
+const WithVenue = ({ children }: { children: (venue: ReturnType<typeof useVenue>) => React.ReactNode }) =>
+    children(useVenue());
+
 describe('venueOf', () => {
     it('reads an unknown venue as the margin venue every crypto screen was written for', () => {
         expect(venueOf(undefined)).toEqual({ unit: 'USDT', cashAccount: false });
@@ -96,19 +99,19 @@ describe('useVenue against a server without /venue', () => {
 
 describe('a cash account on screen', () => {
     it('shows no leverage or funding column for positions, and both for a margin venue', () => {
-        const { unmount } = underConnection(<PositionTable positions={[position]} onClosePosition={vi.fn()} />, KIS);
+        const { unmount } = underConnection(<WithVenue>{venue => <PositionTable venue={venue} positions={[position]} onClosePosition={vi.fn()} />}</WithVenue>, KIS);
         expect(screen.queryByText('Lev')).toBeNull();
         expect(screen.queryByText('Funding')).toBeNull();
         expect(screen.queryByText('1x')).toBeNull();
         unmount();
 
-        underConnection(<PositionTable positions={[position]} onClosePosition={vi.fn()} />, BINANCE);
+        underConnection(<WithVenue>{venue => <PositionTable venue={venue} positions={[position]} onClosePosition={vi.fn()} />}</WithVenue>, BINANCE);
         expect(screen.getByText('Lev')).toBeInTheDocument();
         expect(screen.getByText('Funding')).toBeInTheDocument();
     });
 
     it('shows no leverage or funding column in the trade history', () => {
-        underConnection(<TradeHistoryTable trades={[trade]} />, KIS);
+        underConnection(<WithVenue>{venue => <TradeHistoryTable venue={venue} trades={[trade]} />}</WithVenue>, KIS);
         expect(screen.queryByText('Lev')).toBeNull();
         expect(screen.queryByText('Funding')).toBeNull();
         expect(screen.getByText('29.90')).toBeInTheDocument();
@@ -120,13 +123,13 @@ describe('a cash account on screen', () => {
             strategyBlocked: false, operatorBlocked: false, onManualEntry: vi.fn(), onManualAdd: vi.fn(),
             onManualReduce: vi.fn(), onClose: vi.fn(), onBlock: vi.fn(),
         };
-        const { unmount } = underConnection(<StrategyOrderPanel {...props} currentPosition={null} />, KIS);
+        const { unmount } = underConnection(<WithVenue>{venue => <StrategyOrderPanel venue={venue} {...props} currentPosition={null} />}</WithVenue>, KIS);
         expect(screen.getByRole('button', { name: 'LONG' })).toBeInTheDocument();
         expect(screen.queryByRole('button', { name: 'SHORT' })).toBeNull();
         expect(screen.queryByText('1x')).toBeNull();
         unmount();
 
-        underConnection(<StrategyOrderPanel {...props} currentPosition={position} />, KIS);
+        underConnection(<WithVenue>{venue => <StrategyOrderPanel venue={venue} {...props} currentPosition={position} />}</WithVenue>, KIS);
         expect(screen.getByPlaceholderText('USD')).toBeInTheDocument();
         expect(screen.getByText(/600\.00 USD$/)).toBeInTheDocument();
     });
@@ -136,10 +139,10 @@ describe('a cash account on screen', () => {
             side: null, orderType: 'limit' as const, price: '', size: '', unit: 'base' as const, leverage: 1, tpsl: false, levels: [],
         };
         underConnection(
-            <OrderTicket
+            <WithVenue>{venue => <OrderTicket venue={venue}
                 instrument="AAPL" ticket={ticket} onChange={vi.fn()} quote={null} available={1000} wallet={1000}
                 equity={1000} marginPolicy="cash" blocks={[]} onPlace={vi.fn()} sending={false} failure={null}
-            />,
+            />}</WithVenue>,
             KIS,
         );
         expect(screen.queryByLabelText('Leverage')).toBeNull();
