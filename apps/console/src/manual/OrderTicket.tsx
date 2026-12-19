@@ -18,7 +18,7 @@ import {
     type TicketState,
 } from './model';
 import { CommandFailure } from '../components/CommandFailure';
-import { useVenue } from '../hooks/useVenue';
+import type { Venue } from '../utils/venue';
 
 const LEVERAGES = [1, 2, 3, 5, 10, 20];
 const inputCls = 'flex-1 min-w-0 bg-transparent py-1.5 text-xs text-white text-right font-mono focus:outline-none';
@@ -26,6 +26,7 @@ const sideCls = (side: Side) => (side === 'long' ? 'text-green-400' : 'text-red-
 const positive = (value: number | null): value is number => value != null && Number.isFinite(value) && value > 0;
 
 interface Props {
+    venue: Venue;
     instrument: string;
     ticket: TicketState;
     onChange: (next: TicketState) => void;
@@ -42,9 +43,8 @@ interface Props {
 }
 
 /** The operator's own order: not owned by any strategy, confirmed before it goes. */
-export const OrderTicket = ({ instrument, ticket, onChange, onPickLevel, quote, available, wallet, equity, marginPolicy, blocks, onPlace, sending, failure }: Props) => {
+export const OrderTicket = ({ venue, instrument, ticket, onChange, onPickLevel, quote, available, wallet, equity, marginPolicy, blocks, onPlace, sending, failure }: Props) => {
     // A cash account has no margin mode, leverage or short side, and buys at cost.
-    const venue = useVenue();
     const { unit, cashAccount } = venue;
     const last = quote?.price ?? null;
     const set = (patch: Partial<TicketState>) => onChange({ ...ticket, ...patch, side: patch.side ?? null });

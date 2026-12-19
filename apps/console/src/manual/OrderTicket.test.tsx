@@ -4,8 +4,7 @@ import type { ManualQuote } from '../types';
 import { OrderTicket } from './OrderTicket';
 import { newLevel, type TicketState } from './model';
 
-const venue = vi.hoisted(() => ({ unit: 'USDT', cashAccount: false }));
-vi.mock('../hooks/useVenue', () => ({ useVenue: () => venue }));
+const venue = { unit: 'USDT', cashAccount: false };
 beforeEach(() => { venue.unit = 'USDT'; venue.cashAccount = false; });
 
 const ticket = (overrides: Partial<TicketState> = {}): TicketState => ({
@@ -14,7 +13,7 @@ const ticket = (overrides: Partial<TicketState> = {}): TicketState => ({
 });
 
 const show = (state = ticket(), wallet: number | null = 1000, equity: number | null = 1200) => {
-    render(<OrderTicket instrument="SOL/USDT:USDT" ticket={state} onChange={vi.fn()} quote={null}
+    render(<OrderTicket venue={venue} instrument="SOL/USDT:USDT" ticket={state} onChange={vi.fn()} quote={null}
         available={800} wallet={wallet} equity={equity} marginPolicy="cross" blocks={[]}
         onPlace={vi.fn()} sending={false} failure={null} />);
     const risk = within(screen.getByRole('region', { name: 'SL risk preview' }));
@@ -24,7 +23,7 @@ const show = (state = ticket(), wallet: number | null = 1000, equity: number | n
 describe('OrderTicket SL preview', () => {
     it('uses one-percent steps for entry size without placing an order', () => {
         const change=vi.fn();const place=vi.fn();
-        render(<OrderTicket instrument="SOL/USDT:USDT" ticket={ticket()} onChange={change} quote={null}
+        render(<OrderTicket venue={venue} instrument="SOL/USDT:USDT" ticket={ticket()} onChange={change} quote={null}
             available={800} wallet={1000} equity={1200} marginPolicy="cross" blocks={[]}
             onPlace={place} sending={false} failure={null}/>);
         const slider=screen.getByRole('slider',{name:'Share of available margin'});
@@ -96,7 +95,7 @@ describe('OrderTicket SL preview', () => {
 
     it('USDT 주문의 증거금 검사는 종목에 고정된 레버리지를 사용한다', () => {
         const quote: ManualQuote = { instrument_id:'SOL/USDT:USDT',tradable:true,refusal:null,price:100,mark_price:100,funding_rate:null,next_funding_at:null,price_precision:2,min_quantity:null,min_notional:null,leverage:3,leverage_fixed_by:'manual_holding',declared_by:[],strategy_positions:[],strategy_net:null };
-        render(<OrderTicket instrument="SOL/USDT:USDT" ticket={ticket({unit:'usdt',size:'1000'})} onChange={vi.fn()} quote={quote} available={800} wallet={1000} equity={1200} marginPolicy="cross" blocks={[]} onPlace={vi.fn()} sending={false} failure={null} />);
+        render(<OrderTicket venue={venue} instrument="SOL/USDT:USDT" ticket={ticket({unit:'usdt',size:'1000'})} onChange={vi.fn()} quote={quote} available={800} wallet={1000} equity={1200} marginPolicy="cross" blocks={[]} onPlace={vi.fn()} sending={false} failure={null} />);
         expect(screen.getByRole('button', { name:'Buy / Long' })).toBeEnabled();
         expect(screen.getByText('333.33')).toBeInTheDocument();
     });
