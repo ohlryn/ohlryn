@@ -131,7 +131,7 @@ confirmed testnet request. The short run then checks actual account observations
 without submitting orders. It does not test fills or cancellation.
 
 For an order rehearsal, explicitly set `runtime.orders` to `enabled`, repeat
-`live doctor`, and follow the [order and safety controls](live-trading.md) to
+`live doctor`, and follow the [order and safety controls](live-safety.md) to
 initialize safety. Run on testnet long enough to observe a strategy signal.
 
 Record order submission, fills, cancellation or timeout, and a controlled restart
@@ -144,7 +144,7 @@ venue, without an account, state `venue.paper` in place of `venue.credentials`
 and keep `runtime.orders` `enabled`: orders fill in the run's own paper account
 at the venue's real prices, paying the commission and slippage its backtest
 assumed unless you state your own. See
-[Paper trading](live-trading.md#paper-trading) for what it models and what it
+[Paper trading](paper-trading.md) for what it models and what it
 does not.
 
 Before restarting, confirm the prior process exited and the runtime lock was

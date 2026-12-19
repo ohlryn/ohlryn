@@ -15,6 +15,26 @@ function prepareArticle(reader) {
   const intro = article.querySelector("#reader-intro");
   if (intro) article.querySelector("h1").after(intro.content.cloneNode(true));
 
+  // The compact layout keeps each field and its description together.
+  for (const table of article.querySelectorAll(".field-list table")) {
+    // Keep configuration keys copyable and prefer breaks at token boundaries.
+    for (const code of table.querySelectorAll("td:first-child code")) {
+      if (code.childElementCount) continue;
+      const parts = code.textContent.split(/(?<=[._])/);
+      if (parts.length > 1) {
+        code.replaceChildren(parts[0]);
+        for (const part of parts.slice(1)) code.append(document.createElement("wbr"), part);
+      }
+    }
+    const headers = table.tHead.rows[0].cells;
+    if (headers.length < 3) continue;
+    for (const row of table.tBodies[0].rows) {
+      for (const cell of Array.from(row.cells).slice(1)) {
+        cell.dataset.label = headers[cell.cellIndex].textContent.trim();
+      }
+    }
+  }
+
   const headings = Array.from(article.querySelectorAll(":scope > h2"));
   const openSections = reader.dataset.openSections;
   // Guides choose what to fold so prerequisites and warnings stay with commands.

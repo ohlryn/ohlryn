@@ -105,7 +105,7 @@ refused: DefinitiveOrderRejection (binance code -2019): Margin is insufficient.`
 거래 이벤트별 알림에는 이벤트 연동도 사용할 수 있습니다.
 `level`은 `"info"`, `"warning"`(위의 계정 상태 알림), `"error"` 중 하나이고
 `message`는 일반 텍스트입니다.
-제공자 선택과 전송 동작은 [라이브 실행 상세](live-trading.md)를 보세요.
+제공자 선택과 전송 동작은 [라이브 실행 상세](live-recovery.md)를 보세요.
 텔레그램은 내장되어 있으며, 다른 채널은 해당 제공자를 구현해야 합니다.
 
 더 자세한 운영 확인은 [canary 관측](mainnet-canary.md)을 참고하세요.

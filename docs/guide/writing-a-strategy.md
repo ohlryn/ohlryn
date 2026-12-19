@@ -127,11 +127,13 @@ write around it.
 
 Compute any missing indicators in your strategy.
 
-## What you want to do → which callback
+## Choose a callback
 
-Override these optional callbacks only to change the defaults.
+See the examples for [limit entries](#limit-entry-orders) and [limit exits at a profit](#take-profit-with-a-resting-limit). Override a callback only to change its default.
 
-| You want to | Override | You also need |
+<div class="field-list" markdown="1">
+
+| Task | Callback | Details |
 |---|---|---|
 | Enter or exit a position in steps | `adjust_trade_position` | `position_adjustment_enable = True`; cap the count with `max_position_adjustments` |
 | Place a limit order instead of a market order | `get_entry_order`, `get_exit_order`, `get_adjust_order` | Backtest reads only `order_type`, `price`, and `fallback_to_market` (for when the candle never reaches your level). `time_in_force_seconds` and `max_retries` matter only to the live driver, which actually waits and re-places |
@@ -141,6 +143,8 @@ Override these optional callbacks only to change the defaults.
 | Trade fixed price levels ("grid") | `grid_entries` | Cached per instrument through `get_grid_entries_cache`; override that too only if the cache should invalidate on a different condition |
 | Rank or filter which instrument enters when several qualify at once | `rank_candidates` | Runs once per candle close over every `EntryCandidate` your strategy produced across its instruments; other strategies' candidates are ranked separately |
 | Size an entry, or refuse it outright | `custom_stake_amount`, `confirm_trade_entry` | Default stake is the strategy's whole allotted capital; default confirmation is always `True` |
+
+</div>
 
 Everything in this table already runs, whether or not you override it — a
 strategy that overrides none of them places market orders sized to its full
@@ -156,6 +160,56 @@ market or on a ladder of limits ([Order execution](../portfolio-rebalance.md)).
 
 [Callback arguments, return types and errors](../strategy-contract.md)
 
+## Limit entry orders
+
+To buy a pullback, add `get_entry_order` to your strategy. At a reference price
+of 100, this example requests a buy at 99 for a long or a sell at 101 for a
+short. For a breakout, use [entry targets](#entering-the-moment-a-price-is-reached).
+
+```python
+from ohlryn.models.trade import OrderSpec
+
+async def get_entry_order(
+    self, current_time, pair, price,
+    side, retry_count, tag,
+):
+    limit = price * (1 - 0.01 * side.value)
+    return OrderSpec.limit(
+        price=limit,
+        time_in_force_seconds=60,
+    )
+```
+
+**If nothing fills**, the bot requests cancellation after 60 seconds. This example
+ends there. To allow one more limit attempt, use the following version instead.
+
+```python
+from ohlryn.models.trade import OrderSpec, OrderType
+
+async def get_entry_order(
+    self, current_time, pair, price,
+    side, retry_count, tag,
+):
+    return OrderSpec(
+        order_type=OrderType.LIMIT,
+        price=price * (1 - 0.01 * side.value),
+        time_in_force_seconds=60,
+        max_retries=1,
+        fallback_to_market=False,
+    )
+```
+
+The bot confirms cancellation before retrying. Set `fallback_to_market=True` only if you
+want a market order after all limit attempts expire unfilled.
+
+**If part fills.** A fill ends this retry sequence once the order settles.
+The engine does not resubmit the original quantity. A working order can defer
+a new decision for the same strategy and instrument, including an ordinary exit.
+
+**Check the [live order policy](live-orders.md#order-policy-precedence).**
+It can override the callback. Candle backtests use the limit price and market
+fallback, without replaying the timeout or retries in seconds.
+
 ## Take profit with a resting limit
 
 Set the strategy's `live.take_profit` to `"venue"`. Return an `OrderType.LIMIT`
@@ -163,12 +217,20 @@ request from `custom_take_profit`. This example places a limit for half the
 position at entry, 5% in the profitable direction. Omit `percent` to close in full.
 
 ```python
-from ohlryn.models.trade import OrderType, StopLossTakeProfitContext, TakeProfitRequest
+from ohlryn.models.trade import (
+    OrderType, StopLossTakeProfitContext,
+    TakeProfitRequest,
+)
 
-async def custom_take_profit(self, current_time, trade, current_rate, side, context):
-    if context is StopLossTakeProfitContext.INITIAL_ENTRY:
+async def custom_take_profit(
+    self, current_time, trade,
+    current_rate, side, context,
+):
+    initial = StopLossTakeProfitContext.INITIAL_ENTRY
+    if context is initial:
+        factor = 1 + 0.05 * side.value
         return TakeProfitRequest(
-            price=trade.entry_price * (1 + 0.05 * side.value),
+            price=trade.entry_price * factor,
             percent=0.5,
             order_type=OrderType.LIMIT,
         )
@@ -257,7 +319,7 @@ Declare a parameter as a class attribute before setting it in a config.
 The attribute's default determines its required type. An unknown name or a
 value of the wrong type stops the run; see [When a run is refused](troubleshooting.md).
 
-## Capabilities — inferred, not declared
+## How Ohlryn detects supported features
 
 Ohlryn checks which features your strategy needs by looking at the callbacks
 you override. It compares them with the package's capability manifest, a list

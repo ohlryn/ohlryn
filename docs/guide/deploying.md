@@ -273,7 +273,7 @@ SERVER_NAME=trading1
 
 KIS bots record `venue.market: "stock"` and credential names, including `KIS_HTS_ID` only when set. They require `account.margin.policy: "cash"`. Verification backtests use leverage 1 and disallow shorts.
 
-- [Paper trading](live-trading.md#paper-trading) — For `ACCOUNT=paper` supply only `KIS_APP_KEY` and `KIS_APP_SECRET` to sign quotes. **Adding `KIS_ACCOUNT_NO` supplies everything needed for real orders.** The paper account follows venue hours.
+- [Paper trading](paper-trading.md) — For `ACCOUNT=paper` supply only `KIS_APP_KEY` and `KIS_APP_SECRET` to sign quotes. **Adding `KIS_ACCOUNT_NO` supplies everything needed for real orders.** The paper account follows venue hours.
 - Use a separate app key per active bot. Each app has one request budget. Deployment checks catch shared keys and account numbers in paper configs.
 - [Reference refresh](#keep-references-fresh) — The service uses the bot’s environment file and token at up to two requests per second.
 
@@ -286,7 +286,7 @@ With `ACCOUNT=paper` the assembled document keeps `runtime.orders: "enabled"`
 and states `venue.paper` in place of credentials, so the bot decides on the
 venue's real market and fills its orders in a paper account in its runtime
 directory at the cash, commission and slippage its backtest assumed
-([Paper trading](live-trading.md#paper-trading)). It is held to the same
+([Paper trading](paper-trading.md)). It is held to the same
 verified-run gate.
 
 It needs only the keys reading its venue's market takes --
@@ -489,7 +489,7 @@ with `server = "local"` can be planned and have a candidate built locally, but
 
 1. Send the capsule and sealed candidate together, then the verified run. Check each file’s digest on the target and verify managed environment files individually.
 2. Install the release and run `live doctor`. Activate the candidate, back up the unit to `.before` and check the needrestart exclusion.
-3. **Starting a bot with apply can authorize its first entry.** Just before restart, apply arms only a new runtime with no previous latch (`uninitialized`). Disabled bots (`enabled = false`) and unreadable latches stay untouched. Existing incidents require `live safety re-arm` with the incident ID. [Safety controls](live-trading.md#runtime-safety-control)
+3. **Starting a bot with apply can authorize its first entry.** Just before restart, apply arms only a new runtime with no previous latch (`uninitialized`). Disabled bots (`enabled = false`) and unreadable latches stay untouched. Existing incidents require `live safety re-arm` with the incident ID. [Safety controls](live-safety.md#runtime-safety-controls)
 
 **Check the result**
 

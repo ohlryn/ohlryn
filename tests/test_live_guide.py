@@ -27,6 +27,7 @@ _REPOSITORY = Path(__file__).parents[1]
 _GUIDE = _REPOSITORY / "docs" / "guide"
 _EXAMPLE = _REPOSITORY / "examples" / "live-walkthrough"
 _PAGES = (_GUIDE / "live-trading.md", _GUIDE / "live-trading.ko.md")
+_SAFETY_PAGES = (_GUIDE / "live-safety.md", _GUIDE / "live-safety.ko.md")
 _CANARY_PAGES = (_GUIDE / "mainnet-canary.md", _GUIDE / "mainnet-canary.ko.md")
 
 
@@ -132,7 +133,7 @@ def test_the_chapter_states_what_verifying_a_run_does_not_prove() -> None:
 
     from ohlryn.application.live.verified import DEFERRED_CHECKS
 
-    for page in _PAGES:
+    for page in _SAFETY_PAGES:
         body = " ".join(page.read_text(encoding="utf-8").split())
         assert "verified_run" in body, page.name
         assert "build receipt" in body, page.name
@@ -156,7 +157,7 @@ def test_both_live_guides_publish_the_safety_control_and_recovery_contract() -> 
         "external",
         "/api/v1/snapshot",
     )
-    for page in _PAGES:
+    for page in _SAFETY_PAGES:
         body = page.read_text(encoding="utf-8")
         for phrase in required:
             assert phrase in body, f"{page.name}: {phrase!r}가 빠졌다"
