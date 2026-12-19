@@ -113,6 +113,11 @@ from ohlryn.application.live.observation import (
     RuntimeObservationRecorder,
 )
 from ohlryn.application.live.operator_observation import json_value
+from ohlryn.application.live.order_recovery import (
+    OrderRecovery,
+    recover_managed_order,
+    terminal_and_projected,
+)
 from ohlryn.application.live.persistence import (
     FileExecutionRepository,
     JsonlEventSink,
@@ -1565,10 +1570,8 @@ class LiveApplication:
         # the snapshot. The coordinator projects any newly found fill through
         # its existing idempotent ledger sink.
         for order in pending:
-            current = coordinator.get_order(order.client_order_id)
-            if current is not None and current.status.is_terminal:
-                if not coordinator.has_pending_fill_projection(order.client_order_id):
-                    continue
+            if terminal_and_projected(coordinator, order.client_order_id):
+                continue
             # Still resting exactly as the checkpoint left it, as the open book
             # just showed: a lookup would only say so again. This is the test the
             # resting poll applies to a listing, and it leaves anything else --
@@ -1579,31 +1582,20 @@ class LiveApplication:
                 coordinator.has_pending_fill_projection(order.client_order_id)
             ):
                 continue
-            try:
-                observation = await venue.get_order(
-                    symbol=order.symbol,
-                    order_id=order.order_id,
-                    client_order_id=order.client_order_id,
-                )
-            except InvalidClientOrderIdentity:
+            result = await recover_managed_order(coordinator, venue, order)
+            if isinstance(result, InvalidClientOrderIdentity):
                 if self._composition.gate.orders_enabled:
-                    raise
+                    raise result
                 # A passive run cannot add exposure. Keep its existing
                 # per-order isolation so one malformed legacy identity does
                 # not suppress observation of its healthy peers.
-                logger.exception(
+                logger.error(
                     "read-only startup cannot query managed order %s; it remains unresolved",
                     order.client_order_id,
+                    exc_info=result,
                 )
                 continue
-            if observation is None:
-                current = coordinator.get_order(order.client_order_id)
-                if (
-                    current is not None
-                    and current.status.is_terminal
-                    and not coordinator.has_pending_fill_projection(order.client_order_id)
-                ):
-                    continue
+            if result is OrderRecovery.MISSING:
                 if not self._composition.gate.orders_enabled:
                     logger.warning(
                         "read-only startup cannot resolve managed order %s; it remains unresolved",
@@ -1626,8 +1618,7 @@ class LiveApplication:
                     f"managed order {order.client_order_id!r} could not be resolved "
                     "during startup recovery"
                 )
-            updated = await coordinator.on_exchange_update(observation)
-            if updated is None:
+            if result is OrderRecovery.OWNERSHIP_LOST:
                 raise LiveVenueError(
                     f"managed order {order.client_order_id!r} lost its ownership "
                     "during startup recovery"
@@ -2769,23 +2760,12 @@ class LiveApplication:
         for snapshot in coordinator.orders():
             if snapshot.status.is_terminal:
                 continue
-            current = coordinator.get_order(snapshot.client_order_id)
-            if current is not None and current.status.is_terminal:
-                if not coordinator.has_pending_fill_projection(snapshot.client_order_id):
-                    continue
-            observation = await self._composition.venue.get_order(
-                symbol=snapshot.symbol,
-                order_id=snapshot.order_id,
-                client_order_id=snapshot.client_order_id,
-            )
-            if observation is None:
-                current = coordinator.get_order(snapshot.client_order_id)
-                if (
-                    current is not None
-                    and current.status.is_terminal
-                    and not coordinator.has_pending_fill_projection(snapshot.client_order_id)
-                ):
-                    continue
+            if terminal_and_projected(coordinator, snapshot.client_order_id):
+                continue
+            result = await recover_managed_order(coordinator, self._composition.venue, snapshot)
+            if isinstance(result, InvalidClientOrderIdentity):
+                raise result
+            if result is OrderRecovery.MISSING:
                 if coordinator.may_never_have_been_placed(snapshot.client_order_id):
                     # Failing here would fail the audit that follows, and that
                     # audit's position match is what lets the tick loop close
@@ -2795,12 +2775,12 @@ class LiveApplication:
                     f"managed order {snapshot.client_order_id!r} could not be resolved "
                     "after order stream reconnection"
                 )
-            if await coordinator.on_exchange_update(observation) is None:
+            if result is OrderRecovery.OWNERSHIP_LOST:
                 raise LiveVenueError(
                     f"managed order {snapshot.client_order_id!r} lost ownership "
                     "after order stream reconnection"
                 )
-            if coordinator.has_pending_fill_projection(snapshot.client_order_id):
+            if result is OrderRecovery.FILL_PENDING:
                 raise LiveVenueError(
                     f"managed order {snapshot.client_order_id!r} has an unprojected fill "
                     "after order stream reconnection"
