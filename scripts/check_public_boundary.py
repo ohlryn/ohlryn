@@ -25,6 +25,7 @@ INVENTORY_FILE = "OHLRYN_PRIVATE_NAME_INVENTORY_FILE"
 EXCEPTIONS_FILE = "OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE"
 KEY_FILE = "OHLRYN_PRIVATE_NAME_KEY_FILE"
 KEY_SECRET = "OHLRYN_PRIVATE_NAME_HMAC_KEY"
+DEFAULT_KEY_FILE = "~/.config/ohlryn/private-name-hmac-v1.key"
 HEX = re.compile(r"[0-9a-f]{64}")
 TOKEN = re.compile(r"[\w-]+(?:\.[\w-]+)*")
 PART = re.compile(r"[^._-]+")
@@ -51,13 +52,23 @@ def within_git(path: Path) -> bool:
     )
 
 
-def read_private_file(variable: str) -> bytes:
-    """Read a private input named by an environment variable, never from a Git checkout."""
+def read_private_file(variable: str, *, default: str | None = None) -> bytes:
+    """Read a private input outside Git repositories."""
     filename = os.environ.get(variable)
-    if not filename:
+    if filename:
+        path = Path(filename).absolute()
+    elif default is not None:
+        path = Path(default).expanduser().absolute()
+    else:
         raise BoundaryError(f"Set {variable} to a private file outside Git repositories.")
-    path = Path(filename).absolute()
-    resolved = path.resolve(strict=True)
+    try:
+        resolved = path.resolve(strict=True)
+    except FileNotFoundError:
+        if not filename:
+            raise BoundaryError(
+                f"Default HMAC key file {default} is missing. Set {variable}."
+            ) from None
+        raise
     if within_git(path) or within_git(resolved):
         raise BoundaryError(f"Keep {variable} outside Git repositories.")
     with os.fdopen(os.open(resolved, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
@@ -72,8 +83,8 @@ def read_key() -> bytes:
     secret = os.environ.get(KEY_SECRET)
     if filename and secret:
         raise BoundaryError("Configure one HMAC key source.")
-    if filename:
-        data = read_private_file(KEY_FILE)
+    if filename or (filename is None and secret is None):
+        data = read_private_file(KEY_FILE, default=DEFAULT_KEY_FILE)
         secret = data.decode("ascii").removesuffix("\n") if len(data) <= 65 else None
     if secret is None or HEX.fullmatch(secret) is None:
         raise BoundaryError(f"Set {KEY_FILE} or {KEY_SECRET} to use the 32-byte hex HMAC key.")
