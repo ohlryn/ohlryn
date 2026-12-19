@@ -47,6 +47,7 @@ from ohlryn.live.errors import (
     LiveError,
     OrderNotSent,
 )
+from ohlryn.live.exchange._trace import exchange_response, exchange_retry
 from ohlryn.live.exchange.base import (
     STEP_TOLERANCE,
     IExchange,
@@ -77,6 +78,7 @@ from ohlryn.live.models import (
     StreamType,
     TimeInForce,
 )
+from ohlryn.live.trace import TraceStage, trace_current, trace_span, traced
 from ohlryn.models.trade import OrderType
 
 logger = logging.getLogger(__name__)
@@ -428,6 +430,7 @@ class BybitFuturesClient(IExchange):
         refusal = BybitRateLimited if throttled else BybitAPIError
         return refusal(code, message, status=status, endpoint=endpoint)
 
+    @traced(TraceStage.EXCHANGE_REQUEST)
     async def _request_async(
         self,
         method: str,
@@ -437,6 +440,9 @@ class BybitFuturesClient(IExchange):
         retry_rate_limit: bool = True,
         low_priority: bool = False,
     ) -> Any:
+        trace = trace_current(TraceStage.EXCHANGE_REQUEST)
+        if trace is not None:
+            trace["ohlryn.exchange.venue"] = "bybit"
         aiohttp = require_aiohttp()
         if self.async_session is None:
             self.async_session = aiohttp.ClientSession()
@@ -469,15 +475,18 @@ class BybitFuturesClient(IExchange):
             try:
                 async with (
                     self._request_admission.slot(low_priority=low_priority),
-                    self.async_session.request(
-                        method,
-                        f"{self.BASE_URL}{endpoint}",
-                        params=query,
-                        data=body,
-                        headers=headers,
-                    ) as response,
+                    exchange_response(
+                        self.async_session.request(
+                            method,
+                            f"{self.BASE_URL}{endpoint}",
+                            params=query,
+                            data=body,
+                            headers=headers,
+                        ),
+                        venue="bybit",
+                        attempt=attempt,
+                    ) as (response, content),
                 ):
-                    content = await response.read()
                     self._record_rate_limit_headers(response.headers)
                     try:
                         data = _loads(content)
@@ -487,6 +496,10 @@ class BybitFuturesClient(IExchange):
                             "retMsg": content.decode(errors="replace"),
                         }
                     code = int(data.get("retCode", 0))
+                    if trace is not None:
+                        trace["ohlryn.exchange.response"] = (
+                            "accepted" if response.ok and code == 0 else "refused"
+                        )
                     if response.ok and code == 0:
                         return data
                     error = self._error(data, response.status, endpoint)
@@ -506,6 +519,8 @@ class BybitFuturesClient(IExchange):
                             self._candle_cooldown_until, self._candle_pacing.time() + rate_delay
                         )
                     if code == _RATE_LIMITED and not retry_rate_limit:
+                        if trace is not None:
+                            trace["error.type"] = "rate_limit"
                         raise error
                     if (
                         timestamp_error is None
@@ -522,8 +537,12 @@ class BybitFuturesClient(IExchange):
                             attempt + 1,
                             max_retries,
                         )
+                        exchange_retry(
+                            attempt, "rate_limit" if code == _RATE_LIMITED else "refused"
+                        )
                         if not candle_refused:
-                            await asyncio.sleep(delay)
+                            with trace_span(TraceStage.EXCHANGE_WAIT):
+                                await asyncio.sleep(delay)
                         if code == _RATE_LIMITED:
                             rate_delay *= 2
                         continue
@@ -556,17 +575,21 @@ class BybitFuturesClient(IExchange):
                 # bounded semantic replay is another venue request and needs a slot.
                 if method.upper() != "GET":
                     await self.rate_limiter.acquire()
+                exchange_retry(attempt, "clock_sync")
                 timestamp_retry_used = True
                 continue
             except (aiohttp.ClientError, TimeoutError):
                 if timestamp_retry_used or is_order_submission or attempt >= max_retries:
                     raise
-                await asyncio.sleep(float(2**attempt))
+                exchange_retry(attempt, "transport")
+                with trace_span(TraceStage.EXCHANGE_WAIT):
+                    await asyncio.sleep(float(2**attempt))
         raise AssertionError("unreachable")
 
     async def _wait_out_candle_cooldown(self) -> None:
         while (remaining := self._candle_cooldown_until - self._candle_pacing.time()) > 0:
-            await self._candle_pacing.sleep(remaining)
+            with trace_span(TraceStage.EXCHANGE_WAIT):
+                await self._candle_pacing.sleep(remaining)
 
     def _request_sync(
         self,
@@ -1211,6 +1234,7 @@ class BybitFuturesClient(IExchange):
             tif = TimeInForce.IOC
         return payload, tif
 
+    @traced(TraceStage.EXCHANGE_OPERATION)
     async def create_order(
         self,
         symbol: str,
@@ -1289,6 +1313,7 @@ class BybitFuturesClient(IExchange):
                 f"unusable order acknowledgement: {exc}",
             ) from exc
 
+    @traced(TraceStage.EXCHANGE_OPERATION)
     async def cancel_order(
         self,
         symbol: str,
@@ -1343,6 +1368,7 @@ class BybitFuturesClient(IExchange):
             subscriptions=("order",),
         )
 
+    @traced(TraceStage.EXCHANGE_OPERATION)
     async def cancel_all_open_orders(self, symbol: str) -> dict[str, Any]:
         await self.rate_limiter.acquire()
         await self._request_async(

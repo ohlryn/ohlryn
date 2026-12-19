@@ -12,6 +12,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from ohlryn.application.live.control import CommandConflict, ControlStore, parse_command
+from ohlryn.live.trace import TraceStage, trace_current, traced
 from ohlryn.server.operator_auth import require_operator
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,7 @@ def install_control_routes(
     """
 
     @app.post("/api/v1/commands", dependencies=[Depends(require_operator)])
+    @traced(TraceStage.API_COMMAND)
     async def submit_command(request: Request) -> JSONResponse:
         body = bytearray()
         async for chunk in request.stream():
@@ -83,6 +85,15 @@ def install_control_routes(
             )
         with suppress(sqlite3.Error):
             receipt = store.get(request_id) or receipt
+        attributes = trace_current(TraceStage.API_COMMAND)
+        if attributes is not None and receipt["status"] in {
+            "queued",
+            "executing",
+            "completed",
+            "rejected",
+            "uncertain",
+        }:
+            attributes["ohlryn.command.status"] = receipt["status"]
         return JSONResponse(status_code=202 if created else 200, content=receipt)
 
     @app.get("/api/v1/commands/{request_id}")

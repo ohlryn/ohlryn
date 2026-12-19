@@ -1178,6 +1178,9 @@ async def test_zero_delta_terminal_after_partial_fill_schedules_one_durable_cost
 
 @pytest.mark.asyncio
 async def test_recovery_redelivers_a_checkpointed_event_with_the_same_id() -> None:
+    from ohlryn.live.trace import TraceStage, trace_run
+
+    records = []
     repository = MemoryRepository()
     first = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
@@ -1195,9 +1198,10 @@ async def test_recovery_redelivers_a_checkpointed_event_with_the_same_id() -> No
         )
     )
 
-    await first.on_exchange_update(
-        exchange_order(status=OrderStatus.PARTIALLY_FILLED, executed_quantity=4.0)
-    )
+    with trace_run(records.append):
+        await first.on_exchange_update(
+            exchange_order(status=OrderStatus.PARTIALLY_FILLED, executed_quantity=4.0)
+        )
 
     (pending_event,) = repository.checkpoint.pending_events
     assert pending_event.event_id == "client-1:3"
@@ -1208,13 +1212,20 @@ async def test_recovery_redelivers_a_checkpointed_event_with_the_same_id() -> No
         event_sink=recovered_sink,
     )
 
-    await recovered.recover([])
+    with trace_run(records.append):
+        await recovered.recover([])
 
     assert [event.event_id for event in recovered_sink.events] == [pending_event.event_id]
     assert repository.checkpoint.pending_events == ()
     order = recovered.get_order("client-1")
     assert order is not None
     assert order.cumulative_filled_quantity == pytest.approx(4.0)
+    first_fill, replay = [row for row in records if row["stage"] == TraceStage.ORDER_EVENT]
+    assert first_fill["run_id"] != replay["run_id"]
+    assert first_fill["attributes"] == replay["attributes"]
+    assert len(first_fill["attributes"]["ohlryn.event.key"]) == 32
+    assert first_fill["attributes"]["ohlryn.event.kind"] == "fill_applied"
+    assert "client-1" not in repr(records)
 
 
 @pytest.mark.asyncio

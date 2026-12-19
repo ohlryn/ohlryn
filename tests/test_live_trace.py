@@ -91,6 +91,7 @@ async def test_only_allowlisted_data_reaches_the_file_and_shutdown_drains_it(
         "span_id",
         "parent_span_id",
         "timestamp_ns",
+        "started_at_ns",
         "duration_ns",
         "stage",
         "outcome",

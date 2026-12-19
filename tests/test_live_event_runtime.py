@@ -112,6 +112,8 @@ async def test_a_busy_price_stream_posts_one_watch_at_a_time(tmp_path, monkeypat
 async def test_a_stop_fill_withdraws_the_resting_target_the_moment_it_settles(
     tmp_path, monkeypatch
 ):
+    from ohlryn.live.trace import TraceStage, trace_run
+
     run = _Run(
         tmp_path,
         monkeypatch,
@@ -123,14 +125,27 @@ async def test_a_stop_fill_withdraws_the_resting_target_the_moment_it_settles(
     await run.driver.start(run.context())
     await run.tick()
     (entry,) = run.venue.orders.values()
-    await run.fill(entry)
+    records = []
+    with trace_run(records.append):
+        await run.fill(entry)
     # The fill's projection posted the protection; the queue runs it.
     assert run.app._scheduler.has_events
-    await run.app._scheduler.run_due(run.now)
+    with trace_run(records.append):
+        await run.app._scheduler.run_due(run.now)
     assert _ran(run, "protection after fill") == 1
     (stop,) = run.stops()
     (target,) = run.targets()
     assert target.status is OrderStatus.PENDING
+
+    (projection,) = [row for row in records if row["stage"] == TraceStage.POSITION_FILL]
+    (protection,) = [row for row in records if row["stage"] == TraceStage.POSITION_PROTECTION]
+    assert (
+        projection["attributes"]["ohlryn.position.key"]
+        == protection["attributes"]["ohlryn.position.key"]
+    )
+    protector_calls = [row for row in records if row["stage"] == TraceStage.ORDER_CONNECTOR]
+    assert len(protector_calls) == 2
+    assert all(row["parent_span_id"] == protection["span_id"] for row in protector_calls)
 
     await run.fill(stop)
     settled = run.coordinator.get_order(stop.client_order_id)

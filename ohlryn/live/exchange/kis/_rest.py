@@ -67,6 +67,7 @@ from ohlryn.live.errors import (
     LiveDependencyError,
     LiveError,
 )
+from ohlryn.live.exchange._trace import exchange_response, exchange_retry
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
 from ohlryn.live.exchange.kis._auth import KisAuth
 from ohlryn.live.exchange.kis._master import (
@@ -101,6 +102,7 @@ from ohlryn.live.models import (
     TimeInForce,
 )
 from ohlryn.live.redaction import redact
+from ohlryn.live.trace import TraceStage, trace_current, trace_span, traced
 from ohlryn.models.trade import OrderType
 
 logger = logging.getLogger(__name__)
@@ -860,6 +862,7 @@ class KisUsStockClient(IExchange):
         except (aiohttp.ClientError, TimeoutError) as exc:
             raise KisAuthError(f"kis could not mint a token for {path}") from exc
 
+    @traced(TraceStage.EXCHANGE_REQUEST)
     async def _request(
         self,
         path: str,
@@ -889,6 +892,9 @@ class KisUsStockClient(IExchange):
         the accounting working, not failing.
         """
 
+        trace = trace_current(TraceStage.EXCHANGE_REQUEST)
+        if trace is not None:
+            trace["ohlryn.exchange.venue"] = "kis"
         aiohttp = require_aiohttp()
         if self.async_session is None:
             raise LiveError("kis connector is not initialized; call initialize() first")
@@ -911,16 +917,21 @@ class KisUsStockClient(IExchange):
                 headers["tr_cont"] = tr_cont
             unreachable: KisUnreachable | None = None
             try:
-                async with self.async_session.get(
-                    f"{self._base_url}{path}", headers=headers, params=params
-                ) as response:
+                async with exchange_response(
+                    self.async_session.get(
+                        f"{self._base_url}{path}", headers=headers, params=params
+                    ),
+                    venue="kis",
+                    attempt=attempt,
+                ) as (response, content):
                     status = int(response.status)
-                    data = _decode(await response.read(), status, path)
+                    data = _decode(content, status, path)
                     continuation = str(response.headers.get("tr_cont", "")).strip().upper()
             except (aiohttp.ClientError, TimeoutError) as exc:
                 # A caller on a clock goes without the reading rather than
                 # spending the rest of its tick on a second round trip.
                 if retry_rate_limit and attempt < attempts - 1:
+                    exchange_retry(attempt, "transport")
                     continue
                 unreachable = KisUnreachable(
                     f"kis did not answer GET {path}: {self._transport_failure(exc, headers)}"
@@ -932,11 +943,14 @@ class KisUsStockClient(IExchange):
 
             # KIS answers a refusal with HTTP 200, so the body decides.
             action = self._refusal_action(data)
+            if trace is not None:
+                trace["ohlryn.exchange.response"] = action
             if action == "ok":
                 return data, continuation
             if attempt < attempts - 1:
                 if action == "remint":
                     logger.info("kis rejected the token as expired; minting a new one")
+                    exchange_retry(attempt, "token_refresh")
                     self._auth.invalidate_access_token()
                     continue
                 # Unlike a remint, this one is a wait, so it is the caller's
@@ -947,13 +961,16 @@ class KisUsStockClient(IExchange):
                         path,
                         throttle_delay,
                     )
-                    await self._clock.sleep(throttle_delay)
+                    exchange_retry(attempt, "rate_limit")
+                    with trace_span(TraceStage.EXCHANGE_WAIT):
+                        await self._clock.sleep(throttle_delay)
                     throttle_delay *= 2
                     continue
             raise self._refusal(data, status=status, path=path)
 
         raise AssertionError("unreachable")
 
+    @traced(TraceStage.EXCHANGE_REQUEST)
     async def _submit(
         self,
         path: str,
@@ -981,6 +998,9 @@ class KisUsStockClient(IExchange):
         budget -- are repeated here.
         """
 
+        trace = trace_current(TraceStage.EXCHANGE_REQUEST)
+        if trace is not None:
+            trace["ohlryn.exchange.venue"] = "kis"
         aiohttp = require_aiohttp()
         if self.async_session is None:
             raise LiveError("kis connector is not initialized; call initialize() first")
@@ -995,13 +1015,17 @@ class KisUsStockClient(IExchange):
             headers = self._auth.headers(tr_id)
             unanswered: KisUnanswered | None = None
             try:
-                async with self.async_session.post(
-                    f"{self._base_url}{path}",
-                    headers=headers,
-                    json=dict(body),
-                ) as response:
+                async with exchange_response(
+                    self.async_session.post(
+                        f"{self._base_url}{path}",
+                        headers=headers,
+                        json=dict(body),
+                    ),
+                    venue="kis",
+                    attempt=attempt,
+                ) as (response, content):
                     status = int(response.status)
-                    data = _decode(await response.read(), status, path)
+                    data = _decode(content, status, path)
             except (aiohttp.ClientError, TimeoutError) as exc:
                 # Deliberately not retried. The caller classifies it: an
                 # unanswered order and an unanswered cancellation are not the
@@ -1026,6 +1050,8 @@ class KisUsStockClient(IExchange):
                 raise KisUnanswered(f"kis answered {path} without an rt_cd")
 
             action = self._refusal_action(data)
+            if trace is not None:
+                trace["ohlryn.exchange.response"] = action
             if action == "ok":
                 return data
             if attempt < _MAX_REQUEST_ATTEMPTS - 1:
@@ -1034,6 +1060,7 @@ class KisUsStockClient(IExchange):
                 # and a second attempt cannot duplicate anything.
                 if action == "remint":
                     logger.info("kis rejected the token as expired; minting a new one")
+                    exchange_retry(attempt, "token_refresh")
                     self._auth.invalidate_access_token()
                     continue
                 if action == "throttle":
@@ -1042,7 +1069,9 @@ class KisUsStockClient(IExchange):
                         path,
                         throttle_delay,
                     )
-                    await self._clock.sleep(throttle_delay)
+                    exchange_retry(attempt, "rate_limit")
+                    with trace_span(TraceStage.EXCHANGE_WAIT):
+                        await self._clock.sleep(throttle_delay)
                     throttle_delay *= 2
                     continue
             raise self._refusal(data, status=status, path=path)
