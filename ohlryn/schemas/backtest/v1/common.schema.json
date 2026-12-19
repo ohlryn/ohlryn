@@ -683,6 +683,9 @@
         "commission": {
           "$ref": "#/$defs/commissionCost"
         },
+        "maker_commission": {
+          "$ref": "#/$defs/commissionCost"
+        },
         "slippage": {
           "$ref": "#/$defs/slippageCost"
         },

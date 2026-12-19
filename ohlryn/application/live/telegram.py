@@ -166,7 +166,8 @@ class TelegramNotifier:
                 f"{event.client_order_id}:stop-recovery-alert"
                 if event.kind is ExecutionEventKind.RECOVERY_REQUIRED
                 and event.role is ExecutionOrderRole.PROTECTIVE
-                and event.order_type in {OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET}
+                and event.order_type
+                in {OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET, OrderType.LIMIT}
                 and event.client_order_id is not None
                 else event.event_id
             )
@@ -227,7 +228,8 @@ class TelegramNotifier:
         renderer = _MessageRenderer()
         if (
             event.role is ExecutionOrderRole.PROTECTIVE
-            and event.order_type in {OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET}
+            and event.order_type
+            in {OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET, OrderType.LIMIT}
             and (
                 event.kind
                 in {ExecutionEventKind.RECOVERY_REQUIRED, ExecutionEventKind.SUBMISSION_REJECTED}

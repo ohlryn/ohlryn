@@ -23,7 +23,8 @@ The 11 callback types in `ohlryn.models.trade` are grouped by use.
 - `OrderSpec.market(price)` and `OrderSpec.limit(price, time_in_force_seconds=60)`
   remain the public factory helpers.
 - `TakeProfitRequest.to_dict()`, `from_dict()`, and `from_result()` preserve the
-  legacy consumer shape for scalar or structured take-profit requests.
+  existing shape for scalar or structured market targets. A limit target
+  stores `"order_type": "LIMIT"`. A missing field restores as `MARKET`.
 - `Order.__post_init__()` generates a UUID when `order_id` is falsey.
 - `Order.to_dict()` emits the legacy write payload and intentionally omits
   `id` and `order_type`; `Order.from_dict()` defaults missing `order_type` to

@@ -35,6 +35,7 @@ from ohlryn.backtest.accounting import (
     CostEvent,
     CostLedger,
     FillCost,
+    FillStyle,
     _CostLedgerSnapshot,
     calculate_fill_cost,
     calculate_funding_cost,
@@ -611,8 +612,9 @@ class AccountLedger:
         reference_price: int | float,
         timestamp: datetime,
         signal_time: datetime,
+        fill_style: FillStyle = FillStyle.MARKET,
     ) -> FillEvent:
-        """Fill one partial market exit and realize PnL for the reduced part.
+        """Fill one partial exit and realize PnL for the reduced part.
 
         The reduced quantity realizes against the average entry execution
         price and accumulates on the open position; the average entry itself
@@ -640,6 +642,7 @@ class AccountLedger:
             quantity=quantity,
             multiplier=instrument.contract_size,
             side=position.side,
+            fill_style=fill_style,
             effect=PositionEffect.REDUCE,
         )
         fx_quote = self._fx_quote(instrument, timestamp)
@@ -728,8 +731,9 @@ class AccountLedger:
         timestamp: datetime,
         signal_time: datetime,
         exit_reason: ExitReason = ExitReason.SIGNAL,
+        fill_style: FillStyle = FillStyle.MARKET,
     ) -> tuple[FillEvent, TradeEvent]:
-        """Fill one market exit, credit cash, and realize the round-trip PnL."""
+        """Fill one exit, credit cash, and realize the round-trip PnL."""
 
         if type(exit_reason) is not ExitReason:
             raise SpecValidationError("ledger exit_reason must be an exact ExitReason")
@@ -744,6 +748,7 @@ class AccountLedger:
             quantity=position.quantity,
             multiplier=instrument.contract_size,
             side=position.side,
+            fill_style=fill_style,
             effect=PositionEffect.CLOSE,
         )
         fx_quote = self._fx_quote(instrument, timestamp)

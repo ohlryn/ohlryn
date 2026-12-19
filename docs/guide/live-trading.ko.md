@@ -318,7 +318,7 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
 | `live.safety_limits.max_notional` | 이 배포 상한을 넘는 노출 증가 주문을 거부한다 |
 | `live.safety_limits.max_open_positions` | 이 배포 상한을 넘어 전략 포지션을 하나 더 열 주문을 거부한다 |
 | `live.stop_loss` | 이 전략의 stop을 어디서 강제하는가: `local` 또는 `venue`. 기본값 `local`. `both`는 더 이상 받지 않는다. 적힌 문서는 거부되며 `venue`를 안내받는데, `both`가 주던 한 가지는 `venue`가 흡수했다([아래](#stop-loss와-take-profit을-어디서-강제하는가)) |
-| `live.take_profit` | target에 대해 같은 것 |
+| `live.take_profit` | 기본값은 `local`입니다. [지정가 익절](writing-a-strategy.md#지정가로-익절하기)에는 `venue`가 필요합니다. 시장가 익절은 두 위치에서 지원합니다. |
 | `live.entry_target` | 돌파 진입(`long_entry_target`·`short_entry_target`)의 목표가에 시장이 아직 닿지 않았을 때 어디서 기다리는가: `venue`(기본)면 거래소 stop-market 주문으로, `local`이면 엔진이 가격 스트림으로 감시하다 닿으면 시장가로 들어간다. 어느 쪽이든 그 봉이 끝나면 거둔다 |
 
 `timeframe`, `informative_timeframes`, `required_history_bars`는 전략 공통 입력이다. 저장소나 다른 전략의 cache에 데이터가 있어도, 이 전략이 선언하지 않은 candle timeframe 요청은 데이터 제공 전에 오류로 거부한다. 이미 제공받은 봉을 전략 내부에서 재집계하는 계산은 저장 시리즈 요청이 아니다.
@@ -1042,7 +1042,7 @@ venue가 `credentials` 대신 `paper`를 적으면 검증된 전략을 계좌 �
 | 필드 | 뜻 |
 |---|---|
 | `venue.paper.starting_balance` | **새** 장부가 시작하는 정산 통화 잔고. 기본값은 검증한 백테스트의 시작 현금인 `account.initial_cash`. 이미 있는 장부는 자기 잔고를 유지한다 |
-| `venue.paper.maker_fee` / `taker_fee` | notional 대비 비율(`0.0005`는 0.05%). 기본값은 백테스트가 매긴 수수료(`cost_model.commission`, 전략에 따로 있으면 그것)이고 둘에 똑같이 쓴다. 백테스트는 maker와 taker를 나누지 않기 때문이다. 전략마다 다르면 가장 높은 값이다 |
+| `venue.paper.maker_fee` / `taker_fee` | 거래 금액 대비 비율입니다. 기본값은 `cost_model.commission`이고, `maker_commission`이 있으면 maker에 적용합니다. 전략마다 다르면 각 요율 중 가장 높은 값을 사용합니다. |
 | `venue.paper.slippage_bps` | taker 체결이 본 가격보다 불리하게 치르는 폭(basis point). 기본값은 백테스트의 `cost_model.slippage`(`0.0002`는 2), 전략마다 다르면 가장 높은 값이다 |
 
 paper 문서가 적으면 안 되는 것은 무시하지 않고 거부한다. `venue.testnet`(리허설

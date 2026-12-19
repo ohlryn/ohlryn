@@ -215,7 +215,9 @@ canonical `ohlryn.models.trade` 모듈은 콜백 주석과 반환에 쓰이는 �
   있습니다. 실거래 체결은 nullable `Order.reference_price`도 보존합니다.
   금액 단위·signed 퍼센트·legacy 측정 가용성은
   [실거래 슬리피지 기록](live-execution.md#실거래-슬리피지-기록)을 따릅니다.
-- `TakeProfitRequest`: 가격과 선택적 `percent`·`amount`·`tag`.
+- `TakeProfitRequest`: 가격과 선택적 `percent`·`amount`·`tag`·`order_type`.
+  가격만 반환하거나 주문 방식을 생략하면 `OrderType.MARKET`을 사용합니다.
+  거래소에서 익절을 관리할 때는 `OrderType.LIMIT`으로 [지정가 익절](guide/writing-a-strategy.md#지정가로-익절하기)을 선택할 수 있습니다.
   `amount`는 수량이며 다른 모든 수량과 마찬가지로 계약 수로 셉니다. 따라서
   multiplier를 선언한 종목에서는 base 단위가 아니라 계약 수입니다.
 - `EntryCandidate`: pair, 전략 ID, side, 진입가, tag, 랭킹 데이터.

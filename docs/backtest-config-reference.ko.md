@@ -140,6 +140,7 @@ rate의 비례 비용 활성화) 또는 `false`, `funding`은 `true`/`false`입�
 | `cost_model.commission.enabled` | 예 | boolean | **실행 반영.** 실행된 fill의 commission 활성화 |
 | `cost_model.commission.model` | 예 | 활성 시 `proportional`, 비활성 시 `none` | 다른 commission model은 지원하지 않습니다 |
 | `cost_model.commission.rate` | 예 | 유한한 signed number; 비활성 시 정확히 `0` | Fill notional의 비율이며 음수는 rebate입니다 |
+| `cost_model.maker_commission` | 아니요 | `commission`과 같은 비율 또는 비용 객체 | **Python 엔진.** 거래소에 대기한 익절 지정가 체결에 적용합니다. 생략하거나 지정가가 등록 즉시 체결되면 `commission`을 적용합니다 |
 | `cost_model.slippage.enabled` | 예 | boolean | **실행 반영.** 불리한 execution-price 조정 활성화 |
 | `cost_model.slippage.model` | 예 | 활성 시 `proportional`, 비활성 시 `none` | 다른 slippage model은 지원하지 않습니다 |
 | `cost_model.slippage.rate` | 예 | 유한한 수 `>= 0`; 비활성 시 정확히 `0` | Execution price에 적용되는 비율이며 음수 slippage는 거부합니다 |

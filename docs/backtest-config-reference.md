@@ -146,6 +146,7 @@ artifacts and also accepted as input; see
 | `cost_model.commission.enabled` | yes | boolean | **Executed.** Enables commission on executed fills |
 | `cost_model.commission.model` | yes | `proportional` when enabled; `none` when disabled | No other commission model is supported |
 | `cost_model.commission.rate` | yes | finite signed number; exactly `0` when disabled | Proportion of fill notional. A negative value is a rebate |
+| `cost_model.maker_commission` | no | Same rate or component object as `commission` | **Python engine.** Applies to resting take-profit limit fills. Defaults to `commission`, which also applies to immediately marketable limits |
 | `cost_model.slippage.enabled` | yes | boolean | **Executed.** Enables adverse execution-price adjustment |
 | `cost_model.slippage.model` | yes | `proportional` when enabled; `none` when disabled | No other slippage model is supported |
 | `cost_model.slippage.rate` | yes | finite number `>= 0`; exactly `0` when disabled | Proportion applied to execution price; negative slippage is refused |

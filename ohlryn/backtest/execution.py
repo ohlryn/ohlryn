@@ -198,6 +198,19 @@ def resolve_stop_loss_fill_price(
     return open_price if trigger_price < open_price else trigger_price
 
 
+def resolve_take_profit_order(order_type: OrderType, *, at_venue: bool) -> OrderType:
+    """Translate a target into the order that will actually be sent."""
+    if order_type is OrderType.LIMIT:
+        if not at_venue:
+            raise SpecValidationError(
+                "LIMIT take profit requires effective live.take_profit='venue'"
+            )
+        return OrderType.LIMIT
+    if order_type is not OrderType.MARKET:
+        raise SpecValidationError("take profit order_type must be MARKET or LIMIT")
+    return OrderType.TAKE_PROFIT_MARKET if at_venue else OrderType.MARKET
+
+
 def resolve_take_profit_fill_price(
     *,
     side: PositionSide,

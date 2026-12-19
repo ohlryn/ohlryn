@@ -328,7 +328,7 @@ Both modes read it. The following is one entry, not a standalone config:
 | `live.safety_limits.max_notional` | Refuse an exposure-increasing order whose notional is over this deployment ceiling |
 | `live.safety_limits.max_open_positions` | Refuse an order that would open another strategy position beyond this deployment ceiling |
 | `live.stop_loss` | Where this strategy's stop is enforced: `local` or `venue`. Defaults to `local`. `both` is no longer accepted: a document stating it is refused and told to use `venue`, which keeps the one thing `both` was for ([below](#where-a-stop-loss-and-a-take-profit-are-enforced)) |
-| `live.take_profit` | The same, for its target |
+| `live.take_profit` | Defaults to `local`. [Resting limit targets](writing-a-strategy.md#take-profit-with-a-resting-limit) require `venue`. Market targets support either placement. |
 | `live.entry_target` | Where a breakout entry (`long_entry_target`, `short_entry_target`) rests while the market has not reached it: `venue` (the default) as a stop-market order at the exchange, or `local`, watched by the engine on the price stream and entered at market when reached. Either is withdrawn when the candle that asked for it ends |
 
 Declare `timeframe`, `informative_timeframes` and `required_history_bars` beside each
@@ -1140,7 +1140,7 @@ difference is confined to the venue object the run is handed.
 | Field | What it states |
 |---|---|
 | `venue.paper.starting_balance` | Settlement-currency balance a **new** book opens with. Defaults to `account.initial_cash`, the cash the verifying backtest started with. An existing book keeps its own balance |
-| `venue.paper.maker_fee` / `taker_fee` | Fractions of notional (`0.0005` is 0.05%). Default to the commission the backtest charged (`cost_model.commission`, a strategy's own over the document's), for both: the backtest does not tell making from taking. Where strategies charged differently, the highest |
+| `venue.paper.maker_fee` / `taker_fee` | Fractions of notional. Both default to `cost_model.commission` unless `maker_commission` specifies the maker fee. The highest rate for each applies across strategies. |
 | `venue.paper.slippage_bps` | What a taker fill pays against the price it saw, in basis points. Defaults to the backtest's `cost_model.slippage` (`0.0002` is 2), the highest where strategies differ |
 
 What a paper document must not state is refused rather than ignored:
