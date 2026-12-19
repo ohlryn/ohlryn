@@ -121,11 +121,13 @@ async def calculate_indicators(self, pair, dataframe):
 
 목록에 없는 지표는 전략에서 직접 계산해도 됩니다.
 
-## 하고 싶은 일 → 바꿀 콜백
+## 작업별 콜백 찾기
 
-아래 콜백은 모두 선택 사항입니다. 기본 동작을 바꿀 때만 구현하세요.
+기본 동작을 바꿀 때만 해당 콜백을 구현하세요. [지정가 진입](#지정가-진입)과 [지정가 익절](#지정가로-익절하기) 예제를 참고하세요.
 
-| 하고 싶은 일 | 바꿀 콜백 | 함께 필요한 것 |
+<div class="field-list" markdown="1">
+
+| 작업 | 콜백 | 적용 방법 |
 |---|---|---|
 | 포지션을 나눠서 진입·청산 | `adjust_trade_position` | `position_adjustment_enable = True`; `max_position_adjustments`로 횟수 제한 |
 | 시장가 대신 지정가 주문 | `get_entry_order`, `get_exit_order`, `get_adjust_order` | 백테스트는 `order_type`, `price`, `fallback_to_market`(캔들이 그 가격에 못 미쳤을 때)만 읽습니다. `time_in_force_seconds`와 `max_retries`는 실제로 기다렸다가 재주문하는 라이브 driver에서만 의미가 있습니다 |
@@ -136,7 +138,9 @@ async def calculate_indicators(self, pair, dataframe):
 | 여러 종목이 동시에 조건을 만족할 때 어느 것을 진입할지 순위 매기기·거르기 | `rank_candidates` | 봉 마감마다 한 번, 내 전략이 자기 종목들에서 만든 `EntryCandidate` 전체를 대상으로 실행됩니다. 다른 전략의 후보는 따로 순위를 매깁니다 |
 | 진입 수량을 정하거나 아예 거부하기 | `custom_stake_amount`, `confirm_trade_entry` | 기본 수량은 전략에 배정된 자본 전체, 기본 확인은 항상 `True`입니다 |
 
-표의 콜백은 바꿔 구현하지 않아도 이미 동작합니다 — 아무것도 바꾸지 않은
+</div>
+
+표의 콜백에는 기본 동작이 있습니다 — 아무것도 바꾸지 않은
 전략은 배정된 자본 전체로 시장가 주문을 내고, 손절·그리드·포지션 조정은 전혀
 하지 않습니다. `get_exit_order`와 `get_adjust_order`는
 [전략 계약](../strategy-contract.md)의 이관 원장에 override 0건으로 나오는데,
@@ -149,6 +153,55 @@ async def calculate_indicators(self, pair, dataframe):
 
 [콜백별 인자·반환 타입·오류 조건](../strategy-contract.md)
 
+## 지정가 진입
+
+원하는 가격에 주문을 미리 걸려면 전략에 `get_entry_order`를 추가하세요.
+아래 예제는 기준가가 100이면 롱은 99에 매수하고 숏은 101에 매도하도록 주문합니다.
+가격이 특정 수준을 돌파한 뒤 진입하려면 [돌파 진입](#가격이-닿는-순간-진입하기)을 사용하세요.
+
+```python
+from ohlryn.models.trade import OrderSpec
+
+async def get_entry_order(
+    self, current_time, pair, price,
+    side, retry_count, tag,
+):
+    limit = price * (1 - 0.01 * side.value)
+    return OrderSpec.limit(
+        price=limit,
+        time_in_force_seconds=60,
+    )
+```
+
+**미체결 시** 봇은 60초가 지나면 취소를 요청합니다. 위 예제는 여기서 끝납니다.
+지정가로 한 번 더 시도하려면 위 함수를 다음과 같이 바꾸세요.
+
+```python
+from ohlryn.models.trade import OrderSpec, OrderType
+
+async def get_entry_order(
+    self, current_time, pair, price,
+    side, retry_count, tag,
+):
+    return OrderSpec(
+        order_type=OrderType.LIMIT,
+        price=price * (1 - 0.01 * side.value),
+        time_in_force_seconds=60,
+        max_retries=1,
+        fallback_to_market=False,
+    )
+```
+
+봇은 취소를 확인한 후 재주문합니다. 지정가 시도가 모두 미체결로 끝난 뒤
+시장가로 진입하려는 경우에만 `fallback_to_market=True`로 바꾸세요.
+
+**부분 체결 시** 주문이 종료되면 재시도도 끝납니다. 처음 요청한 수량을 다시 주문하지 않습니다.
+주문이 끝나기 전에는 같은 전략·종목의 일반 청산을 포함한 새 판단이 보류될 수 있습니다.
+
+**[실거래 주문 정책](live-orders.md#주문-정책-우선순위)을 확인하세요.**
+설정이 콜백보다 우선할 수 있습니다. 봉 단위 백테스트는 지정가와 시장가 전환 조건을
+적용하지만 초 단위 대기와 재시도는 재현하지 않습니다.
+
 ## 지정가로 익절하기
 
 전략의 `live.take_profit`을 `"venue"`로 설정하고 `custom_take_profit`에서
@@ -156,12 +209,20 @@ async def calculate_indicators(self, pair, dataframe):
 진입가보다 5% 유리한 가격에 미리 걸어 둡니다. 전량을 익절하려면 `percent`를 생략합니다.
 
 ```python
-from ohlryn.models.trade import OrderType, StopLossTakeProfitContext, TakeProfitRequest
+from ohlryn.models.trade import (
+    OrderType, StopLossTakeProfitContext,
+    TakeProfitRequest,
+)
 
-async def custom_take_profit(self, current_time, trade, current_rate, side, context):
-    if context is StopLossTakeProfitContext.INITIAL_ENTRY:
+async def custom_take_profit(
+    self, current_time, trade,
+    current_rate, side, context,
+):
+    initial = StopLossTakeProfitContext.INITIAL_ENTRY
+    if context is initial:
+        factor = 1 + 0.05 * side.value
         return TakeProfitRequest(
-            price=trade.entry_price * (1 + 0.05 * side.value),
+            price=trade.entry_price * factor,
             percent=0.5,
             order_type=OrderType.LIMIT,
         )
@@ -246,7 +307,7 @@ async def short_entry_target(self, context, tag):
 기본값이 필요한 자료형을 정합니다. 없는 이름이나 다른 자료형의 값을 넣으면
 실행을 거부합니다. [막히는 지점 진단](troubleshooting.md)을 보세요.
 
-## capability는 선언이 아니라 추론
+## 지원 기능 자동 판별
 
 Ohlryn은 전략에서 바꿔 구현한 콜백을 보고 필요한 기능을 알아냅니다.
 그 기능을 패키지의 지원 목록인 capability manifest와 비교합니다.

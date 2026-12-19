@@ -114,7 +114,7 @@ when selecting that plugin. The factory is called with one keyword,
 
 `level` is `"info"`, `"warning"` (the account-state alerts above) or `"error"`,
 and `message` is plain text.
-[Live execution details](live-trading.md) describe provider selection and delivery.
+[Live execution details](live-recovery.md) describe provider selection and delivery.
 Telegram is built in; other channels need a provider implementation.
 
 For deeper operational checks, see [canary observation](mainnet-canary.md).

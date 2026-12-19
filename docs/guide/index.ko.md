@@ -25,6 +25,10 @@ section: "처음 시작하기"
 
 실계좌 주문은 손실을 일으킬 수 있습니다. 먼저 [실거래 지원 범위](live-trading.md)와 [계좌 연결 전 확인 사항](account-and-trading.md)을 읽으세요. 운영 중에는 [모니터링과 알림](monitoring-and-notifications.md)을 참고하세요.
 
+- [봇과 거래소 설정](live-configuration.md) · [전략과 주문 설정](live-orders.md) · [손절·익절과 공유 계좌](live-protection.md)
+- [모의 거래](paper-trading.md) · [주문 권한과 안전 제어](live-safety.md) · [재시작과 상태 복구](live-recovery.md)
+- [거래 비용과 검증 범위](live-costs.md)
+
 [설정 항목 찾기](../backtest-config-reference.md) · [문제 해결](troubleshooting.md)
 
 ## 필요할 때 찾아보기

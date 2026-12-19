@@ -129,7 +129,7 @@ ohlryn live run --config /path/to/testnet.json --rounds 1
 체결이나 취소를 시험한 것은 아닙니다.
 
 주문을 연습할 때는 `runtime.orders`를 직접 `enabled`로 바꾸고 `live doctor`를
-다시 실행합니다. [주문·안전 제어 안내](live-trading.md)에 따라 안전 상태를
+다시 실행합니다. [주문·안전 제어 안내](live-safety.md)에 따라 안전 상태를
 초기화한 뒤 testnet에서 전략 신호가 나올 만큼 실행하세요.
 
 주문 제출, 체결, 취소 또는 만료, 통제된 재시작 결과를 기록합니다.
@@ -142,7 +142,7 @@ ohlryn live run --config /path/to/testnet.json --rounds 1
 `venue.credentials` 대신 `venue.paper`를 적고 `runtime.orders`는 `enabled`로 둡니다.
 주문은 거래소의 실제 가격으로 실행 자신의 paper 계좌에서 체결되며, 수수료와
 슬리피지는 따로 적지 않으면 백테스트가 가정한 값을 씁니다. 무엇을 모델링하고 무엇을 하지 않는지는
-[모의 거래](live-trading.md#모의-거래paper)를 보세요.
+[모의 거래](paper-trading.md)를 보세요.
 
 재시작 전에 이전 프로세스 종료와 runtime 잠금 해제를 확인하세요.
 남은 잠금은 라이브 장의 복구 절차를 따릅니다. 안전 중단은 새 위험 노출을
