@@ -148,6 +148,7 @@ from ohlryn.live import (
     ExchangePositionDirection,
     ExchangeRateLimited,
     ExecutionEvent,
+    ExecutionEventKind,
     ExecutionOrderRole,
     ExecutionOrderSnapshot,
     ExecutionPolicy,
@@ -172,7 +173,14 @@ from ohlryn.live._quantity import quantity_difference, quantity_total
 from ohlryn.live.errors import LiveError
 from ohlryn.live.exchange.declarations import VenueDeclarations
 from ohlryn.live.instruments import LINEAR_PERPETUAL_ID, STOCK_TICKER_ID
-from ohlryn.live.trace import TraceStage, trace_span
+from ohlryn.live.trace import (
+    TraceStage,
+    trace_active,
+    trace_current,
+    trace_key,
+    trace_span,
+    traced,
+)
 from ohlryn.models.trade import OrderType, PositionEffect, Trade
 from ohlryn.strategy.portfolio import PortfolioTargetError
 
@@ -2491,13 +2499,23 @@ class LiveApplication:
             self._observed_positions[only] = by_symbol[only]
         else:
             self._observed_positions.pop(only, None)
+        positions = (
+            ledger.positions() if only is None else ledger.positions(only) if trace_active() else ()
+        )
+        trace_positions: dict[str, list[str]] = {}
+        if trace_active():
+            for trade in positions:
+                if trade.orders:
+                    trace_positions.setdefault(trade.pair, []).append(
+                        trace_key("position", trade.orders[0].client_order_id)
+                    )
         symbols = (
             [only]
             if only is not None
             else sorted(
                 {
                     *by_symbol,
-                    *(trade.pair for trade in ledger.positions()),
+                    *(trade.pair for trade in positions),
                     *self._logged_position_evidence,
                     # An instrument with an order the venue has not acknowledged,
                     # flat or not: whether the account agrees with the ledger there
@@ -2511,24 +2529,27 @@ class LiveApplication:
             )
         )
         for symbol in symbols:
-            expected = ledger.expectation(symbol)
-            venue_position = by_symbol.get(symbol)
-            await ledger.record_residual_evidence(symbol, venue_position, at=observed_at)
-            reconciliation = await coordinator.reconcile_position(
-                expected,
-                venue_position,
-                now=observed_at,
-                symbol=symbol,
-            )
-            if reconciliation.kind is not PositionReconciliationKind.MATCHED and (
-                await self._explain_from_history(
-                    coordinator, ledger, symbol, venue_position, observed_at
-                )
-            ):
+            with trace_span(TraceStage.POSITION_AUDIT) as trace:
+                if keys := trace_positions.get(symbol):
+                    trace["ohlryn.position.keys"] = keys
                 expected = ledger.expectation(symbol)
+                venue_position = by_symbol.get(symbol)
+                await ledger.record_residual_evidence(symbol, venue_position, at=observed_at)
                 reconciliation = await coordinator.reconcile_position(
-                    expected, venue_position, now=observed_at, symbol=symbol
+                    expected,
+                    venue_position,
+                    now=observed_at,
+                    symbol=symbol,
                 )
+                if reconciliation.kind is not PositionReconciliationKind.MATCHED and (
+                    await self._explain_from_history(
+                        coordinator, ledger, symbol, venue_position, observed_at
+                    )
+                ):
+                    expected = ledger.expectation(symbol)
+                    reconciliation = await coordinator.reconcile_position(
+                        expected, venue_position, now=observed_at, symbol=symbol
+                    )
             if reconciliation.kind is PositionReconciliationKind.MATCHED:
                 self._logged_position_evidence.pop(symbol, None)
                 self._position_mismatch_symbols.discard(symbol)
@@ -3909,12 +3930,18 @@ class LiveApplication:
                 broken.append(exc)
                 raise
 
+        @traced(TraceStage.STRATEGY_DECISION)
         async def decide(strategy: LiveHandler) -> Sequence[OrderCommand] | None:
+            trace = trace_current(TraceStage.STRATEGY_DECISION)
+            if trace is not None:
+                trace["ohlryn.strategy.trigger"] = trigger
             if self._read_paused() is True:
                 # Paused by a request while this round was asking strategies:
                 # one that has not started deciding is not asked. What the
                 # others answer is still sent, entries excepted -- see
                 # `_apply_commands`.
+                if trace is not None:
+                    trace["ohlryn.strategy.result"] = "paused"
                 return None
             timing: dict[str, Any] = {
                 "trigger": trigger,
@@ -3936,6 +3963,8 @@ class LiveApplication:
             except Exception:
                 # One strategy's failure is not a reason to stop managing
                 # another's orders, or to drop the round that reconciles them.
+                if trace is not None:
+                    trace["error.type"] = "strategy_exception"
                 logger.exception("strategy %s failed to decide (%s)", strategy.strategy_id, trigger)
                 return None
             if not answer and before is not None and callable(token) and token() != before:
@@ -3961,6 +3990,15 @@ class LiveApplication:
                 timing["decided_at"].isoformat(),
                 len(answer),
             )
+            if trace is not None:
+                trace["ohlryn.strategy.result"] = "commands" if answer else "no_commands"
+                for command in answer:
+                    if isinstance(command, SubmitOrder):
+                        with trace_span(TraceStage.ORDER_PLANNED) as planned:
+                            planned["ohlryn.order.key"] = trace_key(
+                                "order", command.intent.client_order_id
+                            )
+                            planned["ohlryn.order.role"] = command.intent.role.value
             return answer
 
         async def decide_and_submit(strategy: LiveHandler) -> None:
@@ -4661,6 +4699,21 @@ class LiveApplication:
     def _fill_projected(self, event: ExecutionEvent) -> None:
         if not event.strategy_id:
             return
+        context = self._live_context
+        if (
+            trace_active()
+            and context is not None
+            and event.kind is ExecutionEventKind.FILL_APPLIED
+            and event.client_order_id is not None
+        ):
+            trade = context.ledger.position(event.symbol, event.strategy_id)
+            with trace_span(TraceStage.POSITION_FILL) as trace:
+                trace["ohlryn.order.key"] = trace_key("order", event.client_order_id)
+                trace["ohlryn.fill.event_key"] = trace_key("event", event.event_id)
+                if trade is not None and trade.orders:
+                    trace["ohlryn.position.key"] = trace_key(
+                        "position", trade.orders[0].client_order_id
+                    )
         self._schedule_manual_protection_reassessment(event.symbol)
         if event.tag == "portfolio_rebalance":
             self._portfolio_resume_ids.add(event.strategy_id)
@@ -4746,36 +4799,47 @@ class LiveApplication:
                 for strategy_id, symbol in sorted(due):
                     if strategy_id != strategy.strategy_id:
                         continue
-                    try:
-                        commands = await cast(ProtectingHandler, strategy).protect_position(
-                            context, symbol
+                    with trace_span(TraceStage.POSITION_PROTECTION) as trace:
+                        if trace_active():
+                            trade = context.ledger.position(symbol, strategy_id)
+                            if trade is not None and trade.orders:
+                                trace["ohlryn.position.key"] = trace_key(
+                                    "position", trade.orders[0].client_order_id
+                                )
+                        try:
+                            commands = await cast(ProtectingHandler, strategy).protect_position(
+                                context, symbol
+                            )
+                        except Exception:
+                            trace["error.type"] = "protection_failed"
+                            logger.exception(
+                                "strategy %s could not protect %s after its fill; retrying in %gs",
+                                strategy.strategy_id,
+                                symbol,
+                                COORDINATOR_FLOOR.total_seconds(),
+                            )
+                            self._scheduler.at(
+                                ("protect-retry", strategy_id, symbol),
+                                self._clock.now() + COORDINATOR_FLOOR,
+                                self._run_protection_retry,
+                                priority=Priority.PROTECT,
+                                label="protection retry",
+                                payload=(strategy_id, symbol),
+                            )
+                            continue
+                        trace["ohlryn.position.protection"] = (
+                            "commands" if commands else "no_changes"
                         )
-                    except Exception:
-                        logger.exception(
-                            "strategy %s could not protect %s after its fill; retrying in %gs",
-                            strategy.strategy_id,
-                            symbol,
-                            COORDINATOR_FLOOR.total_seconds(),
+                        await self._apply_commands(
+                            coordinator,
+                            safety,
+                            strategy,
+                            commands,
+                            context.now,
+                            context,
+                            allow_increase=self._exposure_ready,
                         )
-                        self._scheduler.at(
-                            ("protect-retry", strategy_id, symbol),
-                            self._clock.now() + COORDINATOR_FLOOR,
-                            self._run_protection_retry,
-                            priority=Priority.PROTECT,
-                            label="protection retry",
-                            payload=(strategy_id, symbol),
-                        )
-                        continue
-                    await self._apply_commands(
-                        coordinator,
-                        safety,
-                        strategy,
-                        commands,
-                        context.now,
-                        context,
-                        allow_increase=self._exposure_ready,
-                    )
-                    self._scheduler.cancel(("protect-retry", strategy_id, symbol))
+                        self._scheduler.cancel(("protect-retry", strategy_id, symbol))
 
     async def _resume_portfolios(self, coordinator, safety, context) -> None:
         # Called only from the queue, after coordinator locks are released.
@@ -6289,6 +6353,8 @@ class LiveApplication:
                     else:
                         if increase:
                             _note_held(strategy, command, "order_gate")
+                        elif isinstance(command, SubmitOrder):
+                            _trace_order_admission(command.intent, "order_gate")
                         await self._discard_unsent_grid_attempt(context, command)
             finally:
                 if increase and not admission_locked:
@@ -6756,6 +6822,7 @@ class LiveApplication:
                 except (PortfolioTargetError, LiveError, OSError, TimeoutError) as exc:
                     logger.warning("not submitting %s: %s", intent.client_order_id, exc)
                     return False
+            _trace_order_admission(intent, "allowed")
             await coordinator.submit(intent)
             return True
 
@@ -6950,12 +7017,21 @@ _MANUAL_INSTRUMENT_PREFIX = "manual_instrument:"
 _MANUAL_PROTECTION_ADMISSION_PREFIX = "manual_protection_admission:"
 
 
+def _trace_order_admission(intent: OrderIntent, result: str) -> None:
+    if trace_active():
+        with trace_span(TraceStage.ORDER_ADMISSION) as trace:
+            trace["ohlryn.order.key"] = trace_key("order", intent.client_order_id)
+            trace["ohlryn.order.result"] = result
+
+
 def _note_held(strategy: Any, command: OrderCommand, reason: str) -> None:
     """Tell the strategy's driver why one of its entries was not sent, for its signal state."""
 
     note = getattr(strategy, "note_held", None)
-    if callable(note) and isinstance(command, SubmitOrder):
-        note(command.intent.client_order_id, reason)
+    if isinstance(command, SubmitOrder):
+        _trace_order_admission(command.intent, reason)
+        if callable(note):
+            note(command.intent.client_order_id, reason)
 
 
 def _signed_position(position: ExchangePosition | None) -> float:

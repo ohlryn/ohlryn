@@ -38,6 +38,7 @@ from ohlryn.live.models import (
     OrderStatus,
     TimeInForce,
 )
+from ohlryn.live.trace import TraceStage, trace_active, trace_current, trace_key, trace_span, traced
 from ohlryn.models.trade import OrderType
 
 logger = logging.getLogger(__name__)
@@ -837,25 +838,29 @@ class LiveExecutionCoordinator:
             await self._save_and_flush()
 
             try:
-                acknowledgement = await self._exchange.create_order(
-                    symbol=intent.symbol,
-                    side=intent.side.value,
-                    order_type=intent.order_type.value,
-                    amount=intent.amount,
-                    # Omitted for a venue that would not store it. Sending one
-                    # anyway would hand back an identity from this call that no
-                    # later read carries, which is worse than not sending it.
-                    client_order_id=(
-                        intent.client_order_id if self._sends_client_order_id else None
-                    ),
-                    price=intent.price,
-                    params=(
-                        None
-                        if intent.time_in_force is None
-                        else {"timeInForce": intent.time_in_force}
-                    ),
-                    reduce_only=intent.reduce_only,
-                )
+                with trace_span(TraceStage.ORDER_CONNECTOR) as trace:
+                    if trace_active():
+                        trace["ohlryn.order.key"] = trace_key("order", intent.client_order_id)
+                        trace["ohlryn.order.role"] = intent.role.value
+                    acknowledgement = await self._exchange.create_order(
+                        symbol=intent.symbol,
+                        side=intent.side.value,
+                        order_type=intent.order_type.value,
+                        amount=intent.amount,
+                        # Omitted for a venue that would not store it. Sending one
+                        # anyway would hand back an identity from this call that no
+                        # later read carries, which is worse than not sending it.
+                        client_order_id=(
+                            intent.client_order_id if self._sends_client_order_id else None
+                        ),
+                        price=intent.price,
+                        params=(
+                            None
+                            if intent.time_in_force is None
+                            else {"timeInForce": intent.time_in_force}
+                        ),
+                        reduce_only=intent.reduce_only,
+                    )
             except (
                 DefinitiveOrderRejection,
                 InvalidClientOrderIdentity,
@@ -866,7 +871,18 @@ class LiveExecutionCoordinator:
                 # asked refuses before sending for the same reason.
                 OrderNotSent,
                 UnsupportedOperation,
-            ):
+            ) as exc:
+                with trace_span(TraceStage.ORDER_ADMISSION) as trace:
+                    if trace_active():
+                        trace["ohlryn.order.key"] = trace_key("order", intent.client_order_id)
+                        trace["ohlryn.order.result"] = (
+                            "not_sent"
+                            if isinstance(
+                                exc,
+                                (OrderNotSent, UnsupportedOperation, InvalidClientOrderIdentity),
+                            )
+                            else "rejected"
+                        )
                 rejected_at = require_utc_datetime(self._clock.now(), "execution clock now")
                 order.status = ExecutionStatus.REJECTED
                 order.updated_at = max(order.updated_at, rejected_at)
@@ -883,6 +899,11 @@ class LiveExecutionCoordinator:
                 )
                 await self._save_and_flush()
                 raise
+            if trace_active():
+                with trace_span(TraceStage.ORDER_ACKNOWLEDGEMENT) as trace:
+                    trace["ohlryn.order.key"] = trace_key("order", intent.client_order_id)
+                    trace["ohlryn.order.venue_status"] = acknowledgement.status.value
+                    trace["ohlryn.order.has_venue_id"] = int(bool(acknowledgement.order_id))
             self._apply_exchange_update(
                 order,
                 self._canonical_order(acknowledgement),
@@ -1229,6 +1250,7 @@ class LiveExecutionCoordinator:
         self._observed_mismatches.clear()
         return taken
 
+    @traced(TraceStage.ORDER_RECOVERY)
     async def recover(
         self,
         exchange_snapshot: list[ExchangeOrder] | tuple[ExchangeOrder, ...],
@@ -1407,6 +1429,7 @@ class LiveExecutionCoordinator:
             await self._save_and_flush()
             return order.snapshot()
 
+    @traced(TraceStage.POSITION_RECONCILIATION)
     async def reconcile_position(
         self,
         expected: PositionExpectation | None,
@@ -1483,6 +1506,10 @@ class LiveExecutionCoordinator:
                 kind = PositionReconciliationKind.MATCHED
 
             result = PositionReconciliation(kind, expected, observed)
+            trace = trace_current(TraceStage.POSITION_RECONCILIATION)
+            if trace is not None:
+                trace["ohlryn.instrument.key"] = trace_key("instrument", symbol)
+                trace["ohlryn.position.result"] = kind.value
             evidence = (
                 kind,
                 None if expected is None else expected.direction,
@@ -2072,6 +2099,20 @@ class LiveExecutionCoordinator:
             await self._repository.save_checkpoint(self.checkpoint())
             while self._pending_events:
                 event = self._pending_events[0]
+                if trace_active():
+                    with trace_span(TraceStage.ORDER_EVENT) as trace:
+                        trace["ohlryn.event.key"] = trace_key("event", event.event_id)
+                        trace["ohlryn.event.kind"] = event.kind.value
+                        trace["ohlryn.event.occurred_at"] = event.occurred_at.isoformat()
+                        trace["ohlryn.instrument.key"] = trace_key("instrument", event.symbol)
+                        if event.client_order_id is not None:
+                            trace["ohlryn.order.key"] = trace_key("order", event.client_order_id)
+                        if event.status is not None:
+                            trace["ohlryn.order.status"] = event.status.value
+                        if event.role is not None:
+                            trace["ohlryn.order.role"] = event.role.value
+                        if event.position_reconciliation is not None:
+                            trace["ohlryn.position.result"] = event.position_reconciliation.value
                 try:
                     await self._event_sink.emit(event)
                 except Exception:

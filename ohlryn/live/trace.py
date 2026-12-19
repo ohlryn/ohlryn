@@ -14,6 +14,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import wraps
+from hashlib import blake2b
 from secrets import token_hex
 from time import perf_counter_ns, time_ns
 from typing import Any, Literal, NotRequired, ParamSpec, TypedDict, TypeVar
@@ -33,10 +34,23 @@ class TraceStage(StrEnum):
     EXCHANGE_WIRE = "exchange.wire"
     EXCHANGE_WAIT = "exchange.wait"
     EXCHANGE_RETRY = "exchange.retry"
+    SCHEDULED_WORK = "live.scheduled_work"
+    STRATEGY_DECISION = "strategy.decision"
+    STRATEGY_SIGNAL = "strategy.signal"
+    ORDER_PLANNED = "order.planned"
+    ORDER_ADMISSION = "order.admission"
+    ORDER_CONNECTOR = "order.connector"
+    ORDER_ACKNOWLEDGEMENT = "order.acknowledgement"
+    ORDER_EVENT = "order.event"
+    ORDER_RECOVERY = "order.recovery"
+    POSITION_FILL = "position.fill_projected"
+    POSITION_PROTECTION = "position.protection"
+    POSITION_AUDIT = "position.audit"
+    POSITION_RECONCILIATION = "position.reconciliation"
 
 
 _Outcome = Literal["ok", "error", "cancelled"]
-TraceAttributes = dict[str, str | int]
+TraceAttributes = dict[str, str | int | list[str]]
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
@@ -150,6 +164,17 @@ def trace_current(stage: TraceStage) -> TraceAttributes | None:
     """Access the current span from a boundary that observes a handled result."""
     span = _span.get()
     return span.attributes if span is not None and span.stage is stage else None
+
+
+def trace_key(kind: Literal["order", "event", "position", "instrument"], identity: str) -> str:
+    """Correlate local facts across runs without writing the original identity."""
+    return blake2b(
+        identity.encode("utf-8", "surrogatepass"), person=kind.encode(), digest_size=16
+    ).hexdigest()
+
+
+def trace_active() -> bool:
+    return _run.get() is not None
 
 
 def traced(
