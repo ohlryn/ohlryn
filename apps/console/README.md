@@ -18,6 +18,14 @@ npm run dev
 Then register one connection per bot. A connection is a display name, a server
 base URL, and the bot's Basic credentials.
 
+## Design preview
+
+With the Vite development server running, open `/design-preview.html`. Use
+the state links to view the dashboard and shared components in Normal, Empty,
+Loading, or Error. The controls use local sample state that resets on reload.
+The preview uses synthetic fixtures in `src/preview/fixtures.ts` and renders
+the same `src/pages/DashboardView.tsx` and shared UI components as the console.
+
 ## What a bot has to serve
 
 The endpoint is hosted by the live run itself, so each bot serves its own. A
