@@ -1692,7 +1692,7 @@ def test_duplicate_venue_symbols_refuse_startup_before_the_first_private_read(
     config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
     document = json.loads(config.read_text(encoding="utf-8"))
     document["strategies"][0]["instruments"] = [
-        "DOG/EUSDT:EUSDT",
+        "doge/USDT:USDT",
         "DOGE/USDT:USDT",
     ]
     config.write_text(json.dumps(document), encoding="utf-8")
@@ -2145,6 +2145,9 @@ from ohlryn.live import ExchangePosition, ExchangePositionDirection, ExchangePos
 
 
 class ProbingVenue(DemoVenue):
+    def clean_symbol(self, symbol):
+        return super().clean_symbol(symbol).upper()
+
     def __init__(self, probe, **credentials):
         super().__init__(**credentials)
         self._probe = probe

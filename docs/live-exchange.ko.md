@@ -133,7 +133,10 @@ limit을 불러옵니다. 거래 전에 한 번 호출하세요. 수량과 가�
 맞춰 양자화되며, 양자화되지 않은 주문은 거절됩니다.
 
 페어는 어느 쪽 표기든 됩니다. Ohlryn이 쓰는 `BTC/USDT:USDT`도, 거래소가 쓰는
-`BTCUSDT`도 받습니다.
+`BTCUSDT`도 받습니다. Binance와 Bybit 선물 커넥터를 직접 만들 때는
+`balance_currency="USDC"`로 정산 통화를 선택할 수 있습니다. 기본값은
+`"USDT"`입니다. `BTC/USDC:USDC`는 Binance에서 `BTCUSDC`, Bybit에서
+`BTCPERP`로 전송됩니다. 봇 설정에서는 두 거래소 모두 `BTC/USDC:USDC`를 씁니다.
 
 ## 커넥터가 보고하는 값
 

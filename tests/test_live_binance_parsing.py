@@ -136,8 +136,9 @@ def test_an_unknown_symbol_has_no_constraints_rather_than_invented_ones() -> Non
     assert client.get_price_precision("DOGE/USDT:USDT") is None
 
 
-def test_only_trading_usdt_perpetuals_are_listed_as_pairs() -> None:
-    client = BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s"))
+@pytest.mark.parametrize("currency", ["USDT", "USDC"])
+def test_only_trading_perpetuals_in_the_selected_wallet_are_listed(currency: str) -> None:
+    client = BinanceFuturesClient(balance_currency=currency)
     client.exchange_info = {
         "symbols": [
             {"symbol": "BTCUSDT", "status": "TRADING", "contractType": "PERPETUAL"},
@@ -147,7 +148,7 @@ def test_only_trading_usdt_perpetuals_are_listed_as_pairs() -> None:
         ]
     }
 
-    assert client.get_all_futures_pairs() == ["BTC/USDT:USDT"]
+    assert client.get_all_futures_pairs() == [f"BTC/{currency}:{currency}"]
 
 
 @pytest.mark.parametrize("given", ["BTC/USDT:USDT", "BTC/USDT", "BTCUSDT"])

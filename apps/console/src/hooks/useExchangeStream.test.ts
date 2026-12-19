@@ -29,6 +29,14 @@ describe('useExchangeStream', () => {
         vi.unstubAllGlobals();
     });
 
+    it('Bybit USDC 무기한 계약은 PERP 시세를 구독한다', () => {
+        vi.stubGlobal('WebSocket', MockWebSocket);
+        renderHook(() => useExchangeStream('bybit', 'BTC/USDC:USDC', '1m'));
+        const socket = MockWebSocket.instances[0];
+        socket.onopen?.();
+        expect(JSON.parse(socket.send.mock.calls[0][0]).args).toEqual(['kline.1.BTCPERP', 'tickers.BTCPERP']);
+    });
+
     it('봇이 stop 상태이면 거래소 WebSocket을 열지 않는다', () => {
         vi.stubGlobal('WebSocket', MockWebSocket);
 
