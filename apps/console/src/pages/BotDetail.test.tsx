@@ -1,5 +1,7 @@
+import { detailKey } from '../utils/botRoute';
+import type { QueryStatus } from '../utils/queryStatus';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
-import { StrictMode } from 'react';
+import { StrictMode, useEffect } from 'react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, beforeEach, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
@@ -37,7 +39,6 @@ const mockStore = vi.hoisted(() => ({
     manualEntry: vi.fn(),
     manualAdd: vi.fn(),
     manualReduce: vi.fn(),
-    clearError: vi.fn(),
     setBotOrder: vi.fn(),
     getBalance: vi.fn(),
     getRiskStatus: vi.fn(),
@@ -85,7 +86,7 @@ vi.mock('../hooks/usePolling', () => ({
         immediate: boolean = false,
     ) => {
         pollingCalls.push({ callback, intervalMs, enabled, immediate });
-        if (immediate && enabled) void callback();
+        useEffect(() => { if (immediate && enabled) void callback(); }, [callback, enabled, immediate]);
     },
 }));
 
@@ -209,15 +210,14 @@ const botStoreState = {
         },
     ],
     selectedBotDetail: selectedBotDetail as BotDetailType | null,
-    selectedBotConnectionId: 'conn-1',
+    detailSelection: detailKey('conn-1', 'BTC/USDT:USDT', 'btc_breakout'),
+    detailQuery: undefined as QueryStatus | undefined,
     selectedBotCandles: [
         { time: 1, open: 100, high: 110, low: 90, close: 105, volume: 10 },
     ],
     connectionStatuses: {},
     streamStatuses: {},
-    accountData: new Map<BotConnection, { positions?: Position[]; gridOrders?: GridOrder[] }>(),
-    globalTrades: [btcTrade, ethTrade],
-    globalTradesConnectionId: 'conn-1' as string | null,
+    accountData: new Map<BotConnection, { positions?: Position[]; gridOrders?: GridOrder[]; trades?: TradeHistory[]; queries?: Record<string, QueryStatus> }>(),
     fetchBots: mockStore.fetchBots,
     fetchGlobalData: mockStore.fetchGlobalData,
     fetchGlobalTrades: mockStore.fetchGlobalTrades,
@@ -235,14 +235,11 @@ const botStoreState = {
     manualEntry: mockStore.manualEntry,
     manualAdd: mockStore.manualAdd,
     manualReduce: mockStore.manualReduce,
-    error: null as string | null,
-    clearError: mockStore.clearError,
-    isLoading: false,
     commands: {} as CommandStates,
 };
 
 function setPositions(positions: Position[]) {
-    botStoreState.accountData.set(connections[0], { positions });
+    botStoreState.accountData.set(connections[0], { ...botStoreState.accountData.get(connections[0]), positions });
 }
 
 const ConfigSwitcher = () => {
@@ -287,12 +284,10 @@ describe('BotDetail trade history', () => {
         botStoreState.selectedBotCandles = [{ time: 1, open: 100, high: 110, low: 90, close: 105, volume: 10 }];
         botStoreState.bots = [{ ...selectedBotDetail.status, connectionId: 'conn-1', connectionName: 'Live Bot' }];
         botStoreState.accountData.clear();
-        botStoreState.selectedBotConnectionId = 'conn-1';
-        botStoreState.globalTrades = [btcTrade, ethTrade];
-        botStoreState.globalTradesConnectionId = 'conn-1';
+        botStoreState.detailSelection = detailKey('conn-1', 'BTC/USDT:USDT', 'btc_breakout');
+        botStoreState.accountData.set(connections[0], { positions: [], trades: [btcTrade, ethTrade] });
         botStoreState.selectedBotDetail = selectedBotDetail;
-        botStoreState.error = null;
-        botStoreState.isLoading = false;
+        botStoreState.detailQuery = undefined;
         botStoreState.commands = {};
         mockStore.getBalance.mockResolvedValue(null);
         mockStore.getRiskStatus.mockResolvedValue([]);
@@ -385,7 +380,7 @@ describe('BotDetail trade history', () => {
 
     it('상세가 없으면 사이드바 봇 목록은 그려지고 본문에만 로딩 표시를 띄운다', () => {
         botStoreState.selectedBotDetail = null;
-        botStoreState.isLoading = true;
+        botStoreState.detailQuery = { pending: true };
         renderBotDetail();
 
         // Sidebar (bot list) and the page frame render even without a detail.
@@ -405,7 +400,7 @@ describe('BotDetail trade history', () => {
 
     it('상세보다 캔들이 먼저 오면 차트를 먼저 그리고, 헤더 자리에서 상세를 기다린다', () => {
         botStoreState.selectedBotDetail = null;
-        botStoreState.isLoading = true;
+        botStoreState.detailQuery = { pending: true };
         renderBotDetail();
 
         expect(screen.getByTestId('chart-trades')).toBeInTheDocument();
@@ -416,7 +411,7 @@ describe('BotDetail trade history', () => {
     it('캔들도 상세도 없으면 차트 없이 본문에만 로딩 표시를 띄운다', () => {
         botStoreState.selectedBotDetail = null;
         botStoreState.selectedBotCandles = [];
-        botStoreState.isLoading = true;
+        botStoreState.detailQuery = { pending: true };
         renderBotDetail();
 
         expect(screen.queryByTestId('chart-trades')).not.toBeInTheDocument();
@@ -425,11 +420,10 @@ describe('BotDetail trade history', () => {
 
     it('읽기에 실패해 상세가 없으면 본문에 오류를 보이고 사이드바는 남는다', () => {
         botStoreState.selectedBotDetail = null;
-        botStoreState.isLoading = false;
-        botStoreState.error = 'Connection refused';
+        botStoreState.detailQuery = { pending: false, error: 'Connection refused' };
         renderBotDetail();
 
-        expect(screen.getByText('Connection refused')).toBeInTheDocument();
+        expect(screen.getByText(/Detail · Connection refused/)).toBeInTheDocument();
         expect(screen.getByRole('heading', { name: 'Bots' })).toBeInTheDocument();
         expect(screen.getByText('BTC/USDT:USDT')).toBeInTheDocument();
     });
@@ -459,9 +453,8 @@ describe('BotDetail trade history', () => {
         expect(screen.queryByRole('button', { name: 'Cancel All' })).not.toBeInTheDocument();
 
         // B's detail arrives.
-        botStoreState.selectedBotConnectionId = 'conn-2';
+        botStoreState.detailSelection = detailKey('conn-2', 'BTC/USDT:USDT', 'btc_breakout');
         botStoreState.selectedBotDetail = detailWithOrder;
-        botStoreState.isLoading = false;
         view.rerenderRoute();
 
         expect(screen.queryByTestId('bot-detail-loading')).not.toBeInTheDocument();
@@ -490,13 +483,17 @@ describe('BotDetail trade history', () => {
         expect(screen.queryByText('grid-a')).not.toBeInTheDocument();
 
         // B's positions succeeded and its grid is still unavailable.
-        botStoreState.selectedBotConnectionId = 'conn-2';
+        botStoreState.detailSelection = detailKey('conn-2', 'BTC/USDT:USDT', 'btc_breakout');
         botStoreState.accountData.set(connections[1], {
             positions: [{ ...position, amount: 2 }, { ...position, strategy_id: 'second', amount: 3 }],
+            queries: { gridOrders: { pending: false, error: 'Grid read failed' } },
         });
         view.rerenderRoute();
         expect(screen.getByRole('button', { name: /Open Positions\s+2/ })).toBeInTheDocument();
         expect(screen.queryByText('grid-a')).not.toBeInTheDocument();
+        expect(screen.getByText(/Grid read failed/)).toBeInTheDocument();
+        expect(screen.queryByText('No active grid orders')).not.toBeInTheDocument();
+        expect(screen.queryByText(/Connection lost/)).not.toBeInTheDocument();
     });
 
     it('전환 중에는 해당 pair에 포지션이 있어도 수동 주문 패널이 진입 모드로 조작되지 않는다', () => {
@@ -511,7 +508,7 @@ describe('BotDetail trade history', () => {
             stop_loss: null, take_profit: null, take_profit_percent: null,
         }]);
         botStoreState.selectedBotDetail = null;
-        botStoreState.isLoading = true;
+        botStoreState.detailQuery = { pending: true };
         renderBotDetail();
 
         expect(screen.queryByRole('button', { name: 'LONG' })).not.toBeInTheDocument();
@@ -634,22 +631,20 @@ describe('BotDetail trade history', () => {
 
     it('다른 connection의 전역 거래 이력은 새 route에서 보여주지 않는다', async () => {
         // 전역 거래 이력은 connection 단위 데이터이므로 현재 route와 다른 connection의 stale 데이터를 숨겨야 한다.
-        botStoreState.globalTrades = [btcTrade];
-        botStoreState.globalTradesConnectionId = 'conn-1';
+        botStoreState.accountData.set(connections[0], { trades: [btcTrade] });
 
         renderBotDetail(['/bot/conn-2/ETH%2FUSDT%3AUSDT?config=eth_breakout']);
 
         await userEvent.click(screen.getByRole('button', { name: /Trade History/ }));
 
-        const historyTable = screen.getByRole('table');
-        expect(within(historyTable).queryByText('BTC/USDT:USDT')).not.toBeInTheDocument();
-        expect(within(historyTable).getByText('No trades found')).toBeInTheDocument();
+        expect(screen.queryByRole('table')).not.toBeInTheDocument();
+        expect(screen.getByText('Trade history · Waiting for data')).toBeInTheDocument();
     });
 
     it('같은 pair에서 config를 바꾸면 이전 reference trade cache를 재사용하지 않는다', async () => {
         const alphaTrade = makeReferenceTrade('alpha');
         const betaTrade = makeReferenceTrade('beta');
-        mockStore.getRiskStatus.mockResolvedValue([makeRiskStatus('btc_breakout')]);
+        mockStore.getRiskStatus.mockResolvedValue([makeRiskStatus('btc_breakout'), makeRiskStatus('beta')]);
         mockStore.getRiskStatusByConfig.mockResolvedValueOnce({
             ...makeRiskStatus('btc_breakout'),
             vanilla_trades: [alphaTrade],
@@ -659,11 +654,12 @@ describe('BotDetail trade history', () => {
         await userEvent.click(await screen.findByRole('button', { name: 'vs Original' }));
         await waitFor(() => expect(screen.getByTestId('chart-reference-trades')).toHaveTextContent('alpha'));
 
+        botStoreState.detailSelection = detailKey('conn-1', 'BTC/USDT:USDT', 'beta');
         botStoreState.selectedBotDetail = {
             ...selectedBotDetail,
             status: { ...selectedBotDetail.status, config_name: 'beta' },
         };
-        mockStore.getRiskStatus.mockResolvedValue([makeRiskStatus('beta')]);
+        mockStore.getRiskStatus.mockResolvedValue([makeRiskStatus('btc_breakout'), makeRiskStatus('beta')]);
         mockStore.getRiskStatusByConfig.mockResolvedValueOnce({
             ...makeRiskStatus('beta'),
             vanilla_trades: [betaTrade],
@@ -687,7 +683,7 @@ describe('BotDetail trade history', () => {
     it('이전 config의 늦은 reference 응답이 현재 config 결과를 지우지 않는다', async () => {
         const alphaRequest = deferred<RiskStatus>();
         const betaRequest = deferred<RiskStatus>();
-        mockStore.getRiskStatus.mockResolvedValue([makeRiskStatus('btc_breakout')]);
+        mockStore.getRiskStatus.mockResolvedValue([makeRiskStatus('btc_breakout'), makeRiskStatus('beta')]);
         mockStore.getRiskStatusByConfig
             .mockReturnValueOnce(alphaRequest.promise)
             .mockReturnValueOnce(betaRequest.promise);
@@ -695,11 +691,11 @@ describe('BotDetail trade history', () => {
         renderBotDetail();
         await userEvent.click(await screen.findByRole('button', { name: 'vs Original' }));
 
+        botStoreState.detailSelection = detailKey('conn-1', 'BTC/USDT:USDT', 'beta');
         botStoreState.selectedBotDetail = {
             ...selectedBotDetail,
             status: { ...selectedBotDetail.status, config_name: 'beta' },
         };
-        mockStore.getRiskStatus.mockResolvedValue([makeRiskStatus('beta')]);
         await userEvent.click(screen.getByRole('button', { name: 'Switch config' }));
         await userEvent.click(await screen.findByRole('button', { name: 'vs Original' }));
 
@@ -983,6 +979,7 @@ describe('BotDetail trade history', () => {
             await userEvent.click(screen.getByRole('button', { name: 'Scroll near history start' }));
 
             mockStore.getTrades.mockResolvedValue([ethTrade]); // the new selection's own initial load
+            botStoreState.detailSelection = detailKey('conn-1', 'BTC/USDT:USDT', 'beta');
             await userEvent.click(screen.getByRole('button', { name: 'Switch config' }));
             await waitFor(() => expect(screen.getByTestId('chart-trades')).toHaveTextContent('ETH/USDT:USDT'));
 
@@ -1010,6 +1007,7 @@ describe('BotDetail trade history', () => {
             expect(capturedSignal?.aborted).toBe(false);
 
             mockStore.getTrades.mockResolvedValue([ethTrade]);
+            botStoreState.detailSelection = detailKey('conn-1', 'BTC/USDT:USDT', 'beta');
             await userEvent.click(screen.getByRole('button', { name: 'Switch config' }));
             await waitFor(() => expect(screen.getByTestId('chart-trades')).toHaveTextContent('ETH/USDT:USDT'));
 
@@ -1034,7 +1032,8 @@ describe('BotDetail operator controls', () => {
         botStoreState.selectedBotCandles = [{ time: 1, open: 100, high: 110, low: 90, close: 105, volume: 10 }];
         botStoreState.bots = [{ ...selectedBotDetail.status, connectionId: 'conn-1', connectionName: 'Live Bot' }];
         botStoreState.accountData.clear();
-        botStoreState.selectedBotConnectionId = 'conn-1';
+        botStoreState.detailSelection = detailKey('conn-1', 'BTC/USDT:USDT', 'btc_breakout');
+        setPositions([]);
         botStoreState.selectedBotDetail = selectedBotDetail;
         botStoreState.commands = {};
         mockStore.getBalance.mockResolvedValue(null);
