@@ -1,5 +1,6 @@
 """Equity readers report suspect raw prices before applying an adjustment."""
 
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -44,13 +45,14 @@ def _read(root: Path, *, legacy: bool) -> pd.DataFrame:
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_equity_read_warns_by_default_and_can_reject_or_turn_off(
+def test_equity_read_quarantines_certain_defects_by_default(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
     legacy: bool,
 ) -> None:
     monkeypatch.delenv("OHLRYN_EQUITY_QUALITY", raising=False)
+    caplog.set_level(logging.DEBUG, logger="ohlryn.data.equity_store")
     bars = _bars([100, 50, 999_999.9999, 999_999.9999, 52, 53, 54])
     bars.loc[4, "open"] = 0
     bars.loc[5, "low"] = float("inf")
@@ -64,10 +66,16 @@ def test_equity_read_warns_by_default_and_can_reject_or_turn_off(
     )
     _write(bars, path)
 
+    assert _read(tmp_path, legacy=legacy)["close"].tolist() == [100, 50]
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "quarantined nonpositive or nonfinite OHLC=3" in warnings[0]
+    assert "quarantined repeated placeholder raw close=2" in warnings[0]
+    assert "warned unexplained daily close move=1" in warnings[0]
+    assert "repeated placeholder raw close at 2025-01-08T00:00:00+00:00, 2025-01-09" in caplog.text
+
+    monkeypatch.setenv("OHLRYN_EQUITY_QUALITY", "warn")
     assert _read(tmp_path, legacy=legacy)["close"].tolist() == bars["close"].tolist()
-    assert "nonpositive or nonfinite OHLC (3, first 2025-01-10" in caplog.text
-    assert "repeated placeholder raw close (1, first 2025-01-09" in caplog.text
-    assert "unexplained daily close move (1, first 2025-01-07" in caplog.text
 
     monkeypatch.setenv("OHLRYN_EQUITY_QUALITY", "reject")
     with pytest.raises(EquityStoreError, match="equity data quality"):
@@ -80,7 +88,7 @@ def test_equity_read_warns_by_default_and_can_reject_or_turn_off(
 
 
 def test_equity_read_explains_recorded_splits_and_dividends_but_checks_their_size(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bars = _bars([100, 50, 25, 25, 25])
     _write(bars, source_file(tmp_path, "vendor", "us", "1d", SYMBOL))
@@ -105,5 +113,38 @@ def test_equity_read_explains_recorded_splits_and_dividends_but_checks_their_siz
 
     action["amount"] = 1.0
     _write(action, dividends)
-    _read(tmp_path, legacy=False)
-    assert "unexplained daily close move (1, first 2025-01-08" in caplog.text
+    assert len(_read(tmp_path, legacy=False)) == len(bars)
+    assert "warned unexplained daily close move=1" in caplog.text
+    monkeypatch.setenv("OHLRYN_EQUITY_QUALITY", "reject")
+    with pytest.raises(EquityStoreError, match="rejected unexplained daily close move=1"):
+        _read(tmp_path, legacy=False)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_intraday_read_summarizes_daily_and_intraday_findings_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, legacy: bool
+) -> None:
+    def path(timeframe: str) -> Path:
+        if legacy:
+            return unlabeled_file(tmp_path, "us", timeframe, SYMBOL)
+        return source_file(tmp_path, "vendor", "us", timeframe, SYMBOL)
+
+    daily = _bars([100, 50, 0])
+    if legacy:
+        daily["adjusted_close"] = daily["close"]
+    _write(daily, path("1d"))
+    intraday = _bars([100, 0, 51])
+    intraday["date"] += pd.Timedelta(hours=15)
+    _write(intraday, path("1m"))
+    if legacy:
+        frame = load_stock_data(SYMBOL, "1m", START, END, data_dir=tmp_path, exchange="us")
+    else:
+        frame, _receipt = load_adjusted_bars(
+            tmp_path, "us", SYMBOL, "1m", SOURCES, start=START, end=END
+        )
+
+    assert frame["close"].tolist() == [100, 51]
+    warnings = [r.message for r in caplog.records if "equity data quality" in r.message]
+    assert len(warnings) == 1
+    assert "quarantined nonpositive or nonfinite OHLC=2" in warnings[0]
+    assert "warned unexplained daily close move=1" in warnings[0]

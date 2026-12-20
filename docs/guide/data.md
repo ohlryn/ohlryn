@@ -255,9 +255,13 @@ OHLC for nonpositive or nonfinite prices and consecutive
 rise by the reciprocal factor after accounting for recorded splits and cash
 dividends. The check uses the stored history before the run-window filter.
 
-`OHLRYN_EQUITY_QUALITY=warn` is the default. The warning includes the symbol,
-timeframe, and first affected timestamp for each finding. Set it to `reject`
-to refuse a flagged series on read or `off` to skip the checks.
+`OHLRYN_EQUITY_QUALITY=quarantine` is the default. The read drops bars with
+invalid raw prices or consecutive placeholder closes and keeps bars with
+unexplained moves. Each read summarizes flagged bar counts by type, including
+its daily adjustment input when needed. Enable debug logs for
+`ohlryn.data.equity_store` to see the timeframe and affected timestamps.
+Set the mode to `warn` to keep all flagged bars, `reject` to refuse any flagged
+series, or `off` to skip the checks.
 
 ### What a run records
 
