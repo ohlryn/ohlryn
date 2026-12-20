@@ -46,6 +46,7 @@ from ohlryn.data.equity_store import (
     DataSources,
     DividendHistory,
     bar_date_bounds,
+    check_equity_bar_quality,
     layer_files,
     load_adjusted_bars,
     load_dividend_history,
@@ -596,6 +597,7 @@ def load_eod_adjustment_factors(data_dir: Path, exchange: str, pair: str) -> pd.
     if not eod_path.exists():
         return None
     eod = pd.read_parquet(eod_path, columns=["date", "close", "adjusted_close"])
+    check_equity_bar_quality(eod, data_dir, exchange, pair, "1d")
     if "adjusted_close" not in eod.columns:
         return None
     eod["adj_factor"] = eod["adjusted_close"] / eod["close"].replace(0, float("nan"))
@@ -632,6 +634,7 @@ def load_stock_data(
         df = pd.read_parquet(parquet_path)
         if df["date"].dt.tz is None:
             df["date"] = df["date"].dt.tz_localize("UTC")
+        check_equity_bar_quality(df, data_dir, exchange, pair, timeframe)
         df = df[(df["date"] >= start_date) & (df["date"] <= end_date)]
         if "adjusted_close" in df.columns:
             # Daily bars carry their own adjustment.
@@ -651,6 +654,7 @@ def load_stock_data(
         df = pd.read_csv(csv_path)
         df["date"] = pd.to_datetime(df["time"], unit="s").dt.tz_localize("UTC")
         df["volume"] = df["Volume"]
+        check_equity_bar_quality(df, data_dir, exchange, pair, timeframe)
         df = df[(df["date"] >= start_date) & (df["date"] <= end_date)]
         df = df[["date", "open", "high", "low", "close", "volume"]]
         return df.reset_index(drop=True)

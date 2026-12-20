@@ -52,6 +52,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import os
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -87,6 +88,9 @@ _TIMEFRAME: Final = re.compile(r"[1-9][0-9]*[mhdw]\Z")
 OVERLAP_CLOSE_TOLERANCE: Final = 0.002
 
 _BAR_COLUMNS: Final = ("date", "open", "high", "low", "close", "volume")
+_PRICE_COLUMNS: Final = ("open", "high", "low", "close")
+_PLACEHOLDER_CLOSE: Final = 999_999.9999
+_MIN_DAILY_PRICE_RATIO: Final = 0.60
 _DATE_COLUMNS: Final = ("ex_date", "record_date", "pay_date", "announced_date", "observed_at")
 #: The kind of a dividend announced and not yet stated with an amount.
 PENDING: Final = "pending"
@@ -495,7 +499,11 @@ def read_bar_view(
     timeframe: str,
     sources: DataSources,
 ) -> tuple[pd.DataFrame, ViewReceipt]:
-    """The raw bars a run reads for ``symbol``, one row per date, each with its ``source``."""
+    """The raw bars a run reads for ``symbol``, one row per date, each with its ``source``.
+
+    ``OHLRYN_EQUITY_QUALITY`` defaults to ``warn``. Set it to ``reject`` to
+    refuse suspect views or ``off`` to skip quality checks.
+    """
 
     root = Path(data_dir)
     main = sources.main(symbol, BARS, timeframe)
@@ -519,6 +527,7 @@ def read_bar_view(
         _close_difference,
         None if timeframe == "1d" else (lambda stamps: session_days(stamps, market)),
     )
+    check_equity_bar_quality(merged, root, market, symbol, timeframe, sources)
     receipt = ViewReceipt(
         symbol,
         timeframe,
@@ -530,6 +539,99 @@ def read_bar_view(
         tuple(overlaps),
     )
     return merged, receipt
+
+
+def _large_move(current: np.ndarray, previous: np.ndarray) -> np.ndarray:
+    # The same factor in both directions: a 40% drop takes a 67% rise to undo.
+    return (current <= previous * _MIN_DAILY_PRICE_RATIO) | (
+        previous <= current * _MIN_DAILY_PRICE_RATIO
+    )
+
+
+def _expected_closes(
+    root: Path,
+    market: str,
+    symbol: str,
+    sources: DataSources | None,
+    days: pd.DatetimeIndex,
+    previous: np.ndarray,
+    candidates: np.ndarray,
+) -> np.ndarray:
+    """Apply recorded actions between each previous session and the next bar."""
+
+    expected = previous.copy()
+    for kind in (SPLITS, DIVIDENDS):
+        actions, _receipt = read_action_view(root, market, symbol, kind, sources)
+        for action in latest_versions(actions).itertuples(index=False):
+            position = int(days.searchsorted(action.ex_date.normalize())) - 1
+            if not 0 <= position < len(previous) or not candidates[position]:
+                continue
+            if kind == SPLITS:
+                expected[position] /= action.ratio
+            elif action.kind != PENDING and 0 < action.amount < previous[position]:
+                # Match adjustment_factors' cash adjustment relative to the
+                # traded previous close, including on a day with a split.
+                expected[position] *= 1 - action.amount / previous[position]
+    return expected
+
+
+def check_equity_bar_quality(
+    bars: pd.DataFrame,
+    root: Path,
+    market: str,
+    symbol: str,
+    timeframe: str,
+    sources: DataSources | None = None,
+) -> None:
+    """Warn on suspect equity history or refuse the view with quality mode 'reject'."""
+
+    mode = os.environ.get("OHLRYN_EQUITY_QUALITY", "warn")
+    if mode not in {"warn", "reject", "off"}:
+        raise EquityStoreError("OHLRYN_EQUITY_QUALITY must be warn, reject, or off")
+    if mode == "off" or bars.empty:
+        return
+    bars = bars.sort_values("date") if not bars["date"].is_monotonic_increasing else bars
+    prices = bars[[column for column in _PRICE_COLUMNS if column in bars]].to_numpy(
+        dtype="float64", na_value=np.nan
+    )
+    valid = np.isfinite(prices) & (prices > 0)
+    closes = bars["close"].to_numpy(dtype="float64", na_value=np.nan)
+    at_placeholder = closes == _PLACEHOLDER_CLOSE
+    repeated = at_placeholder[1:] & at_placeholder[:-1]
+    findings = [
+        ("nonpositive or nonfinite OHLC", np.flatnonzero(~valid.all(axis=1))),
+        ("repeated placeholder raw close", np.flatnonzero(repeated) + 1),
+    ]
+    if timeframe == "1d":
+        current, previous = closes[1:], closes[:-1]
+        usable = valid[1:, -1] & valid[:-1, -1] & ~(at_placeholder[1:] | at_placeholder[:-1])
+        candidates = usable & _large_move(current, previous)
+        if candidates.any():
+            days = pd.DatetimeIndex(_utc(bars["date"])).normalize()
+            try:
+                expected = _expected_closes(
+                    root, market, symbol, sources, days, previous, candidates
+                )
+            except EquityStoreError:
+                # A raw reader can still report the move when action context
+                # cannot be read. Adjusted readers enforce their ledger contract.
+                expected = previous
+            findings.append(
+                (
+                    "unexplained daily close move",
+                    np.flatnonzero(candidates & _large_move(current, expected)) + 1,
+                )
+            )
+    details = [
+        f"{reason} ({len(rows)}, first {pd.Timestamp(bars['date'].iloc[rows[0]]).isoformat()})"
+        for reason, rows in findings
+        if len(rows)
+    ]
+    if details:
+        message = f"equity data quality {market}/{symbol} {timeframe}: {', '.join(details)}"
+        if mode == "reject":
+            raise EquityStoreError(message)
+        logger.warning("%s", message)
 
 
 def _actions_layer(source: str, path: Path, kind: str) -> pd.DataFrame:

@@ -247,6 +247,18 @@ is up -- the same basis the single-file live store always had. The adjustment is
 backtest's and the reference's; an indicator computed on adjusted prices is therefore not
 guaranteed to agree exactly between live and backtest.
 
+### Equity price quality
+
+Equity reads through the layered store or the legacy backtest loader check raw
+OHLC for nonpositive or nonfinite prices and consecutive
+`999999.9999` closes. Daily reads also check for a drop of at least 40% or a
+rise by the reciprocal factor after accounting for recorded splits and cash
+dividends. The check uses the stored history before the run-window filter.
+
+`OHLRYN_EQUITY_QUALITY=warn` is the default. The warning includes the symbol,
+timeframe, and first affected timestamp for each finding. Set it to `reject`
+to refuse a flagged series on read or `off` to skip the checks.
+
 ### What a run records
 
 A run that names `data.sources` records what it read under `input_sources` in its run
