@@ -26,16 +26,18 @@ git config --local core.hooksPath .githooks
 수정할 때 같은 텍스트를 사용합니다.
 
 ```sh
-export OHLRYN_PRIVATE_NAME_KEY_FILE=~/.config/ohlryn/private-name.key
 export OHLRYN_PRIVATE_NAME_INVENTORY_FILE=~/.config/ohlryn/private-name-hmac-sha256-v2.txt
 export OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE=~/.config/ohlryn/private-name-hmac-exceptions-v1.json
 OHLRYN_PR_BODY_FILE=/path/to/pr-text.md git push
 ```
 
 키, HMAC 목록, 예외 목록은 모두 비공개 입력이며 이 저장소에 두지 않습니다. 관리자는
-각각을 `~/.config/ohlryn/`처럼 모든 Git 저장소 바깥의 일반 파일로 두고 권한은 최대
-`0600`으로 설정한 뒤 위 환경 변수로 경로를 지정합니다. 셋 중 하나라도 없거나 Git
-저장소 안에 있으면 검사는 실패합니다. 예외 목록은 빈 JSON 배열이어도 됩니다.
+각각을 모든 Git 저장소 바깥의 일반 파일로 두고 권한은 최대 `0600`으로 설정합니다.
+HMAC 목록과 예외 목록은 위 환경 변수로 경로를 지정합니다. 키 환경 변수가 둘 다
+없으면 `~/.config/ohlryn/private-name-hmac-v1.key`를 읽습니다. 다른 키를 쓰려면
+`OHLRYN_PRIVATE_NAME_KEY_FILE` 또는 `OHLRYN_PRIVATE_NAME_HMAC_KEY` 중 하나를
+설정합니다. 필요한 입력이 없거나 비공개 입력 파일이 Git 저장소 안에 있으면 검사는
+실패합니다. 예외 목록은 빈 JSON 배열이어도 됩니다.
 
 키는 32바이트를 소문자 16진수 64자로 씁니다. 끝의 LF 하나를 허용합니다. 키를 명령
 인자나 로그에 넣지 않습니다. v2 목록 갱신은
