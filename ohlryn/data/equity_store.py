@@ -52,7 +52,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import os
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -87,6 +89,9 @@ _TIMEFRAME: Final = re.compile(r"[1-9][0-9]*[mhdw]\Z")
 OVERLAP_CLOSE_TOLERANCE: Final = 0.002
 
 _BAR_COLUMNS: Final = ("date", "open", "high", "low", "close", "volume")
+_PRICE_COLUMNS: Final = ("open", "high", "low", "close")
+_PLACEHOLDER_CLOSE: Final = 999_999.9999
+_MIN_DAILY_PRICE_RATIO: Final = 0.60
 _DATE_COLUMNS: Final = ("ex_date", "record_date", "pay_date", "announced_date", "observed_at")
 #: The kind of a dividend announced and not yet stated with an amount.
 PENDING: Final = "pending"
@@ -494,8 +499,15 @@ def read_bar_view(
     symbol: str,
     timeframe: str,
     sources: DataSources,
+    *,
+    quality: EquityBarQuality | None = None,
 ) -> tuple[pd.DataFrame, ViewReceipt]:
-    """The raw bars a run reads for ``symbol``, one row per date, each with its ``source``."""
+    """The raw bars a run reads for ``symbol``, one row per date, each with its ``source``.
+
+    By default, drop invalid prices and repeated placeholders, and warn on
+    unexplained daily moves. A caller reading several timeframes can supply
+    one quality report and emit its summary after reading them.
+    """
 
     root = Path(data_dir)
     main = sources.main(symbol, BARS, timeframe)
@@ -519,6 +531,10 @@ def read_bar_view(
         _close_difference,
         None if timeframe == "1d" else (lambda stamps: session_days(stamps, market)),
     )
+    report = quality if quality is not None else EquityBarQuality(root, market, symbol, sources)
+    merged = report.filter(merged, timeframe)
+    if quality is None:
+        report.log_summary()
     receipt = ViewReceipt(
         symbol,
         timeframe,
@@ -530,6 +546,144 @@ def read_bar_view(
         tuple(overlaps),
     )
     return merged, receipt
+
+
+def _large_move(current: np.ndarray, previous: np.ndarray) -> np.ndarray:
+    # The same factor in both directions: a 40% drop takes a 67% rise to undo.
+    return (current <= previous * _MIN_DAILY_PRICE_RATIO) | (
+        previous <= current * _MIN_DAILY_PRICE_RATIO
+    )
+
+
+def _expected_closes(
+    root: Path,
+    market: str,
+    symbol: str,
+    sources: DataSources | None,
+    days: pd.DatetimeIndex,
+    previous: np.ndarray,
+    candidates: np.ndarray,
+) -> np.ndarray:
+    """Apply recorded actions between each previous session and the next bar."""
+
+    expected = previous.copy()
+    for kind in (SPLITS, DIVIDENDS):
+        actions, _receipt = read_action_view(root, market, symbol, kind, sources)
+        for action in latest_versions(actions).itertuples(index=False):
+            position = int(days.searchsorted(action.ex_date.normalize())) - 1
+            if not 0 <= position < len(previous) or not candidates[position]:
+                continue
+            if kind == SPLITS:
+                expected[position] /= action.ratio
+            elif action.kind != PENDING and 0 < action.amount < previous[position]:
+                # Match adjustment_factors' cash adjustment relative to the
+                # traded previous close, including on a day with a split.
+                expected[position] *= 1 - action.amount / previous[position]
+    return expected
+
+
+class EquityBarQuality:
+    """Apply the configured quality policy and summarize one public equity read."""
+
+    def __init__(
+        self, root: Path, market: str, symbol: str, sources: DataSources | None = None
+    ) -> None:
+        self.root = root
+        self.market = market
+        self.symbol = symbol
+        self.sources = sources
+        self.mode = os.environ.get("OHLRYN_EQUITY_QUALITY", "quarantine")
+        if self.mode not in {"quarantine", "warn", "reject", "off"}:
+            raise EquityStoreError("OHLRYN_EQUITY_QUALITY must be quarantine, warn, reject, or off")
+        self.counts: Counter[tuple[str, str]] = Counter()
+
+    def _findings(self, bars: pd.DataFrame, timeframe: str) -> dict[str, np.ndarray]:
+        prices = bars[[column for column in _PRICE_COLUMNS if column in bars]].to_numpy(
+            dtype="float64", na_value=np.nan
+        )
+        valid = np.isfinite(prices) & (prices > 0)
+        closes = bars["close"].to_numpy(dtype="float64", na_value=np.nan)
+        at_placeholder = closes == _PLACEHOLDER_CLOSE
+        repeated = at_placeholder[1:] & at_placeholder[:-1]
+        # Mark both ends of each matching pair, including the first bar in a run.
+        placeholders = np.zeros(len(bars), dtype=bool)
+        placeholders[:-1] |= repeated
+        placeholders[1:] |= repeated
+        findings = {
+            "nonpositive or nonfinite OHLC": ~valid.all(axis=1),
+            "repeated placeholder raw close": placeholders,
+        }
+        if timeframe == "1d":
+            current, previous = closes[1:], closes[:-1]
+            usable = valid[1:, -1] & valid[:-1, -1] & ~(at_placeholder[1:] | at_placeholder[:-1])
+            candidates = usable & _large_move(current, previous)
+            if candidates.any():
+                days = pd.DatetimeIndex(_utc(bars["date"])).normalize()
+                try:
+                    expected = _expected_closes(
+                        self.root,
+                        self.market,
+                        self.symbol,
+                        self.sources,
+                        days,
+                        previous,
+                        candidates,
+                    )
+                except EquityStoreError:
+                    # A raw reader can still report a move without readable action context.
+                    # Adjusted readers enforce their ledger contract separately.
+                    expected = previous
+                findings["unexplained daily close move"] = np.r_[
+                    False, candidates & _large_move(current, expected)
+                ]
+        return findings
+
+    def filter(self, bars: pd.DataFrame, timeframe: str) -> pd.DataFrame:
+        if self.mode == "off" or bars.empty:
+            return bars
+        order = None
+        ordered = bars
+        if not bars["date"].is_monotonic_increasing:
+            order = bars["date"].reset_index(drop=True).sort_values(kind="stable").index.to_numpy()
+            ordered = bars.iloc[order]
+        excluded = np.zeros(len(bars), dtype=bool)
+        for reason, flagged in self._findings(ordered, timeframe).items():
+            count = int(flagged.sum())
+            if not count:
+                continue
+            action = "rejected" if self.mode == "reject" else "warned"
+            if self.mode == "quarantine" and reason != "unexplained daily close move":
+                excluded |= flagged
+                action = "quarantined"
+            self.counts[(action, reason)] += count
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "equity data quality %s/%s %s %s %s at %s",
+                    self.market,
+                    self.symbol,
+                    timeframe,
+                    action,
+                    reason,
+                    ", ".join(
+                        pd.Timestamp(date).isoformat() for date in ordered.loc[flagged, "date"]
+                    ),
+                )
+        if self.mode == "reject" and self.counts:
+            raise EquityStoreError(self._summary())
+        if excluded.any():
+            kept = ~excluded if order is None else np.sort(order[~excluded])
+            return bars.iloc[kept].reset_index(drop=True)
+        return bars
+
+    def _summary(self) -> str:
+        counts = ", ".join(
+            f"{action} {reason}={count}" for (action, reason), count in self.counts.items()
+        )
+        return f"equity data quality {self.market}/{self.symbol}: {counts}"
+
+    def log_summary(self) -> None:
+        if self.counts:
+            logger.warning("%s", self._summary())
 
 
 def _actions_layer(source: str, path: Path, kind: str) -> pd.DataFrame:
@@ -843,15 +997,19 @@ def load_adjusted_bars(
     """
 
     root = Path(data_dir)
-    view, receipt = read_bar_view(root, market, symbol, timeframe, sources)
+    quality = EquityBarQuality(root, market, symbol, sources)
+    view, receipt = read_bar_view(root, market, symbol, timeframe, sources, quality=quality)
     columns = [*_BAR_COLUMNS, "raw_close"] if with_raw_close else list(_BAR_COLUMNS)
     if view.empty:
+        quality.log_summary()
         return pd.DataFrame(columns=columns), receipt
     inputs: tuple[ViewReceipt, ...]
     if timeframe == "1d":
+        quality.log_summary()
         factors, mode, inputs = daily_factors(root, market, symbol, sources, view)
     else:
-        daily, daily_receipt = read_bar_view(root, market, symbol, "1d", sources)
+        daily, daily_receipt = read_bar_view(root, market, symbol, "1d", sources, quality=quality)
+        quality.log_summary()
         if daily.empty:
             if any(_held_ledger(root, market, symbol, sources).values()):
                 raise EquityStoreError(

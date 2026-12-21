@@ -45,6 +45,7 @@ from ohlryn.data import (
 from ohlryn.data.equity_store import (
     DataSources,
     DividendHistory,
+    EquityBarQuality,
     bar_date_bounds,
     layer_files,
     load_adjusted_bars,
@@ -588,15 +589,21 @@ def get_data_end_date(
     return end
 
 
-def load_eod_adjustment_factors(data_dir: Path, exchange: str, pair: str) -> pd.DataFrame | None:
+def load_eod_adjustment_factors(
+    data_dir: Path, exchange: str, pair: str, *, quality: EquityBarQuality | None = None
+) -> pd.DataFrame | None:
     """Load daily adjustment factors (adjusted close / close) from 1d data."""
     eod_path = resolve_data_file(
         pair, "1d", data_dir=data_dir, exchange=exchange, market_type=MarketType.STOCK
     )
     if not eod_path.exists():
         return None
-    eod = pd.read_parquet(eod_path, columns=["date", "close", "adjusted_close"])
-    if "adjusted_close" not in eod.columns:
+    eod = pd.read_parquet(eod_path)
+    report = quality if quality is not None else EquityBarQuality(data_dir, exchange, pair)
+    eod = report.filter(eod, "1d")
+    if quality is None:
+        report.log_summary()
+    if eod.empty or "adjusted_close" not in eod.columns:
         return None
     eod["adj_factor"] = eod["adjusted_close"] / eod["close"].replace(0, float("nan"))
     eod["date_key"] = eod["date"].dt.normalize()
@@ -628,21 +635,24 @@ def load_stock_data(
     parquet_path = resolve_data_file(
         pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=MarketType.STOCK
     )
+    quality = EquityBarQuality(data_dir, exchange, pair)
     if parquet_path.exists():
         df = pd.read_parquet(parquet_path)
         if df["date"].dt.tz is None:
             df["date"] = df["date"].dt.tz_localize("UTC")
+        df = quality.filter(df, timeframe)
         df = df[(df["date"] >= start_date) & (df["date"] <= end_date)]
         if "adjusted_close" in df.columns:
             # Daily bars carry their own adjustment.
             adj_factor = df["adjusted_close"] / df["close"].replace(0, float("nan"))
             for col in ["open", "high", "low", "close"]:
                 df[col] = df[col] * adj_factor
-        else:
+        elif timeframe != "1d" and not df.empty:
             # Intraday bars take the factor from the daily series.
-            adj_factors = load_eod_adjustment_factors(data_dir, exchange, pair)
+            adj_factors = load_eod_adjustment_factors(data_dir, exchange, pair, quality=quality)
             if adj_factors is not None:
                 df = apply_adjustment_factors(df, adj_factors)
+        quality.log_summary()
         df = df[["date", "open", "high", "low", "close", "volume"]]
         return df.reset_index(drop=True)
 
@@ -651,6 +661,8 @@ def load_stock_data(
         df = pd.read_csv(csv_path)
         df["date"] = pd.to_datetime(df["time"], unit="s").dt.tz_localize("UTC")
         df["volume"] = df["Volume"]
+        df = quality.filter(df, timeframe)
+        quality.log_summary()
         df = df[(df["date"] >= start_date) & (df["date"] <= end_date)]
         df = df[["date", "open", "high", "low", "close", "volume"]]
         return df.reset_index(drop=True)

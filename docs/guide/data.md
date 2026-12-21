@@ -247,6 +247,22 @@ is up -- the same basis the single-file live store always had. The adjustment is
 backtest's and the reference's; an indicator computed on adjusted prices is therefore not
 guaranteed to agree exactly between live and backtest.
 
+### Equity price quality
+
+Equity reads through the layered store or the legacy backtest loader check raw
+OHLC for nonpositive or nonfinite prices and consecutive
+`999999.9999` closes. Daily reads also check for a drop of at least 40% or a
+rise by the reciprocal factor after accounting for recorded splits and cash
+dividends. The check uses the stored history before the run-window filter.
+
+`OHLRYN_EQUITY_QUALITY=quarantine` is the default. The read drops bars with
+invalid raw prices or consecutive placeholder closes and keeps bars with
+unexplained moves. Each read summarizes flagged bar counts by type, including
+its daily adjustment input when needed. Enable debug logs for
+`ohlryn.data.equity_store` to see the timeframe and affected timestamps.
+Set the mode to `warn` to keep all flagged bars, `reject` to refuse any flagged
+series, or `off` to skip the checks.
+
 ### What a run records
 
 A run that names `data.sources` records what it read under `input_sources` in its run
