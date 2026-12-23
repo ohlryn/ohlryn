@@ -10,11 +10,12 @@ from _live_driver_fixtures import MemoryEventSink, MemoryRepository
 from _live_rounds import tick as _tick
 from _live_rounds import wait_for_fills as _wait_for_fills
 from _safety_state import write_running_safety
-from test_live_portfolio import PAIRS, PortfolioVenue, Run, TrailingPositionsVenue
+from test_live_portfolio import OLD, PAIRS, PortfolioVenue, Run, TrailingPositionsVenue
 from test_live_runner import _enabled_config
 
 from ohlryn.application.live.composition import compose_live_run
 from ohlryn.application.live.config import load_live_run_config
+from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
 from ohlryn.application.live.position_ledger import LedgerFedSink
 from ohlryn.application.live.runner import LiveApplication
 from ohlryn.application.live.safety import LedgerSafetyRepository
@@ -202,6 +203,45 @@ async def test_failed_ledger_projection_never_wakes_or_advances_the_phase(
     await _tick(app, run.coordinator, safety, run.context(), run.now)
     await app._resume_portfolios(run.coordinator, safety, run.context())
     assert len(run.venue.orders) == 11
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+
+
+async def test_a_dropped_holding_under_the_minimum_value_is_closed_reduce_only(
+    tmp_path, demo_credentials
+):
+    class RefusesSmallOrders(PortfolioVenue):
+        """Holds an order to its minimum value unless it is reduce-only, as Binance and Bybit do."""
+
+        reduce_only = {}
+
+        def get_min_notional_value(self, symbol):
+            return 150.0
+
+        async def create_order(self, symbol, side, order_type, amount, **kwargs):
+            exempt = kwargs.get("reduce_only", False)
+            assert exempt or amount * 100 >= 150
+            self.reduce_only = self.reduce_only | {symbol: exempt}
+            return await super().create_order(symbol, side, order_type, amount, **kwargs)
+
+    run = Run(RefusesSmallOrders())
+    await run.seed(OLD, 1)
+    await run.start()
+    composition = replace(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        venue=run.venue,
+        strategies=(run.driver,),
+    )
+    app = LiveApplication(composition, clock=run.clock)
+    app._audit_ok = True
+    app._decrease_admission = StrategyDecreaseAdmission(
+        run.coordinator, run.ledger, app._instrument_symbols, venue=run.venue
+    )
+    write_running_safety(tmp_path / "safety")
+    safety = LedgerSafetyRepository(tmp_path / "safety")
+    for _ in range(6):
+        await _tick(app, run.coordinator, safety, run.context(), run.now)
+    assert run.venue.reduce_only == {OLD: True} | dict.fromkeys(PAIRS, False)
+    assert run.ledger.position(OLD, "portfolio") is None
     assert run.driver._portfolio.state["status"] == "COMPLETE"
 
 

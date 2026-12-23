@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import ROUND_DOWN, Decimal
 
 from ohlryn.models.trade import PositionSide
@@ -65,6 +65,11 @@ class PortfolioQuantityRule:
         for value in (self.step, self.min_quantity, self.min_notional):
             if value is not None and (not math.isfinite(value) or value <= 0):
                 raise PortfolioTargetError("quantity constraints must be finite and positive")
+
+    def reduce_only(self) -> PortfolioQuantityRule:
+        """The rule a reduce-only close is held to: venues waive the minimum notional."""
+
+        return replace(self, min_notional=None)
 
     def normalize(self, amount: float, price: float, *, allow_dust=False) -> float:
         rounded = amount

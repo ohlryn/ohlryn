@@ -154,6 +154,14 @@ opening and leave its allocation in cash. Keep a same-side holding unchanged
 when its whole target is below minimum. Execute valid exits even when no
 openings are possible.
 
+A full close of a holding the target drops or flips is not held to the minimum
+order value when it can go reduce-only, which venues exempt from that minimum.
+Live, the account's net position must hold at least that much on the same side;
+decrease admission checks it again and sends the order reduce-only. The
+backtests exempt futures pairs and hold spot sales to the minimum. The minimum
+quantity and lot step always apply, and so does the minimum order value to
+openings, increases and partial reductions.
+
 If a holding cannot close, keep it and do not open
 the opposite side. Its margin stays locked and its marked value still counts
 toward the strategy budget. This also applies to a same-side holding retained
@@ -197,7 +205,14 @@ The same rule applies to final
 reconciliation and completed-target restart. `dust` in the transaction checkpoint
 records each residual's direction, quantity, notional and fraction of captured
 account equity. A missing or wrong-side slot is never dust. A completed
-rebalance can include skipped instruments.
+rebalance can include instruments left in cash and same-side holdings kept
+under the minimum.
+
+A live round that kept a dropped or flipped holding because it could not close
+ends `INCOMPLETE`, not `COMPLETE`: `reason` and `progress.unfinished_symbols`
+name the holding, and one alert reports it. `completed_at` is set, so the round
+sends nothing more and is watched for drift like a completed one. The next fresh
+target tries the close again.
 
 Held quantities use decimal reconstruction when either the binary or decimal
 fill total exactly matches the ledger. Legacy differences within four adjacent

@@ -4,7 +4,7 @@ from datetime import timedelta
 
 import pytest
 from _live_driver_fixtures import MemoryRepository
-from test_live_portfolio import PortfolioVenue, Run, sessions  # noqa: F401 -- a fixture
+from test_live_portfolio import OLD, PortfolioVenue, Run, sessions  # noqa: F401 -- a fixture
 from test_live_trade_notifications import confirm_fee, notifier
 
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
@@ -582,6 +582,44 @@ async def test_permanent_halt_receives_one_late_aggregate_fee_confirmation(tmp_p
         await adapter.process_pending()
         assert len(messages) == 2
         assert "수수료 0.5 USDT" in messages[-1] and "차감 후 1.5 USDT" in messages[-1]
+    finally:
+        adapter._journal.close()
+        store.close()
+
+
+async def test_a_round_that_kept_an_uncloseable_holding_names_it_once_and_settles_its_fees(
+    tmp_path,
+):
+    class Minimum(PortfolioVenue):
+        def get_min_order_quantity(self, symbol):
+            return 2 if symbol == OLD else None
+
+    messages = []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    run = Run(Minimum(), store=store)
+    adapter = notifier(tmp_path, run.clock, messages)
+    run.coordinator = LiveExecutionCoordinator(
+        run.venue,
+        MemoryRepository(),
+        LedgerFedSink(run.ledger, adapter, {"portfolio": 1}),
+        clock=run.clock,
+    )
+    adapter.observe_orders(run.coordinator.orders)
+    try:
+        await run.seed(OLD, 1)
+        await run.start()
+        for _ in range(8):
+            await run.tick()
+            await adapter.process_pending()
+        assert len(messages) == 1
+        assert "리밸런싱 미완료" in messages[0] and "체결 10/10" in messages[0]
+        assert OLD in messages[0]
+        for _ in range(4):
+            await confirm_fee(store, run.clock, amount=0.1)
+        for _ in range(3):
+            await adapter.process_pending()
+        assert len(messages) == 2
+        assert "수수료 1 USDT" in messages[1]
     finally:
         adapter._journal.close()
         store.close()

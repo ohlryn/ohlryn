@@ -88,6 +88,7 @@
     ],
     "rotation_orders": [
       ["AAA/USDT:USDT", "sell", 106.8, true],
+      ["CCC/USDT:USDT", "buy", 1.2, true],
       ["DDD/USDT:USDT", "buy", 106.8, false],
       ["AAA/USDT:USDT", "sell", 1.0, false],
       ["BBB/USDT:USDT", "sell", 1.2, false]

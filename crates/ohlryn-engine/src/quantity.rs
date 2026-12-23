@@ -408,6 +408,11 @@ impl QuantityRule {
         Ok(Self { step, min_quantity, min_notional })
     }
 
+    /// The rule a reduce-only close is held to: venues waive the minimum notional.
+    pub fn reduce_only(self) -> Self {
+        Self { min_notional: None, ..self }
+    }
+
     /// `amount` rounded down to the step and admitted against the minimums. With
     /// `allow_dust`, a quantity under a minimum is zero instead of an error.
     pub fn normalize(&self, amount: f64, price: f64, allow_dust: bool) -> Result<f64, QuantityError> {

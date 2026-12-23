@@ -18,11 +18,19 @@ from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from fractions import Fraction
 from typing import Any
 
+from ohlryn.application.live.decrease_sizing import tradable_amount
 from ohlryn.application.live.driven_services import DriverTradeExecutor
 from ohlryn.application.live.handler import LiveContext, SubmitOrder
 from ohlryn.application.live.portfolio_margin import NetMargin, opposing_owners
 from ohlryn.calendar import OrderSession, get_calendar, order_session
-from ohlryn.live import ExecutionStatus, OrderIntent, OrderSide, StrategyRisk
+from ohlryn.live import (
+    ExchangePosition,
+    ExchangePositionDirection,
+    ExecutionStatus,
+    OrderIntent,
+    OrderSide,
+    StrategyRisk,
+)
 from ohlryn.live.errors import LiveError
 from ohlryn.models.trade import OrderType, PositionEffect, PositionSide, Trade
 from ohlryn.strategy.portfolio import PortfolioTarget, PortfolioTargetError, _include_unrealized
@@ -66,11 +74,64 @@ class _VenueLots:
     rebalancer: PortfolioRebalancer
     context: LiveContext
     symbol: str
+    #: A full close that can go reduce-only, which venues exempt from the
+    #: minimum order value.
+    reduce_only: bool = False
 
     def normalize(self, amount: float, price: float, *, allow_dust: bool = False) -> float:
         return self.rebalancer._quantity(
-            self.context, self.symbol, amount, price, allow_dust=allow_dust
+            self.context,
+            self.symbol,
+            amount,
+            price,
+            allow_dust=allow_dust,
+            reduce_only=self.reduce_only,
         )
+
+
+def _account_absorbs(
+    context: LiveContext, position: Trade, amount: float, observed: ExchangePosition | None
+) -> bool:
+    """Whether closing ``amount`` of ``position`` only shrinks the account's net.
+
+    What decrease admission asks before it sends an order under the minimum
+    order value reduce-only (`StrategyDecreaseAdmission`).
+    """
+
+    held = (
+        ExchangePositionDirection.LONG
+        if position.side is PositionSide.LONG
+        else ExchangePositionDirection.SHORT
+    )
+    return (
+        observed is not None
+        and observed.direction is held
+        and observed.position_amount >= tradable_amount(context.market, position.pair, amount)
+    )
+
+
+def _unresolved_exits(state: dict[str, Any]) -> list[str]:
+    """Holdings the target dropped or flipped that are kept because they could not close."""
+
+    wanted = {w["instrument_id"]: w["side"] for w in state.get("target", {}).get("weights", [])}
+    return sorted(
+        pair
+        for pair, side in state.get("skipped_minimum", {}).items()
+        if side is not None and wanted.get(pair) != side
+    )
+
+
+def _outcome(state: dict[str, Any]) -> tuple[str, str | None]:
+    """The status and reason of a round with nothing left to send."""
+
+    unresolved = _unresolved_exits(state)
+    if not unresolved:
+        return "COMPLETE", None
+    return "INCOMPLETE", (
+        f"holdings outside the target could not be closed ({', '.join(unresolved)}): below the "
+        "exchange minimum quantity, or below its minimum order value with no reduce-only close "
+        "possible; the next target tries again"
+    )
 
 
 class _VenueBehind(PortfolioTargetError):
@@ -356,6 +417,7 @@ class PortfolioRebalancer:
                         for e in entries
                         if e["status"] != "filled" and not e.get("retired")
                     }
+                    | set(_unresolved_exits(self.state))
                 ),
             }
         values = {
@@ -609,10 +671,11 @@ class PortfolioRebalancer:
         price: float,
         *,
         allow_dust: bool = False,
+        reduce_only: bool = False,
     ) -> float:
         rounded = float(context.market.round_amount_down(symbol, amount))
         minimum = context.market.get_min_order_quantity(symbol)
-        notional = context.market.get_min_notional_value(symbol)
+        notional = None if reduce_only else context.market.get_min_notional_value(symbol)
         try:
             return admit_quantity(amount, rounded, price, minimum, notional, allow_dust=allow_dust)
         except PortfolioTargetError as exc:
@@ -730,7 +793,12 @@ class PortfolioRebalancer:
                             self.leverage_for(pair),
                             credit,
                             0.0,
-                            _VenueLots(self, context, pair),
+                            _VenueLots(
+                                self,
+                                context,
+                                pair,
+                                reduce_only=_account_absorbs(context, position, current, observed),
+                            ),
                         )
                     )
                 slots = []
@@ -851,8 +919,9 @@ class PortfolioRebalancer:
                 ):
                     await self._account(context, symbols)
                     self._verified_at = context.now
-                if state["status"] != "COMPLETE":
-                    state.update(status="COMPLETE", reason=None, retry_at=None)
+                status, reason = _outcome(state)
+                if (state["status"], state.get("reason")) != (status, reason):
+                    state.update(status=status, reason=reason, retry_at=None)
                     await self._save(context)
                 return ()
             state.update(status="RUNNING", retry_at=None, reason=None)
@@ -960,15 +1029,19 @@ class PortfolioRebalancer:
             if not await self._matches(context, target):
                 state["phase"] = "CLOSE"
                 return await self.incomplete(context, "final slot/side/size reconciliation failed")
-            state.update(status="COMPLETE", completed_at=context.now.isoformat())
+            status, reason = _outcome(state)
+            state.update(status=status, reason=reason, completed_at=context.now.isoformat())
             self._verified_at = context.now
             await self._result_snapshot(context)
             await self._save(context)
-            logger.info(
-                "portfolio %s COMPLETE: %d held, %d skipped",
+            logger.log(
+                logging.INFO if reason is None else logging.WARNING,
+                "portfolio %s %s: %d held, %d skipped%s",
                 self.strategy_id,
+                status,
                 len(amounts),
                 len(skipped),
+                "" if reason is None else f"; {reason}",
             )
             return ()
         except (PortfolioTargetError, OSError, TimeoutError) as exc:
@@ -1169,7 +1242,16 @@ class PortfolioRebalancer:
                     _VenueLots(self, context, pair),
                 )
             else:
-                amount = self._quantity(context, pair, amount, price, allow_dust=True)
+                # A close under the minimum order value is decrease admission's to
+                # send reduce-only or refuse; a reduction can wait for its size.
+                amount = self._quantity(
+                    context,
+                    pair,
+                    amount,
+                    price,
+                    allow_dust=True,
+                    reduce_only=self.state["phase"] == "CLOSE",
+                )
             if not amount:
                 continue
             margin = (

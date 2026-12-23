@@ -229,10 +229,13 @@ async def process_results(
                 await _dispatch(journal, key, key + ":skipped", message, record, send)
             continue
         result_id = state["status"] + ":" + (state.get("reason") or "")
+        # A round that sent all it could but kept a holding it could not close
+        # is over too, without being COMPLETE.
+        ended = state["status"] == "COMPLETE" or bool(state.get("completed_at"))
         if (
             result_id in record.get("sent", [])
             and not record.get("financial_pending", record.get("fee_pending", False))
-            and (state["status"] == "COMPLETE" or record.get("fee_followup_sent"))
+            and (ended or record.get("fee_followup_sent"))
         ):
             continue
         strategy_id = state.get("strategy_id") or state.get("target", {}).get("strategy_id")
@@ -307,7 +310,7 @@ async def process_results(
             if not settled or not covered or any(value is None for value in fees)
             else sum(fees)
         )
-        finished = state["status"] == "COMPLETE" or state.get("halted", False)
+        finished = ended or state.get("halted", False)
         financial_ready = finished and settled and covered and fee is not None
         financial = {"realized": realized, "fee": fee, "quantities": quantities}
         financial_changed = record.get("financial") != financial
@@ -398,7 +401,7 @@ async def process_results(
             and financial_ready
             and not record.get("fee_followup_sent")
             and (
-                state["status"] == "COMPLETE"
+                ended
                 or (
                     state.get("halted")
                     and orders is not None
