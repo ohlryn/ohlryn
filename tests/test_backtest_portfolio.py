@@ -1,3 +1,5 @@
+import sys
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -111,22 +113,23 @@ async def test_minimum_skips_one_open_and_rechecks_it_at_the_next_target():
     assert {t.pair for t in trades[1:]} == {PAIRS[0], PAIRS[2]}
 
 
-async def test_uncloseable_holding_cannot_fund_new_orders():
-    from ohlryn.backtest.spec import InstrumentSpec, InstrumentType
+def second_cycle_rule(kind, **constraint):
+    """Instruments of ``kind`` where B is held to ``constraint`` from the second cycle on."""
+    from ohlryn.backtest.spec import InstrumentSpec
 
-    engine = rotating_engine(
-        False,
-        [
-            InstrumentSpec(
-                p,
-                p.split("/")[0],
-                "USDT",
-                InstrumentType.PERPETUAL,
-                min_notional=430 if p == PAIRS[1] else None,
-            )
-            for p in PAIRS
-        ],
-    )
+    since = (EPOCH + timedelta(hours=3)).isoformat()
+    rule = {"effective_from": since, "observed_at": since, **constraint}
+    return [
+        InstrumentSpec(
+            p, p.split("/")[0], "USDT", kind, rule_history=[rule] if p == PAIRS[1] else ()
+        )
+        for p in PAIRS
+    ]
+
+
+async def test_uncloseable_holding_cannot_fund_new_orders():
+    # B holds 4.5 units when a minimum of 5 comes into force.
+    engine = rotating_engine(False, second_cycle_rule("perpetual", min_quantity=5))
     trades, _ = await engine.run_async()
     # B's 450 stake stays locked when its notional falls to 405. Closing
     # A releases 450 plus 45 profit, in addition to the original 100 free.
@@ -136,6 +139,30 @@ async def test_uncloseable_holding_cannot_fund_new_orders():
     assert all(t.amount * t.entry_price == pytest.approx(288) for t in second)
     state = await engine.repository.get_kv("portfolio.backtest.v1:portfolio")
     assert state["status"] == "COMPLETE"
+
+
+@pytest.mark.parametrize("kind,closes", [("perpetual", True), ("spot", False)])
+async def test_only_a_futures_exit_under_the_minimum_value_closes(monkeypatch, kind, closes):
+    """A reduce-only close is exempt from the minimum; a spot sale has no such order."""
+
+    class LongOnly(RotatingPortfolio):
+        def portfolio_request(self, current_time, instrument_ids):
+            request = super().portfolio_request(current_time, instrument_ids)
+            return replace(request, long_count=2, short_count=0)
+
+        async def portfolio_weights(self, request, instrument_ids):
+            weights = await super().portfolio_weights(request, instrument_ids)
+            return tuple(replace(w, side=PositionSide.LONG) for w in weights)
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "RotatingPortfolio", LongOnly)
+    if kind == "spot":
+        monkeypatch.setattr(module, "PAIRS", tuple(p.split(":")[0] for p in PAIRS))
+    # B's 4.5 units are worth 405 at the second cycle.
+    engine = rotating_engine(False, second_cycle_rule(kind, min_notional=430))
+    trades, _ = await engine.run_async()
+    (exit_,) = [t.orders[-1] for t in trades if t.pair == PAIRS[1]]
+    assert (exit_.tag == "portfolio_rebalance") is closes
 
 
 @pytest.mark.parametrize("retain", [False, True])

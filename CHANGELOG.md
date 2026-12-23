@@ -6,6 +6,15 @@ This file records user-facing changes to Ohlryn. It follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Portfolio rebalances close a dropped or flipped futures holding worth less
+  than the exchange's minimum order value with a reduce-only order instead of
+  keeping it. Both backtests follow the same rule, so results can change for
+  runs that declare `min_notional`.
+- A live rebalance that has to keep a holding outside its target ends
+  `INCOMPLETE` and names it instead of reporting `COMPLETE`.
+
 ## [0.1.0a1]
 
 <!-- Add the release date when cutting the first public alpha. -->

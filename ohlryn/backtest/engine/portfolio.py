@@ -223,7 +223,7 @@ async def rebalance_portfolios(
                             position.leverage,
                             position.current_stake_amount,
                             position.calculate_unrealized_pnl(prices[pair]),
-                            _quantity_rule(engine, pair, now),
+                            _closing_rule(engine, pair, now),
                         )
                         for pair, position in positions.items()
                     ],
@@ -435,6 +435,13 @@ def _matches(engine, target, state, positions, prices, now):
 
 def _quantity_rule(engine, pair, now):
     return rule_at(engine.executor.instrument(pair), now)[0]
+
+
+def _closing_rule(engine, pair, now):
+    # Only a settled (futures) pair has reduce-only orders; a spot sale is
+    # held to the minimum notional like any other.
+    rule = _quantity_rule(engine, pair, now)
+    return rule.reduce_only() if ":" in pair else rule
 
 
 def order_quantity_rule(instrument, tag, at):

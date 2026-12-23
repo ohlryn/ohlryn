@@ -70,6 +70,8 @@ class Holding:
     release: float
     #: Unrealized PnL a full close adds; ``0`` where free funds already hold it.
     profit: float
+    #: What a full close is held to: without the minimum notional where the close
+    #: can go reduce-only, which venues exempt from it.
     rule: QuantityNormalizer
 
 

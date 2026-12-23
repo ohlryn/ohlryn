@@ -27,6 +27,7 @@ from ohlryn.strategy import LimitLadder
 from ohlryn.strategy.portfolio import PortfolioRequest, PortfolioWeight
 
 PAIRS = tuple(f"P{i}/USDT:USDT" for i in range(10))
+OLD = "OLD/USDT:USDT"
 
 
 class PortfolioStrategy(CrossoverStrategy):
@@ -1013,13 +1014,13 @@ async def test_valid_exits_still_execute_if_every_new_slot_is_too_small():
     assert run.driver._portfolio.state["amounts"] == {}
 
 
-async def test_minimum_retains_existing_holding_and_blocked_flip_without_duplicate_orders():
+async def test_exits_and_flips_under_the_minimum_value_close_while_a_small_slot_is_kept():
     class Minimum(PortfolioVenue):
         def get_min_notional_value(self, symbol):
-            return {PAIRS[0]: 200, PAIRS[5]: 150, "OLD/USDT:USDT": 200}.get(symbol, 5)
+            return {PAIRS[0]: 200, PAIRS[5]: 150, OLD: 200}.get(symbol, 5)
 
     run = Run(Minimum())
-    for pair in (PAIRS[0], PAIRS[5], "OLD/USDT:USDT"):
+    for pair in (PAIRS[0], PAIRS[5], OLD):
         await run.seed(pair, 1)
     await run.start()
     for _ in range(10):
@@ -1028,19 +1029,21 @@ async def test_minimum_retains_existing_holding_and_blocked_flip_without_duplica
     await run.tick()
     state = run.driver._portfolio.state
     assert state["status"] == "COMPLETE"
-    assert len(run.commands) == 8
-    for pair in (PAIRS[0], PAIRS[5], "OLD/USDT:USDT"):
-        assert all(c.symbol != pair for c in run.commands)
-        position = run.ledger.position(pair, "portfolio")
-        assert position.side == PositionSide.LONG
-        assert position.current_amount == 1
+    closes = [(c.symbol, c.side, c.amount) for c in run.commands[:2]]
+    assert closes == [(OLD, OrderSide.SELL, 1), (PAIRS[5], OrderSide.SELL, 1)]
+    # The flip then opens its short; the slot whose own target is too small stays.
+    assert sorted(c.symbol for c in run.commands[2:]) == sorted(PAIRS[1:])
+    assert run.ledger.position(OLD, "portfolio") is None
+    assert run.ledger.position(PAIRS[5], "portfolio").side == PositionSide.SHORT
+    kept = run.ledger.position(PAIRS[0], "portfolio")
+    assert (kept.side, kept.current_amount) == (PositionSide.LONG, 1)
 
 
-@pytest.mark.parametrize("old", ["OLD/USDT:USDT", PAIRS[0], PAIRS[5]])
-async def test_uncloseable_holding_cannot_fund_new_orders(old):
+@pytest.mark.parametrize("old", [OLD, PAIRS[0], PAIRS[5]])
+async def test_uncloseable_holding_cannot_fund_new_orders_or_pass_as_closed(old):
     class Minimum(PortfolioVenue):
-        def get_min_notional_value(self, symbol):
-            return 900 if symbol == old else 5
+        def get_min_order_quantity(self, symbol):
+            return 9 if symbol == old else None
 
     run = Run(Minimum())
     await run.seed(old, 8)
@@ -1048,14 +1051,57 @@ async def test_uncloseable_holding_cannot_fund_new_orders(old):
     await run.start()
     for _ in range(20):
         await run.tick()
-    await run.start()
-    await run.tick()
+    # A slot the target keeps is where it belongs; a dropped or flipped one is not.
+    unresolved = [] if old == PAIRS[0] else [old]
     expected = set(PAIRS) - {old}
-    assert len(run.commands) == len(expected)
-    assert {c.symbol for c in run.commands} == expected
+    for stored_status in (None, "COMPLETE"):
+        if stored_status:
+            # A round an older engine stored as complete says so too.
+            saved = await run.store.get_kv("portfolio.execution.v2:portfolio")
+            saved.update(status=stored_status, reason=None)
+            await run.store.set_kv("portfolio.execution.v2:portfolio", saved)
+        await run.start()
+        await run.tick()
+        state = run.driver._portfolio.state
+        assert state["status"] == ("INCOMPLETE" if unresolved else "COMPLETE")
+        assert state["progress"]["unfinished_symbols"] == unresolved
+        assert all(pair in state["reason"] for pair in unresolved)
+        # Reported once and followed as a finished round: nothing is retried.
+        assert not state.get("halted") and state["retry_at"] is None
+        assert {c.symbol for c in run.commands} == expected
+        assert len(run.commands) == len(expected)
     assert all(c.amount == pytest.approx(0.5) for c in run.commands)
     assert run.ledger.position(old, "portfolio").current_amount == 8
-    assert run.driver._portfolio.state["status"] == "COMPLETE"
+
+
+async def test_an_exit_under_the_minimum_value_stays_when_the_account_cannot_absorb_it():
+    """Another strategy's short leaves the account net smaller than this holding."""
+
+    class Minimum(CrossMarginVenue):
+        def get_min_notional_value(self, symbol):
+            return 200 if symbol == OLD else 5
+
+    run = Run(Minimum())
+    await run.seed(OLD, 1)
+    run.venue._apply_fill(OLD, OrderSide.SELL, 0.4, 100)
+    await run.ledger.apply_fill(
+        pair=OLD,
+        strategy_id="other",
+        side=OrderSide.SELL,
+        quantity=0.4,
+        price=100,
+        at=run.now,
+        order_id="other-short",
+        client_order_id="other-short",
+    )
+    await run.start()
+    for _ in range(20):
+        await run.tick()
+    state = run.driver._portfolio.state
+    assert {c.symbol for c in run.commands} == set(PAIRS)
+    assert state["status"] == "INCOMPLETE"
+    assert OLD in state["reason"]
+    assert run.ledger.position(OLD, "portfolio").current_amount == 1
 
 
 async def test_a_retired_filled_open_is_not_submitted_again():

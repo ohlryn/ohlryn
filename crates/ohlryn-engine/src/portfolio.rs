@@ -517,6 +517,8 @@ impl<'a> PortfolioBook<'a> {
                 .iter()
                 .map(|&pair| {
                     let position = pm.position_of(pair, si).unwrap();
+                    let name = candle.all_pairs[pair].as_str();
+                    let rule = self.rule(name, candle.current_time);
                     Holding {
                         instrument: pair,
                         side: position.side,
@@ -526,7 +528,8 @@ impl<'a> PortfolioBook<'a> {
                         leverage: position.leverage as f64,
                         release: position.current_stake_amount,
                         profit: position.calculate_unrealized_pnl(prices[pair]),
-                        rule: self.rule(&candle.all_pairs[pair], candle.current_time),
+                        // Only a settled (futures) pair has reduce-only orders.
+                        rule: if name.contains(':') { rule.reduce_only() } else { rule },
                     }
                 })
                 .collect();

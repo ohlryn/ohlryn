@@ -591,10 +591,10 @@ async def test_rule_history_applies_the_rule_in_force_at_each_order(tmp_path):
     orders, state = await backtest(case, tmp_path, run)
     assert orders[DECISION] == [tuple(order) for order in case["orders"]]
     assert orders[ROTATION] == [tuple(order) for order in case["rotation_orders"]]
-    # The 20 USDT minimum is in force at the rotation, so CCC's 12 USDT short
-    # cannot be closed and is kept.
-    assert state["amounts"] == {aaa: 1.0, bbb: 2.4, ccc: 1.2, ddd: 106.8}
-    assert state["skipped_minimum"] == {ccc: -1}
+    # The 20 USDT minimum is in force at the rotation. CCC's 12 USDT short still
+    # closes: a reduce-only order is exempt from it.
+    assert state["amounts"] == {aaa: 1.0, bbb: 2.4, ddd: 106.8}
+    assert state["skipped_minimum"] == {}
     assert state["status"] == "COMPLETE"
 
     published, trades = artifact_rules(run)
@@ -616,6 +616,7 @@ async def test_rule_history_applies_the_rule_in_force_at_each_order(tmp_path):
         (rotated, aaa, rule("history", 40, 40, step=1.0, notional=5.0)),
         (rotated, aaa, rule("history", 40, 40, step=1.0, notional=5.0)),
         (rotated, bbb, None),
+        (rotated, ccc, rule("history", 50, 50, notional=20.0)),
         (rotated, ddd, None),
     ]
     instruments = {pair: run["engine"].executor.instrument(pair) for pair in PAIRS}

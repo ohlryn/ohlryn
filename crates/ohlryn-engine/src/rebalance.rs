@@ -39,6 +39,8 @@ pub struct Holding<K> {
     pub release: f64,
     /// Unrealized PnL a full close adds; zero where free funds already hold it.
     pub profit: f64,
+    /// What a full close is held to: without the minimum notional where the
+    /// close can go reduce-only, which venues exempt from it.
     pub rule: QuantityRule,
 }
 
