@@ -1,5 +1,3 @@
-"""Lossless compression and bounded retention of closed trace files."""
-
 from __future__ import annotations
 
 import gzip
@@ -69,6 +67,7 @@ def next_closed_trace(directory: Path, day: date) -> Path:
 def archive_closed_traces(
     directory: Path, health: _ArchiveHealth, *, stopping: threading.Event
 ) -> None:
+    failures = 0
     try:
         for leftover in directory.glob(f"{TRACE_LOG_NAME}.*{_TEMPORARY_SUFFIX}"):
             if _TEMPORARY_NAME.fullmatch(leftover.name):
@@ -78,12 +77,13 @@ def archive_closed_traces(
                 try:
                     _compress(trace.path, stopping)
                 except OSError:
-                    health.archive_failures += 1
+                    failures += 1
         _retain(directory, health)
     except _Interrupted:
         return
     except OSError:
-        health.archive_failures += 1
+        failures += 1
+    health.archive_failures = failures
 
 
 def _chunks(source: BinaryIO, stopping: threading.Event) -> Iterator[bytes]:

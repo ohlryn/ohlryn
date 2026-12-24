@@ -345,11 +345,19 @@ class ReadOnlyExchange(IExchange):
         and a value this method put there would be a price vouching for itself.
         """
 
-        if self.__prices is not None:
-            pushed = self.__prices.fresh(self.clean_symbol(symbol), datetime.now(tz=UTC))
-            if pushed is not None:
-                return pushed
-        return await self.__delegate.get_current_price(symbol)
+        if self.__prices is None:
+            return await self.__delegate.get_current_price(symbol)
+        venue_symbol = self.clean_symbol(symbol)
+        pushed = self.__prices.fresh(venue_symbol, datetime.now(tz=UTC))
+        if pushed is not None:
+            return pushed
+        try:
+            price = await self.__delegate.get_current_price(symbol)
+        except Exception:
+            self.__prices.fetch_failed(venue_symbol)
+            raise
+        self.__prices.fetched(venue_symbol, datetime.now(tz=UTC))
+        return price
 
     def get_all_futures_pairs(self) -> list[str]:
         return self.__delegate.get_all_futures_pairs()

@@ -428,6 +428,10 @@ class MemoryTradeStore:
     def __init__(self) -> None:
         self.values: dict = {}
         self.trades: list = []
+        self.residuals: list = []
+
+    async def record_position_residual(self, *, symbol, observed_at, residual) -> None:
+        self.residuals.append((symbol, observed_at, residual))
 
     async def get_kv(self, key):
         return self.values.get(key)

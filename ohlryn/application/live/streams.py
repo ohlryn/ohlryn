@@ -62,6 +62,8 @@ class MarkPriceCache:
     def __init__(self, *, stale_after: timedelta = PRICE_STALE_AFTER) -> None:
         self._stale_after = stale_after
         self._prices: dict[str, MarkPrice] = {}
+        self._fetched: dict[str, datetime] = {}
+        self._failing: set[str] = set()
         self._allowed: set[str] | None = None
 
     def restrict_to(self, symbols: set[str]) -> None:
@@ -71,11 +73,32 @@ class MarkPriceCache:
         self._prices = {
             symbol: price for symbol, price in self._prices.items() if symbol in symbols
         }
+        self._fetched = {symbol: at for symbol, at in self._fetched.items() if symbol in symbols}
+        self._failing &= symbols
 
     def record(self, price: MarkPrice) -> None:
         if self._allowed is not None and price.symbol not in self._allowed:
             return
         self._prices[price.symbol] = price
+
+    def fetched(self, symbol: str, at: datetime) -> None:
+        self._fetched[symbol] = at
+        self._failing.discard(symbol)
+
+    def fetch_failed(self, symbol: str) -> None:
+        self._failing.add(symbol)
+
+    def failing(self, symbol: str) -> bool:
+        return symbol in self._failing
+
+    def received_at(self, symbol: str, now: datetime) -> datetime | None:
+        held = self._prices.get(symbol)
+        pushed = None if held is None else datetime.fromtimestamp(held.timestamp / 1000, tz=UTC)
+        if pushed is not None and pushed - now > self._stale_after:
+            pushed = None
+        return max(
+            (at for at in (pushed, self._fetched.get(symbol)) if at is not None), default=None
+        )
 
     def latest(self, symbol: str, now: datetime) -> MarkPrice | None:
         """The whole pushed reading -- mark, index, funding -- while it is recent."""
@@ -130,6 +153,9 @@ class StreamedPrices:
     @property
     def expected_streams(self) -> tuple[str, ...]:
         return tuple(sorted(self._expected))
+
+    def covers(self, symbol: str) -> bool:
+        return self._streams.get(symbol) in self._expected
 
     def add_symbols(self, binding: MarketStreamBinding) -> None:
         """Add names discovered by a refreshed instrument universe."""

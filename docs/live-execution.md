@@ -11,10 +11,43 @@ order's identity, state, cumulative fill watermark, replay, timeout, and
 restart recovery. It composes an `IExchange`; it does not replace the connector
 or decide what a strategy should trade.
 
+## Read the run's status in `bot.log`
+
+The live runner writes one status line each minute under the
+`ohlryn.live.health` logger.
+
+```text
+[...] [INFO] [ohlryn.live.health] [...] status | 0 unresolved | scheduler ok | prices ok (3) | account audit ok
+[...] [WARNING] [ohlryn.live.health] [...] stream down | orders
+[...] [ERROR] [ohlryn.live.health] [...] status | 2 unresolved | order refused: demo ETH/USDT:USDT BUY 28s x3 | stream down: orders 48s | scheduler ok | prices ok (3) | account audit ok
+[...] [INFO] [ohlryn.live.health] [...] recovered | stream down | orders | the stream is connected | WARNING for 56s | 1 unresolved
+```
+
+- A new problem is logged at once at its own level. A repeat is logged again
+  only when its cause changes or its level rises. Otherwise the minute line
+  carries how long it has lasted and how often it was seen.
+- The minute line takes the highest unresolved level. It is at least `WARNING`
+  while the run is starting or cannot confirm its scheduler, prices or account.
+  A deployment's startup check can therefore list a `starting` line among the
+  warnings it reports.
+- A recovery is logged once, when the evidence for that problem arrives. A
+  problem that stopped applying is logged as `closed`, without claiming recovery.
+- Prices are judged by when they were received, not by whether they moved, and
+  are late after 60 seconds. A closed market is `prices waiting`.
+- The status reads what the run already holds in memory. It sends no venue
+  request, and its lines are not forwarded to Telegram.
+
 ## Inspect local execution traces
 
 The live runner writes `trace.jsonl` beside `bot.log` and the order ledger.
-Its background writer rotates daily and retains up to 30 rotated files.
+Its background writer closes the file daily or at 16 MiB as
+`trace.jsonl.YYYY-MM-DD.NNNN`. A separate thread compresses each closed file to
+`.gz` and removes the original after checking that it decompresses unchanged.
+Closed files are kept for 30 recorded days within 512 MiB, oldest removed first.
+Files closed in the last 48 hours are kept even when that exceeds the limit,
+which the status line then reports. Dated files from earlier versions, which
+have no sequence number, are neither compressed nor removed.
+
 Use the standard-library script from a repository checkout with one runtime
 directory or one JSONL file.
 
@@ -23,7 +56,10 @@ python3 scripts/query_live_trace.py /path/to/runtime --summary --since 2026-12-1
 python3 scripts/query_live_trace.py /path/to/runtime --route '/api/v1/commands/{request_id}' --error-type 503
 python3 scripts/query_live_trace.py /path/to/runtime --trace-id TRACE_ID
 python3 scripts/query_live_trace.py /path/to/runtime --order-key ORDER_KEY
+python3 scripts/query_live_trace.py /path/to/runtime --rollups
 ```
+
+The script reads plain and gzip files together.
 
 The summary groups completed requests by HTTP method and declared route. It
 counts statuses 400 and above, uncaught exceptions and cancellations as errors,
@@ -38,6 +74,14 @@ wait and retry spans. An acknowledgement reports the venue's reply and the
 fill event records the coordinator's application of a fill. Paper orders can
 produce acknowledgements and fills without a wire span. Command receipts record
 the durable command status alongside the enclosing API's HTTP outcome.
+
+Successful price watches, manual level checks and sweeps that took and waited
+less than a second, with no child span or extra attribute, become one row per
+minute with their count, total, maximum duration and maximum delay. `--rollups`
+prints those rows. A history read postponed before it was sent, because the
+request budget was spent, is counted by reason on its account audit instead of
+appearing as a failed request. Failures and requests that were sent keep their
+own rows.
 
 Rotation, queue pressure and interruptions can leave gaps in the trace. The
 order ledger remains the source for durable execution state.

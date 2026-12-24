@@ -50,6 +50,7 @@ class TraceLogHealth:
     written: int = 0
     dropped: int = 0
     write_failures: int = 0
+    rotation_failing: bool = False
     archive_failures: int = 0
     bytes_over_limit: int = 0
 
@@ -160,8 +161,9 @@ class _TraceFileHandler(BaseRotatingHandler):
         try:
             self._path.rename(next_closed_trace(self._path.parent, self._day))
         except OSError:
-            self._health.archive_failures += 1
+            self._health.rotation_failing = True
         else:
+            self._health.rotation_failing = False
             self._day = date.today()
             self._on_closed()
         self.stream = self._open()
@@ -225,7 +227,8 @@ async def record_runtime_trace(directory: Path) -> AsyncIterator[TraceLogHealth]
             while not stopping.is_set():
                 closed.clear()
                 archive_closed_traces(directory, health, stopping=stopping)
-                closed.wait()
+                if not stopping.is_set():
+                    closed.wait()
         finally:
             finished(archiver_done)
 

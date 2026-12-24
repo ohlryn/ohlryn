@@ -732,11 +732,11 @@ def _position_of(
         average_price=_positive_number(trade.current_average_price),
         stake_amount=_positive_number(trade.current_stake_amount),
         leverage=_positive_integer(trade.leverage),
-        stop_protection=_stop_protection_of(trade, orders),
+        stop_protection=stop_protection_of(trade, orders),
     )
 
 
-def _stop_protection_of(
+def stop_protection_of(
     trade: Trade, orders: tuple[ExecutionOrderSnapshot, ...] | None
 ) -> StopProtectionObservation | None:
     owner_id = trade.get_custom_data("live_position_order_id:vsl")
@@ -960,6 +960,7 @@ __all__ = [
     "RuntimeObservationRecorder",
     "SafetyObservation",
     "StopProtectionObservation",
+    "stop_protection_of",
     "StrategyObservation",
     "StrategyPositions",
     "TradeObservation",

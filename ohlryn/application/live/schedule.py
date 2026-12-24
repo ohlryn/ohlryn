@@ -153,6 +153,7 @@ class LiveScheduler:
         #: Whether a task that raises ends the run. Off: a task's failure is
         #: logged and the run goes on, as one strategy's failure left a tick.
         self._on_failure: Callable[[BaseException, str], None] | None = None
+        self._on_success: Callable[[str], None] | None = None
 
     # ---- registration ----------------------------------------------------
 
@@ -288,6 +289,9 @@ class LiveScheduler:
     def on_failure(self, handler: Callable[[BaseException, str], None] | None) -> None:
         self._on_failure = handler
 
+    def on_success(self, handler: Callable[[str], None] | None) -> None:
+        self._on_success = handler
+
     async def run_due(self, now: datetime | None = None) -> int:
         """Run everything due, one task at a time, most urgent first.
 
@@ -419,6 +423,8 @@ class LiveScheduler:
             if not isinstance(exc, Exception):
                 raise
         else:
+            if self._on_success is not None:
+                self._on_success(label)
             if isinstance(picked, _Event) and picked.future is not None:
                 if not picked.future.done():
                     picked.future.set_result(None)

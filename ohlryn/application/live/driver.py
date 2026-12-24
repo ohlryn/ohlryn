@@ -1423,6 +1423,9 @@ class LiveStrategyDriver:
             self._decided_through[symbol] = self._clock.opening(self._lead_window_asked)
         return tuple(commands)
 
+    def watches_prices_at(self, now: datetime) -> bool:
+        return is_order_eligible(self._calendar, now)
+
     async def watch_prices(self, context: LiveContext) -> Sequence[OrderCommand]:
         """Hold every registered level against the price the stream just pushed.
 

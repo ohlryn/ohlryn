@@ -4377,7 +4377,9 @@ async def test_an_endless_rate_limit_still_reaches_the_configured_halt(
     class Safety:
         async def halt(self, *, occurred_at, trigger, source, reason):
             halts.append(trigger)
-            return SimpleNamespace(incident_id="incident-1")
+            return SimpleNamespace(
+                incident_id="incident-1", exposure_allowed=False, trigger=trigger, reason=reason
+            )
 
     async def banned(*args, **kwargs) -> None:
         raise BinanceRateLimited(
