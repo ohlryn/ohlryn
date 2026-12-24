@@ -60,7 +60,7 @@ gh secret set OHLRYN_PRIVATE_NAME_EXCEPTIONS < "$OHLRYN_PRIVATE_NAME_EXCEPTIONS_
 ## 병합 필수 검사 설정
 
 공개 저장소의 `main` 규칙 세트에서 GitHub Actions의 `Python 3.12`, `Python 3.13`,
-`Rust`, `Public boundary`를 필수 검사로 지정합니다. 병합할 브랜치는 최신 `main`을
+`Rust`, `Console`, `Public boundary`를 필수 검사로 지정합니다. 병합할 브랜치는 최신 `main`을
 포함해야 하고 관리자에게도 규칙을 적용합니다. `Public boundary`는 push 전 훅과 같은
 검사로 병합 예정 트리, PR에 포함된 발신 커밋, PR 제목과 본문을 확인합니다.
 
