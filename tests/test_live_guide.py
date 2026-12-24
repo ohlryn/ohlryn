@@ -63,10 +63,8 @@ def test_the_doctor_output_the_chapter_shows_is_the_one_it_prints(
 
 
 def test_the_run_the_chapter_shows_runs_and_stops_where_it_says(
-    demo_environment: None,
+    demo_environment: None, tmp_path: Path
 ) -> None:
-    """가이드의 no-order 실행을 그대로 실행해 본다. 별도 프로세스로 돈다."""
-
     command = next(
         line
         for line in _blocks(_PAGES[0])
@@ -75,26 +73,26 @@ def test_the_run_the_chapter_shows_runs_and_stops_where_it_says(
     )
     arguments = shlex.split(command)[1:]
 
-    runtime = _EXAMPLE / "runtime"
-    shutil.rmtree(runtime, ignore_errors=True)
-    try:
-        finished = subprocess.run(
-            [sys.executable, "-m", "ohlryn.cli", *arguments],
-            cwd=_REPOSITORY,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-    finally:
-        shutil.rmtree(runtime, ignore_errors=True)
+    shutil.copytree(
+        _EXAMPLE,
+        tmp_path / _EXAMPLE.relative_to(_REPOSITORY),
+        ignore=shutil.ignore_patterns("runtime", "__pycache__"),
+    )
+
+    finished = subprocess.run(
+        [sys.executable, "-m", "ohlryn.cli", *arguments],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
 
     assert finished.returncode == 0, finished.stderr
     documented = next(
         block.strip() for block in _blocks(_PAGES[0]) if block.startswith("stopped after ")
     )
     assert documented in finished.stdout
-    # 주문이 억제됐다는 진단은 실제로 나오는 문장이어야 한다.
     suppressed = next(
         block.strip() for block in _blocks(_PAGES[0]) if block.startswith("orders are disabled: ")
     )
