@@ -10,6 +10,7 @@ from ohlryn.application.live.notify import ALERT_OWNED
 logger = logging.getLogger("ohlryn.live.health")
 
 PRICE_DELAY = timedelta(seconds=60)
+POLLED_PRICE_DELAY = PRICE_DELAY + timedelta(seconds=10)
 SETTLING_GRACE = timedelta(seconds=10)
 PROBLEMS_SHOWN = 5
 
@@ -161,6 +162,8 @@ class PriceHealth:
         required: Mapping[str, datetime | None],
         waiting: Collection[str],
         now: datetime,
+        *,
+        polled: Collection[str] = (),
     ) -> Observation:
         self._needed_since = {symbol: self._needed_since.get(symbol, now) for symbol in required}
         for problem in self._health.problems(self.KIND):
@@ -170,11 +173,13 @@ class PriceHealth:
                 )
         current = 0
         for symbol, received in sorted(required.items()):
-            if received is not None and now - received <= PRICE_DELAY:
+            allowed = POLLED_PRICE_DELAY if symbol in polled else PRICE_DELAY
+            if received is not None and now - received <= allowed:
                 current += 1
                 self._health.recover(self.KIND, symbol, "prices received again", now=now)
-            elif now - max(self._needed_since[symbol], received or self._needed_since[symbol]) > (
-                PRICE_DELAY
+            elif (
+                now - max(self._needed_since[symbol], received or self._needed_since[symbol])
+                > allowed
             ):
                 last = "none since start" if received is None else f"{received:%H:%M:%S} UTC"
                 self._health.hold(

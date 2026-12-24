@@ -3279,6 +3279,7 @@ class LiveApplication:
         pushes_marks = not self._splits_shares()
         required: set[str] = set()
         waiting: set[str] = set()
+        polled: set[str] = set()
 
         def streamed(symbol: str) -> bool:
             return quotes is not None and quotes.covers(symbol)
@@ -3287,11 +3288,15 @@ class LiveApplication:
             watches_at = getattr(strategy, "watches_prices_at", None)
             open_now = not callable(watches_at) or bool(watches_at(now))
             polls = callable(getattr(strategy, "watch_prices", None))
-            for trade in ledger.positions_of(strategy.strategy_id):
-                if streamed(trade.pair) and pushes_marks:
-                    required.add(trade.pair)
+            watched = {trade.pair for trade in ledger.positions_of(strategy.strategy_id)}
+            watched.update(getattr(strategy, "entry_watched_instrument_ids", ()))
+            for symbol in watched:
+                if polls and open_now:
+                    polled.add(symbol)
+                if streamed(symbol) and pushes_marks:
+                    required.add(symbol)
                 elif polls:
-                    (required if open_now else waiting).add(trade.pair)
+                    (required if open_now else waiting).add(symbol)
             for symbol in getattr(
                 strategy, "price_instrument_ids", getattr(strategy, "instrument_ids", ())
             ):
@@ -3310,6 +3315,7 @@ class LiveApplication:
             {symbol: prices.received_at(venue.clean_symbol(symbol), now) for symbol in required},
             waiting - required,
             now,
+            polled=polled,
         )
 
     def _account_checked(self) -> None:

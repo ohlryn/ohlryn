@@ -33,7 +33,8 @@ The live runner writes one status line each minute under the
 - A recovery is logged once, when the evidence for that problem arrives. A
   problem that stopped applying is logged as `closed`, without claiming recovery.
 - Prices are judged by when they were received, not by whether they moved, and
-  are late after 60 seconds. A closed market is `prices waiting`.
+  are late after 60 seconds, or 70 for a price the run polls. That includes an
+  entry level it watches before holding a position. A closed market is `prices waiting`.
 - The status reads what the run already holds in memory. It sends no venue
   request, and its lines are not forwarded to Telegram.
 

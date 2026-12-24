@@ -1426,6 +1426,14 @@ class LiveStrategyDriver:
     def watches_prices_at(self, now: datetime) -> bool:
         return is_order_eligible(self._calendar, now)
 
+    @property
+    def entry_watched_instrument_ids(self) -> tuple[str, ...]:
+        return tuple(
+            symbol
+            for symbol in self._instrument_ids
+            if symbol in self._entry_watch and symbol in self._strategy_by_instrument
+        )
+
     async def watch_prices(self, context: LiveContext) -> Sequence[OrderCommand]:
         """Hold every registered level against the price the stream just pushed.
 

@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from _live_driver_fixtures import PAIR
-from test_live_protection_runner import _Run
+from test_live_protection_runner import _EnteringWithStop, _Run
 
 from ohlryn.application.live.health import Observation, PriceHealth, RuntimeHealth
 from ohlryn.application.live.observation import RunCounters, RuntimeObservationRecorder
+from ohlryn.application.live.orders import ReadOnlyExchange
 from ohlryn.application.live.runtime_logs import _FILE_FORMAT
 from ohlryn.application.live.streams import MarkPriceCache
 from ohlryn.application.live.telegram_transport import TelegramLoggingHandler
@@ -161,8 +163,13 @@ def test_an_unchanged_price_received_again_is_current():
     assert cache.received_at("BTC", _at(91)) == _at(90)
 
 
-async def _serving(tmp_path, monkeypatch, *, defer_fills: bool = False) -> _Run:
-    run = _Run(tmp_path, monkeypatch, defer_fills=defer_fills)
+class _EnteringAboveALevel(_EnteringWithStop):
+    async def long_entry_target(self, context, tag):
+        return 1_000_000.0
+
+
+async def _serving(tmp_path, monkeypatch, *, defer_fills: bool = False, **strategy) -> _Run:
+    run = _Run(tmp_path, monkeypatch, defer_fills=defer_fills, **strategy)
     app = run.app
     app._coordinator, app._ledger, app._safety = run.coordinator, run.ledger, run.safety
     app._live_context = run.context()
@@ -343,6 +350,35 @@ async def test_a_stop_the_venue_acknowledged_is_not_reported_missing(tmp_path, m
     monkeypatch.setattr(run.coordinator, "orders", lambda *_: held)
     run.app._observe_health(run.now)
     assert run.app._health.problems("protective stop missing") == ()
+
+
+async def test_a_polled_entry_level_without_a_current_price_is_never_info(
+    tmp_path, monkeypatch, log
+):
+    run = await _serving(tmp_path, monkeypatch, strategy_type=_EnteringAboveALevel)
+    monkeypatch.setattr(
+        "ohlryn.application.live.orders.datetime", SimpleNamespace(now=lambda tz: run.now)
+    )
+    market = ReadOnlyExchange(run.venue, run.app._mark_prices)
+    monkeypatch.setattr(run.driver, "_entry_target_placement", "local")
+    await run.driver.start(run.context())
+    assert run.app._observe_prices(run.now).text == "prices waiting (nothing watched)"
+    await run.tick()
+    assert run.driver.entry_watched_instrument_ids == (PAIR,)
+
+    assert not run.app._observe_prices(run.now).confirmed
+    _advance(run, 71)
+    assert not run.app._observe_prices(run.now).confirmed
+    assert run.app._health.is_open("prices delayed", PAIR)
+
+    await run.driver.watch_prices(replace(run.context(), market=market))
+    assert run.app._observe_prices(run.now).text == "prices ok (1)"
+    assert not run.app._health.is_open("prices delayed", PAIR)
+    _advance(run, 65)
+    assert run.app._observe_prices(run.now).confirmed
+    _advance(run, 235)
+    assert not run.app._observe_prices(run.now).confirmed
+    assert run.app._health.is_open("prices delayed", PAIR)
 
 
 async def test_a_failed_task_recovers_when_the_same_work_runs(tmp_path, monkeypatch, log):
