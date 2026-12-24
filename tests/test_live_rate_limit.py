@@ -21,55 +21,65 @@ from ohlryn.live.exchange.rate_limit import (
 )
 
 
-async def test_calls_within_the_limit_are_not_delayed() -> None:
-    limiter = AsyncRateLimiter(max_calls=3, period=60.0)
+class _SteppedClock:
+    def __init__(self, now: float) -> None:
+        self.now = now
+        self.slept: list[float] = []
 
-    started = asyncio.get_running_loop().time()
+    def time(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+async def test_calls_within_the_limit_are_not_delayed() -> None:
+    clock = _SteppedClock(1_000.0)
+    limiter = AsyncRateLimiter(max_calls=3, period=60.0, clock=clock)
+
     for _ in range(3):
         await limiter.acquire()
 
-    assert asyncio.get_running_loop().time() - started < 0.5
+    assert clock.slept == []
 
 
 async def test_the_call_over_the_limit_waits_for_the_window_to_move() -> None:
-    """The fourth call in a three-call window has to wait for the first to age out."""
-
-    limiter = AsyncRateLimiter(max_calls=3, period=0.2)
-    for _ in range(3):
-        await limiter.acquire()
-
-    started = asyncio.get_running_loop().time()
+    clock = _SteppedClock(1_000.0)
+    limiter = AsyncRateLimiter(max_calls=3, period=60.0, clock=clock)
     await limiter.acquire()
-    waited = asyncio.get_running_loop().time() - started
+    clock.now += 20.0
+    await limiter.acquire()
+    await limiter.acquire()
 
-    assert waited >= 0.1
+    await limiter.acquire()
+
+    assert clock.slept == [40.0]
 
 
 async def test_the_window_slides_rather_than_resetting() -> None:
-    """Calls that have aged out stop counting, so throughput resumes."""
-
-    limiter = AsyncRateLimiter(max_calls=2, period=0.1)
+    clock = _SteppedClock(1_000.0)
+    limiter = AsyncRateLimiter(max_calls=2, period=60.0, clock=clock)
     await limiter.acquire()
+    clock.now += 40.0
     await limiter.acquire()
-    await asyncio.sleep(0.15)
+    clock.now += 20.0
 
-    started = asyncio.get_running_loop().time()
     await limiter.acquire()
+    assert clock.slept == []
 
-    assert asyncio.get_running_loop().time() - started < 0.05
+    await limiter.acquire()
+    assert clock.slept == [40.0]
 
 
 async def test_concurrent_callers_are_counted_together() -> None:
-    """One caller per coroutine still shares one venue-side limit."""
+    clock = _SteppedClock(1_000.0)
+    limiter = AsyncRateLimiter(max_calls=2, period=60.0, clock=clock)
 
-    limiter = AsyncRateLimiter(max_calls=2, period=0.2)
-
-    started = asyncio.get_running_loop().time()
     await asyncio.gather(*(limiter.acquire() for _ in range(4)))
-    elapsed = asyncio.get_running_loop().time() - started
 
-    # Four calls through a two-per-window limit cannot all be immediate.
-    assert elapsed >= 0.1
+    assert clock.slept == [60.0]
+    assert limiter.record.times == [1_060.0, 1_060.0]
 
 
 class _WouldWait(Exception):
@@ -250,7 +260,8 @@ async def test_normal_request_is_never_blocked_by_an_in_flight_cost_request() ->
     cost_task = asyncio.create_task(cost())
     await cost_entered.wait()
     recovery_task = asyncio.create_task(recovery())
-    await asyncio.wait_for(recovery_entered.wait(), timeout=0.1)
+    await asyncio.sleep(0)
+    assert recovery_entered.is_set()
     release_cost.set()
     await asyncio.gather(cost_task, recovery_task)
 
@@ -272,21 +283,6 @@ async def test_cost_request_defers_before_network_when_recovery_is_already_activ
             raise AssertionError("a deferred cost request must not reach the network")
     release_recovery.set()
     await recovery_task
-
-
-class _SteppedClock:
-    """A pacing clock that only moves when something waits on it."""
-
-    def __init__(self, now: float) -> None:
-        self.now = now
-        self.slept: list[float] = []
-
-    def time(self) -> float:
-        return self.now
-
-    async def sleep(self, seconds: float) -> None:
-        self.slept.append(seconds)
-        self.now += seconds
 
 
 async def test_a_weight_admission_with_nothing_observed_sends_at_once() -> None:
