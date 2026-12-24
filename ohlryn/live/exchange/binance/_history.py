@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Any, Protocol
 
-from ohlryn.live.errors import HistoryReadDeferred
+from ohlryn.live.errors import HistoryBudgetDeferred
 from ohlryn.live.exchange.rate_limit import UsedWeightAdmission
 
 
@@ -70,15 +70,15 @@ class HistoryBudget:
             or self.requests >= self.cycle_requests
             or self.remaining_seconds <= 0
         ):
-            raise HistoryReadDeferred("batch_budget")
+            raise HistoryBudgetDeferred("batch_budget")
         minute = int(self.admission.now() // 60)
         key = "binance_history_budget_v1"
         saved = await store.get_kv(key) or {}
         used = int(saved.get("weight", 0)) if saved.get("minute") == minute else 0
         if used + weight > self.minute_weight:
-            raise HistoryReadDeferred("minute_budget")
+            raise HistoryBudgetDeferred("minute_budget")
         if not self.admission.try_acquire(weight):
-            raise HistoryReadDeferred("ip_weight")
+            raise HistoryBudgetDeferred("ip_weight")
         await store.set_kv(key, {"minute": minute, "weight": used + weight})
         self.used_weight += weight
         self.requests += 1
@@ -88,6 +88,7 @@ class HistorySession:
     def __init__(self, store: HistoryStore, prefix: str) -> None:
         self.store, self.prefix = store, prefix
         self._reads: dict[str, tuple[str, dict[str, Any]]] = {}
+        self.pages_saved = 0
 
     def page_key(self, endpoint: str, params: dict[str, Any]) -> str:
         identity = json.dumps([endpoint, params], sort_keys=True, separators=(",", ":"))
@@ -111,6 +112,7 @@ class HistorySession:
             self.page_key(endpoint, params),
             {"saturated": True} if saturated else {"data": data},
         )
+        self.pages_saved += 1
 
     async def invalidate(self, endpoint: str, **params: Any) -> None:
         """Re-read failed evidence without discarding unrelated completed pages."""

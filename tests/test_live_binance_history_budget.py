@@ -1,13 +1,16 @@
 """Bounded history reads survive audits and process restarts without re-fetching pages."""
 
+from collections import Counter
 from datetime import timedelta
 
 import pytest
 from _control_fixtures import NOW
-from _live_fixtures import FakeResponse, client_with
+from _live_fixtures import FakeResponse, client_with, error
 
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live.errors import HistoryReadDeferred
+from ohlryn.live.exchange.binance._rest import BinanceAPIError
+from ohlryn.live.trace import TraceStage, trace_run, trace_span
 
 SYMBOL = "BTC/USDT:USDT"
 
@@ -239,3 +242,65 @@ async def test_default_weight_limits_are_shared_across_symbols_and_batches(tmp_p
         assert (await store.get_kv("binance_history_budget_v1"))["weight"] == 240
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("weight", [None, "1439"])
+async def test_resumable_history_reports_the_same_reason_the_audit_counted(tmp_path, weight):
+    store = SqliteTradeStore(tmp_path / "history.db")
+    client, session = client_with(*[FakeResponse([]) for _ in range(40)])
+    client._history_budget.minute_weight = 10_000
+    if weight is not None:
+        client._record_rate_limit_headers(
+            {"X-MBX-USED-WEIGHT-1M": weight}, sent_at=client._history_admission.now()
+        )
+    client.begin_account_order_history_batch()
+    caught = Counter()
+    records = []
+    try:
+        with trace_run(records.append), trace_span(TraceStage.SCHEDULED_WORK) as audit:
+            audit["ohlryn.scheduler.work"] = "account audit"
+            for number in range(522):
+                try:
+                    await client.get_account_order_history_resumable(
+                        f"S{number}/USDT:USDT", NOW - timedelta(days=1), NOW, store
+                    )
+                except HistoryReadDeferred as deferral:
+                    caught[str(deferral)] += 1
+    finally:
+        store.close()
+    reason = "batch_budget" if weight is None else "ip_weight"
+    assert caught == {reason: 520 if weight is None else 522}
+    assert records[-1]["attributes"][f"history.deferred.{reason}"] == caught[reason]
+    assert len(session.requests) == (40 if weight is None else 0)
+
+
+async def test_a_deferral_outside_the_account_audit_keeps_its_request_record(tmp_path):
+    store = SqliteTradeStore(tmp_path / "history.db")
+    client, _ = client_with()
+    client._history_budget.cycle_requests = 0
+    records = []
+    try:
+        with trace_run(records.append), trace_span(TraceStage.SCHEDULED_WORK) as work:
+            work["ohlryn.scheduler.work"] = "stream reconnection"
+            with pytest.raises(HistoryReadDeferred, match="batch_budget"):
+                await client.get_account_order_history_resumable(SYMBOL, NOW, NOW, store)
+    finally:
+        store.close()
+    request, parent = records
+    assert request["outcome"] == "error"
+    assert "history.deferred.batch_budget" not in parent["attributes"]
+
+
+async def test_a_failed_send_inside_the_account_audit_keeps_its_request_record(tmp_path):
+    store = SqliteTradeStore(tmp_path / "history.db")
+    client, _ = client_with(error(-1000))
+    records = []
+    try:
+        with trace_run(records.append), trace_span(TraceStage.SCHEDULED_WORK) as work:
+            work["ohlryn.scheduler.work"] = "account audit"
+            with pytest.raises(BinanceAPIError):
+                await client.get_account_order_history_resumable(SYMBOL, NOW, NOW, store)
+    finally:
+        store.close()
+    failed = [row["stage"] for row in records if row["outcome"] == "error"]
+    assert failed == [TraceStage.EXCHANGE_WIRE, TraceStage.EXCHANGE_REQUEST]

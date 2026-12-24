@@ -67,6 +67,7 @@ from ohlryn.live.errors import (
     CredentialsNotGiven,
     DefinitiveOrderRejection,
     ExchangeRateLimited,
+    HistoryBudgetDeferred,
     HistoryReadDeferred,
     InvalidClientOrderIdentity,
     LiveDependencyError,
@@ -106,7 +107,13 @@ from ohlryn.live.models import (
     StreamType,
     TimeInForce,
 )
-from ohlryn.live.trace import TraceStage, trace_current, trace_span, traced
+from ohlryn.live.trace import (
+    TraceStage,
+    trace_current,
+    trace_fold_into_parent,
+    trace_span,
+    traced,
+)
 from ohlryn.models.trade import OrderType
 
 logger = logging.getLogger(__name__)
@@ -627,9 +634,17 @@ class BinanceFuturesClient(IExchange):
                         endpoint=endpoint,
                     )
             if history is not None:
-                await self._history_budget.reserve(
-                    history.store, 1 if endpoint == _SERVER_TIME_ENDPOINT else 5
-                )
+                try:
+                    await self._history_budget.reserve(
+                        history.store, 1 if endpoint == _SERVER_TIME_ENDPOINT else 5
+                    )
+                except HistoryBudgetDeferred as deferral:
+                    trace_fold_into_parent(
+                        f"history.deferred.{deferral.reason}",
+                        parent=TraceStage.SCHEDULED_WORK,
+                        where=("ohlryn.scheduler.work", "account audit"),
+                    )
+                    raise
             # Capture the generation atomically with signing: an earlier attempt
             # may have waited while another caller completed a clock refresh.
             attempt_time_sync_generation = self._time_sync_generation
@@ -2094,7 +2109,8 @@ class BinanceFuturesClient(IExchange):
             else:
                 parents[clean] = state["parents"]
             self._manual_algo_history = parents
-            token = self._history_budget.context.set(HistorySession(store, prefix))
+            session = HistorySession(store, prefix)
+            token = self._history_budget.context.set(session)
             try:
                 end = datetime.fromisoformat(state["end"])
                 result = await self.get_account_order_history(
@@ -2110,11 +2126,16 @@ class BinanceFuturesClient(IExchange):
                         prefix + "state",
                         {**state, "retry_after": self._history_admission.now() + 900},
                     )
-                    raise HistoryReadDeferred(f"validation_refused:{exc.code}") from exc
+                    raise HistoryReadDeferred(
+                        f"validation_refused:{exc.code}", pages_saved=session.pages_saved
+                    ) from exc
                 raise
             except LowPriorityRequestDeferred as exc:
-                raise HistoryReadDeferred("priority_yield") from exc
+                raise HistoryReadDeferred(
+                    "priority_yield", pages_saved=session.pages_saved
+                ) from exc
             except HistoryReadDeferred as exc:
+                exc.pages_saved = session.pages_saved
                 if str(exc) == "window_saturated":
                     await store.set_kv(
                         prefix + "state",

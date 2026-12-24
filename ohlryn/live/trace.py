@@ -77,15 +77,33 @@ TraceRecord = TypedDict(
 class _Run:
     run_id: str
     submit: Callable[[TraceRecord], None]
+    roll_up: Callable[[TraceRecord], bool]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _Span:
     trace_id: str
     span_id: str
     stage: TraceStage
     attributes: TraceAttributes
     parent: _Span | None
+    has_children: bool = False
+    folded: bool = False
+    rolled_up: TraceRecord | None = None
+
+    def adopt_child(self, submit: Callable[[TraceRecord], None]) -> None:
+        self.has_children = True
+        if self.rolled_up is not None:
+            record, self.rolled_up = self.rolled_up, None
+            record["attributes"] = {**record.get("attributes", {}), ROLLED_UP: 1}
+            submit(record)
+
+
+ROLLED_UP = "ohlryn.trace.rolled_up"
+
+
+def _keep_every_record(record: TraceRecord) -> bool:
+    return False
 
 
 _run: ContextVar[_Run | None] = ContextVar("trace_run", default=None)
@@ -100,9 +118,13 @@ def _id(size: int) -> str:
 
 
 @contextmanager
-def trace_run(submit: Callable[[TraceRecord], None]) -> Iterator[None]:
+def trace_run(
+    submit: Callable[[TraceRecord], None],
+    *,
+    roll_up: Callable[[TraceRecord], bool] = _keep_every_record,
+) -> Iterator[None]:
     """Bind a new run to this task and tasks it starts."""
-    run_token = _run.set(_Run(_id(16), submit))
+    run_token = _run.set(_Run(_id(16), submit, roll_up))
     span_token = _span.set(None)
     try:
         yield
@@ -121,6 +143,8 @@ def trace_span(stage: TraceStage, *, root: bool = False) -> Iterator[TraceAttrib
 
     parent = None if root else _span.get()
     attributes: TraceAttributes = {}
+    if parent is not None:
+        parent.adopt_child(run.submit)
     span = _Span(_id(16) if parent is None else parent.trace_id, _id(8), stage, attributes, parent)
     span_token = _span.set(span)
     started = perf_counter_ns()
@@ -158,7 +182,13 @@ def trace_span(stage: TraceStage, *, root: bool = False) -> Iterator[TraceAttrib
             record["error.type"] = error
         if attributes:
             record["attributes"] = attributes.copy()
-        run.submit(record)
+        if span.has_children:
+            run.submit(record)
+        elif not span.folded:
+            if run.roll_up(record):
+                span.rolled_up = record
+            else:
+                run.submit(record)
 
 
 def trace_current(stage: TraceStage, *, include_ancestors: bool = False) -> TraceAttributes | None:
@@ -167,6 +197,24 @@ def trace_current(stage: TraceStage, *, include_ancestors: bool = False) -> Trac
     while span is not None and span.stage is not stage:
         span = span.parent if include_ancestors else None
     return span.attributes if span is not None else None
+
+
+def trace_fold_into_parent(counter: str, *, parent: TraceStage, where: tuple[str, str]) -> bool:
+    span = _span.get()
+    if span is None or span.has_children or span.folded:
+        return False
+    enclosing = span.parent
+    attribute, expected = where
+    if (
+        enclosing is None
+        or enclosing.stage is not parent
+        or enclosing.attributes.get(attribute) != expected
+    ):
+        return False
+    counted = enclosing.attributes.get(counter, 0)
+    enclosing.attributes[counter] = (counted if isinstance(counted, int) else 0) + 1
+    span.folded = True
+    return True
 
 
 def trace_key(kind: Literal["order", "event", "position", "instrument"], identity: str) -> str:
