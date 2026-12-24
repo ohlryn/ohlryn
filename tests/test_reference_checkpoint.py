@@ -314,7 +314,8 @@ def test_binary_generation_publishes_without_a_checkpoint_dict_projection(tmp_pa
     assert not checkpoint_path(reference, result.generation).exists()
     assert json.loads(reference.read_text())["refresh"]["generation_id"] == result.generation
     monkeypatch.setattr(_PackedBacktestCheckpoint, "to_dict", original_projection)
-    saved = _PackedBacktestCheckpoint._from_bytes(binary.read_bytes()).to_dict()
+    with binary.open("rb") as stream:
+        saved = _PackedBacktestCheckpoint._from_stream(stream).to_dict()
     assert result.checkpoint == saved  # Existing public dict projection is still supported.
     result.checkpoint["state"].clear()
     assert result.checkpoint["state"] == {}  # And retains its mutable dict semantics.

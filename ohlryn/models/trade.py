@@ -78,9 +78,6 @@ class OrderSpec:
     retry_count: int = 0
     name: str | None = None
 
-    def increment_retry_count(self) -> None:
-        self.retry_count += 1
-
     @classmethod
     def market(cls, price: float) -> OrderSpec:
         return cls(order_type=OrderType.MARKET, price=price)

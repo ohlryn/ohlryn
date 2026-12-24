@@ -2470,10 +2470,6 @@ def _read_open_trades(path: Path) -> tuple[Trade, ...]:
         connection.close()
 
 
-def _read_trades_snapshot(path: Path) -> tuple[Trade, ...]:
-    return tuple(trade for trade, _cost in _read_live_trade_snapshot(path))
-
-
 def _read_live_trade_snapshot(path: Path) -> tuple[tuple[Trade, TradeCostSnapshot], ...]:
     connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row

@@ -548,7 +548,7 @@ async def test_a_sum_that_has_parted_from_the_venue_is_reported(store, caplog) -
     await _fill(ledger, "momentum", quantity=2.0, client_order_id="momentum:1")
 
     with caplog.at_level("WARNING", logger="ohlryn.live"):
-        ledger.report_disagreements([_venue(5.0)])
+        ledger.report_disagreement(_PAIR, _venue(5.0))
 
     assert ledger.external_residual(_PAIR, _venue(5.0)) == pytest.approx(3.0)
     assert ledger.external_residual(_PAIR, _venue(5.0)) == pytest.approx(3.0)
@@ -570,7 +570,7 @@ async def test_a_gap_seconds_after_a_fill_names_endpoint_lag_as_one_possible_cau
 
     with caplog.at_level("INFO", logger="ohlryn.live"):
         # The endpoint still shows the position as it was before the fill.
-        ledger.report_disagreements([_venue(0.0)], now=_AT + timedelta(seconds=5))
+        ledger.report_disagreement(_PAIR, _venue(0.0), now=_AT + timedelta(seconds=5))
 
     assert not [record for record in caplog.records if record.levelname == "WARNING"]
     assert any(
@@ -585,7 +585,7 @@ async def test_a_gap_that_outlasts_the_grace_is_reported_as_one(store, caplog) -
     await _fill(ledger, "momentum", quantity=2.0, client_order_id="momentum:1")
 
     with caplog.at_level("INFO", logger="ohlryn.live"):
-        ledger.report_disagreements([_venue(0.0)], now=_AT + timedelta(minutes=5))
+        ledger.report_disagreement(_PAIR, _venue(0.0), now=_AT + timedelta(minutes=5))
 
     assert any(
         record.levelname == "WARNING" and "does not stop orders" in record.getMessage()
@@ -600,7 +600,7 @@ async def test_without_a_clock_every_gap_is_reported(store, caplog) -> None:
     await _fill(ledger, "momentum", quantity=2.0, client_order_id="momentum:1")
 
     with caplog.at_level("WARNING", logger="ohlryn.live"):
-        ledger.report_disagreements([_venue(0.0)])
+        ledger.report_disagreement(_PAIR, _venue(0.0))
 
     assert any("does not stop orders" in record.getMessage() for record in caplog.records)
 
@@ -610,7 +610,7 @@ async def test_an_agreeing_sum_says_nothing(store, caplog) -> None:
     await _fill(ledger, "momentum", quantity=2.0, client_order_id="momentum:1")
 
     with caplog.at_level("WARNING", logger="ohlryn.live"):
-        ledger.report_disagreements([_venue(2.0)])
+        ledger.report_disagreement(_PAIR, _venue(2.0))
 
     assert not caplog.records
 

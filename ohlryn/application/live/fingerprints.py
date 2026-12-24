@@ -52,18 +52,6 @@ class ReleaseFingerprints:
     execution: str
     semantic: str
 
-    def as_lock_fields(self) -> dict[str, Any]:
-        """The names a release lock stores these under."""
-
-        return {
-            "semantic_fingerprint": self.semantic,
-            "strategy_source_fingerprint": self.strategy_source,
-            "strategy_config_fingerprint": self.strategy_config,
-            "parameter_schedule_fingerprint": self.parameter_schedule,
-            "data_fingerprint": self.data,
-            "execution_fingerprint": self.execution,
-        }
-
 
 def resolve_fingerprints(
     shared: SharedStrategyConfig,
