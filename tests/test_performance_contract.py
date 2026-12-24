@@ -1,18 +1,23 @@
 """Cost contracts that keep per-candle work independent of the frame length.
 
-These are mostly assertions about *how often* work happens, plus one
-end-to-end wall-clock guard. A frame is validated where it enters the run, so
-nothing on the candle-stepping path may revalidate an already validated frame,
-and one analyzed row read must not materialize every column.
+These are assertions about *how often* work happens. A frame is validated where
+it enters the run, so nothing on the candle-stepping path may revalidate an
+already validated frame, and one analyzed row read must not materialize every
+column.
 """
 
 from __future__ import annotations
 
-import time
-from collections.abc import Mapping
+import sys
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
+from types import FrameType
 
 import pandas as pd
+import pandas.core.frame
+import pandas.core.generic
+import pandas.core.indexing
+import pandas.core.series
 import pytest
 from _engine_backtest import _build_on_disk, _EnterThenExitStrategy, _frame
 
@@ -177,16 +182,39 @@ def test_a_run_validates_its_strategy_frame_once_not_once_per_candle(
     assert tally.calls == 1
 
 
-def test_a_run_stays_within_the_thousand_candle_budget(tmp_path) -> None:
-    engine = _run_of(tmp_path, 1000)
+def _frame_operations(work: Callable[[], object]) -> int:
+    frame_sources = {
+        module.__file__
+        for module in (
+            pandas.core.frame,
+            pandas.core.generic,
+            pandas.core.indexing,
+            pandas.core.series,
+        )
+    }
+    operations = 0
 
-    started = time.perf_counter()
-    engine.run()
-    elapsed = time.perf_counter() - started
+    def count(frame: FrameType, event: str, _argument: object) -> None:
+        nonlocal operations
+        if event == "call" and frame.f_code.co_filename in frame_sources:
+            operations += 1
 
-    # The measured cost is 0.02s. A second leaves room for a loaded machine
-    # while still failing anything that restores per-candle frame work.
-    assert elapsed < 1
+    previous = sys.getprofile()
+    sys.setprofile(count)
+    try:
+        work()
+    finally:
+        sys.setprofile(previous)
+    return operations
+
+
+def test_ten_times_the_candles_add_no_frame_operations_to_a_run(tmp_path) -> None:
+    _run_of(tmp_path / "warm-up", 100).run()
+
+    short = _frame_operations(_run_of(tmp_path / "short", 100).run)
+    long = _frame_operations(_run_of(tmp_path / "long", 1000).run)
+
+    assert short == long > 0
 
 
 class _CountingStrategy(_EnterThenExitStrategy):

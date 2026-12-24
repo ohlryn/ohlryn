@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 
 import pandas as pd
@@ -654,19 +657,64 @@ def _write_feather(path: Path, frame: pd.DataFrame) -> None:
     replacement.replace(path)
 
 
-def _stores(started: dict[str, datetime], funding_starts: dict[str, datetime], *, delay=None):
-    """가짜 거래소: 시리즈마다 첫 봉이 다르고, 펀딩은 받은 시작점을 기록한다."""
+_HANG_GUARD_SECONDS = 30
 
-    import time
 
+@pytest.fixture
+def series_pool(monkeypatch) -> SimpleNamespace:
+    observed = SimpleNamespace(sizes=[], a_series_failed=Event(), closing=Event())
+
+    def note_failure(future: Future) -> None:
+        if not future.cancelled() and future.exception() is not None:
+            observed.a_series_failed.set()
+
+    class ObservedPool(ThreadPoolExecutor):
+        def __init__(self, max_workers: int) -> None:
+            observed.sizes.append(max_workers)
+            super().__init__(max_workers=max_workers)
+
+        def submit(self, *args, **kwargs) -> Future:
+            future = super().submit(*args, **kwargs)
+            future.add_done_callback(note_failure)
+            return future
+
+        def shutdown(self, *args, **kwargs) -> None:
+            observed.closing.set()
+            super().shutdown(*args, **kwargs)
+
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.ThreadPoolExecutor", ObservedPool)
+    return observed
+
+
+class _LaterInstrumentsFinishFirst:
+    def __init__(self, pairs: list[str], timeframes: list[str]) -> None:
+        self._following = dict(zip(pairs, pairs[1:], strict=False))
+        self._finished = {(pair, tf): Event() for pair in pairs for tf in timeframes}
+
+    def wait_turn(self, pair: str, timeframe: str) -> None:
+        if pair in self._following:
+            following = self._finished[self._following[pair], timeframe]
+            assert following.wait(_HANG_GUARD_SECONDS)
+
+    def finish(self, pair: str, timeframe: str) -> None:
+        self._finished[pair, timeframe].set()
+
+
+def _stores(
+    started: dict[str, datetime],
+    funding_starts: dict[str, datetime],
+    *,
+    before: Callable[[str, str], object] = lambda _pair, _timeframe: None,
+    after: Callable[[str, str], object] = lambda _pair, _timeframe: None,
+):
     def candle(pair, timeframe, *, data_dir, venue, as_of, start, download=None):
-        if delay is not None:
-            time.sleep(delay(pair, timeframe))
+        before(pair, timeframe)
         first = started[f"{pair} {timeframe}"]
         frame = pd.DataFrame({"date": [pd.Timestamp(first)], "close": [float(len(pair))]})
         _write_feather(
             resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue), frame
         )
+        after(pair, timeframe)
         return SimpleNamespace(frame=frame, complete=True, written=True)
 
     def funding(pair, *, data_dir, venue, start, end, as_of, download=None):
@@ -708,8 +756,6 @@ def test_candidate_series_are_checked_concurrently(tmp_path: Path, monkeypatch) 
 
 
 def test_concurrent_preparation_gives_the_sequential_identity(tmp_path: Path, monkeypatch) -> None:
-    """동시성과 완료 순서가 data_digest·파일·펀딩 시작점을 바꾸지 않는다."""
-
     config = _three_pair_config(tmp_path, monkeypatch)
     started = {
         "BTC/USDT:USDT 15m": datetime(2020, 3, 1, tzinfo=UTC),
@@ -719,16 +765,13 @@ def test_concurrent_preparation_gives_the_sequential_identity(tmp_path: Path, mo
         "SOL/USDT:USDT 15m": datetime(2022, 2, 1, tzinfo=UTC),
         "SOL/USDT:USDT 1h": datetime(2022, 1, 1, tzinfo=UTC),
     }
-    # 정렬 순서가 앞선 시리즈일수록 늦게 끝나, 동시 실행의 완료 순서가 정렬 순서와 반대가 된다.
-    order = sorted(started)
+    reversed_finish = _LaterInstrumentsFinishFirst(
+        ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"], ["15m", "1h"]
+    )
 
-    def prepared(concurrency: int) -> tuple[dict[str, object], dict[str, datetime]]:
+    def prepared(concurrency: int, **order) -> tuple[dict[str, object], dict[str, datetime]]:
         funding_starts: dict[str, datetime] = {}
-        candle, funding = _stores(
-            started,
-            funding_starts,
-            delay=lambda pair, tf: 0.02 * (len(order) - order.index(f"{pair} {tf}")),
-        )
+        candle, funding = _stores(started, funding_starts, **order)
         monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_candle_coverage", candle)
         monkeypatch.setattr(
             "ohlryn.application.live.candidate_data.ensure_funding_coverage", funding
@@ -744,7 +787,9 @@ def test_concurrent_preparation_gives_the_sequential_identity(tmp_path: Path, mo
         return result, funding_starts
 
     sequential, sequential_starts = prepared(1)
-    concurrent, concurrent_starts = prepared(4)
+    concurrent, concurrent_starts = prepared(
+        4, before=reversed_finish.wait_turn, after=reversed_finish.finish
+    )
 
     assert concurrent["files"] == sequential["files"]
     assert concurrent["data_digest"] == sequential["data_digest"]
@@ -759,16 +804,14 @@ def test_concurrent_preparation_gives_the_sequential_identity(tmp_path: Path, mo
     )
 
 
-def test_the_first_failing_series_in_order_is_the_one_reported(tmp_path: Path, monkeypatch) -> None:
-    """뒤 순서가 먼저 실패해도, 순차일 때처럼 앞 순서의 실패를 보고한다."""
-
-    import time
-
+def test_the_first_failing_series_in_order_is_the_one_reported(
+    tmp_path: Path, monkeypatch, series_pool
+) -> None:
     config = _three_pair_config(tmp_path, monkeypatch)
 
     def candle(pair, timeframe, *, data_dir, venue, as_of, start, download=None):
         if (pair, timeframe) == ("BTC/USDT:USDT", "15m"):
-            time.sleep(0.2)
+            assert series_pool.a_series_failed.wait(_HANG_GUARD_SECONDS)
             raise RuntimeError("first series failed")
         if (pair, timeframe) == ("ETH/USDT:USDT", "15m"):
             raise RuntimeError("a later instrument failed first")
@@ -799,7 +842,8 @@ def test_progress_counts_only_rise_while_series_run_concurrently(
         for pair in ("BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT")
         for timeframe in ("15m", "1h")
     }
-    candle, funding = _stores(started, {}, delay=lambda pair, timeframe: 0.01 * len(timeframe))
+    all_instruments = Barrier(3, timeout=_HANG_GUARD_SECONDS)
+    candle, funding = _stores(started, {}, after=lambda _pair, _timeframe: all_instruments.wait())
     monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_candle_coverage", candle)
     monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_funding_coverage", funding)
     monkeypatch.setenv("OHLRYN_PROGRESS", "jsonl")
@@ -822,10 +866,6 @@ def test_progress_counts_only_rise_while_series_run_concurrently(
 def test_instruments_checked_together_ask_the_venue_listing_once(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """동시에 확인되는 두 종목이 모두 상장 목록을 필요로 해도 한 번만 묻는다."""
-
-    import time
-
     other_ended = "OLDCOIN/USDT:USDT"
     tail = ((datetime(2022, 4, 12, tzinfo=UTC), datetime(2024, 1, 1, tzinfo=UTC)),)
     config, _calls, funded = _skip_fixture(
@@ -836,13 +876,31 @@ def test_instruments_checked_together_ask_the_venue_listing_once(
         venue="bybit",
     )
     asked: list[list[str]] = []
+    another_instrument_arrived = Event()
 
-    def slow_listing(_venue, requested):
+    class QueueReportingLock:
+        def __init__(self) -> None:
+            self._lock = Lock()
+
+        def __enter__(self) -> None:
+            if not self._lock.acquire(blocking=False):
+                another_instrument_arrived.set()
+                self._lock.acquire()
+
+        def __exit__(self, *_exception: object) -> None:
+            self._lock.release()
+
+    def listing_held_until_another_arrives(_venue, requested):
         asked.append(list(requested))
-        time.sleep(0.2)
+        if len(asked) > 1:
+            another_instrument_arrived.set()
+        assert another_instrument_arrived.wait(_HANG_GUARD_SECONDS)
         return frozenset({_LIVE_PAIR})
 
-    monkeypatch.setattr("ohlryn.application.live.candidate_data.trading_pairs", slow_listing)
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.Lock", QueueReportingLock)
+    monkeypatch.setattr(
+        "ohlryn.application.live.candidate_data.trading_pairs", listing_held_until_another_arrives
+    )
 
     result = prepare_candidate_data(
         config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
@@ -854,31 +912,15 @@ def test_instruments_checked_together_ask_the_venue_listing_once(
 
 
 def test_a_binance_candidate_is_still_checked_one_instrument_at_a_time(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, series_pool
 ) -> None:
-    """Binance klines REST shares no request budget, so its candidates do not overlap."""
-
-    import threading
-    import time
-
     config = _three_pair_config(tmp_path, monkeypatch, venue="binance")
-    inside = {"now": 0, "most": 0}
-    lock = threading.Lock()
-    _unused, funding = _stores({}, {})
-
-    def candle(pair, timeframe, *, data_dir, venue, as_of, start, download=None):
-        with lock:
-            inside["now"] += 1
-            inside["most"] = max(inside["most"], inside["now"])
-        time.sleep(0.02)
-        with lock:
-            inside["now"] -= 1
-        frame = pd.DataFrame({"date": [pd.Timestamp("2024-01-01", tz="UTC")], "close": [1.0]})
-        _write_feather(
-            resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue), frame
-        )
-        return SimpleNamespace(frame=frame, complete=True, written=True)
-
+    started = {
+        f"{pair} {timeframe}": datetime(2024, 1, 1, tzinfo=UTC)
+        for pair in ("BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT")
+        for timeframe in ("15m", "1h")
+    }
+    candle, funding = _stores(started, {})
     monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_candle_coverage", candle)
     monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_funding_coverage", funding)
 
@@ -886,16 +928,12 @@ def test_a_binance_candidate_is_still_checked_one_instrument_at_a_time(
         config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
     )
 
-    assert inside["most"] == 1
+    assert set(series_pool.sizes) == {1}
 
 
 def test_instruments_not_yet_started_when_one_fails_are_never_started(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, series_pool
 ) -> None:
-    """A failure stops the queue, as the single walk stopped at the failing series."""
-
-    import time
-
     pairs = [f"{name}/USDT:USDT" for name in ("AAA", "BBB", "CCC", "DDD", "EEE", "FFF")]
     config = tmp_path / "bot.json"
     config.write_text(
@@ -911,7 +949,7 @@ def test_instruments_not_yet_started_when_one_fails_are_never_started(
         asked.append(pair)
         if pair == pairs[0]:
             raise RuntimeError("the first instrument failed")
-        time.sleep(0.3)
+        assert series_pool.closing.wait(_HANG_GUARD_SECONDS)
         frame = pd.DataFrame({"date": [pd.Timestamp("2024-01-01", tz="UTC")], "close": [1.0]})
         return SimpleNamespace(frame=frame, complete=True, written=False)
 
@@ -923,8 +961,6 @@ def test_instruments_not_yet_started_when_one_fails_are_never_started(
             config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
         )
 
-    # Two workers: the failing one and its neighbour, plus at most the one the
-    # freed worker picked up before the queue was cancelled.
     assert set(asked) <= set(pairs[:3])
 
 
