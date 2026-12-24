@@ -998,374 +998,369 @@ class LiveApplication:
         self._decrease_admission = None
         self._decrease_admission_ready = False
         self._state_notifier = notifier
-        if True:
-            repository = self._repository(runtime)
-            safety = LedgerSafetyRepository(runtime.directory)
-            event_sink = self._event_sink(runtime)
-            if isinstance(notifier, EventNotifier):
-                event_sink = notifier.connect_events(repository, event_sink)
-            # Opened after the directory is this process's own, so two runs
-            # cannot both hold the ledger, and closed by the same stack that
-            # releases the lock.
-            store = SqliteTradeStore(runtime.directory / "trades.db")
-            self._trade_store = store
-            stack.callback(store.close)
-            ledger = LivePositionLedger(store)
-            await ledger.restore()
-            self._ledger = ledger
-            for row in await store.account_orders(include_open=True, limit=201):
-                self._external_account_orders[
-                    (row["instrument_id"], row["order_family"], row["venue_order_id"])
-                ] = row
-            self._retain_account_orders()
-            self._entry_blocks = EntryBlocks(runtime.directory / "trades.db", self._clock.now)
-            await self._entry_blocks.load()
+        repository = self._repository(runtime)
+        safety = LedgerSafetyRepository(runtime.directory)
+        event_sink = self._event_sink(runtime)
+        if isinstance(notifier, EventNotifier):
+            event_sink = notifier.connect_events(repository, event_sink)
+        # Opened after the directory is this process's own, so two runs
+        # cannot both hold the ledger, and closed by the same stack that
+        # releases the lock.
+        store = SqliteTradeStore(runtime.directory / "trades.db")
+        self._trade_store = store
+        stack.callback(store.close)
+        ledger = LivePositionLedger(store)
+        await ledger.restore()
+        self._ledger = ledger
+        for row in await store.account_orders(include_open=True, limit=201):
+            self._external_account_orders[
+                (row["instrument_id"], row["order_family"], row["venue_order_id"])
+            ] = row
+        self._retain_account_orders()
+        self._entry_blocks = EntryBlocks(runtime.directory / "trades.db", self._clock.now)
+        await self._entry_blocks.load()
 
-            # Pushed before use: a connector that fails partway through
-            # ``initialize`` may already hold a session, and the only way to be
-            # sure it is released is to have promised to release it first.
-            stack.push_async_callback(_bounded, venue.close, "the venue session")
-            async with _venue_phase("opening the venue session"):
-                await venue.initialize()
+        # Pushed before use: a connector that fails partway through
+        # ``initialize`` may already hold a session, and the only way to be
+        # sure it is released is to have promised to release it first.
+        stack.push_async_callback(_bounded, venue.close, "the venue session")
+        async with _venue_phase("opening the venue session"):
+            await venue.initialize()
 
-            # A dynamic strategy's own ``instruments`` are the history it was
-            # tested on, not what the venue lists today. Anything bound before
-            # the first resolve -- margin, leverage, symbols -- would be bound
-            # over instruments that may have been delisted since.
-            if any(
-                not shared.instrument_ids or shared.instrument_universe is not None
-                for shared in self._composition.config.strategies
-            ):
-                async with _venue_phase("reading the authoritative instrument catalog"):
-                    catalog = venue.get_instrument_catalog()
-                for handler in self._composition.strategies:
-                    resolve = getattr(handler, "resolve_instrument_universe", None)
-                    if callable(resolve):
-                        resolve(catalog, now=self._clock.now())
-                instruments = sorted(
-                    {
-                        instrument
-                        for handler in self._composition.strategies
-                        for instrument in getattr(handler, "instrument_ids", ())
-                    }
-                )
-                try:
-                    instrument_symbols = InstrumentSymbols.bind(
-                        instruments,
-                        venue.clean_symbol,
-                        self._composition.declarations.instrument_id_grammar,
-                    )
-                except ValueError as exc:
-                    raise LiveConfigError(str(exc)) from exc
-                self._instrument_symbols = instrument_symbols
-
-            await self._bind_saved_grid_symbols(store, instrument_symbols, venue)
-            await self._bind_saved_manual_symbols(store, ledger, instrument_symbols, venue)
-            coordinator = LiveExecutionCoordinator(
-                venue,
-                repository,
-                LedgerFedSink(
-                    ledger,
-                    event_sink,
-                    self._leverage_by_strategy(),
-                    on_projected=self._fill_projected,
-                ),
-                policy=self._execution_policy(),
-                instrument_symbols=instrument_symbols,
-                # The delegate's, read at composition. `venue` is what
-                # `build_venue` returned, which on a read-only run is a view
-                # carrying none of them.
-                declarations=self._composition.declarations,
+        # A dynamic strategy's own ``instruments`` are the history it was
+        # tested on, not what the venue lists today. Anything bound before
+        # the first resolve -- margin, leverage, symbols -- would be bound
+        # over instruments that may have been delisted since.
+        if any(
+            not shared.instrument_ids or shared.instrument_universe is not None
+            for shared in self._composition.config.strategies
+        ):
+            async with _venue_phase("reading the authoritative instrument catalog"):
+                catalog = venue.get_instrument_catalog()
+            for handler in self._composition.strategies:
+                resolve = getattr(handler, "resolve_instrument_universe", None)
+                if callable(resolve):
+                    resolve(catalog, now=self._clock.now())
+            instruments = sorted(
+                {
+                    instrument
+                    for handler in self._composition.strategies
+                    for instrument in getattr(handler, "instrument_ids", ())
+                }
             )
-            # Where a pushed price lands. Empty and harmless on a venue that
-            # pushes none: every read finds nothing there and fetches, which is
-            # what every read did before there was a cache.
-            prices = MarkPriceCache()
-            self._mark_prices = prices
-
-            async def submit_decrease(intent: OrderIntent) -> bool:
-                context = LiveContext(
-                    self._clock.now(),
-                    _market_view(self._composition, prices),
-                    LiveOrderBook(coordinator),
-                    self._composition.gate.orders_enabled,
-                    store,
-                    ledger,
+            try:
+                instrument_symbols = InstrumentSymbols.bind(
+                    instruments,
+                    venue.clean_symbol,
+                    self._composition.declarations.instrument_id_grammar,
                 )
-                return await self._submit_account_order(coordinator, intent, context=context)
+            except ValueError as exc:
+                raise LiveConfigError(str(exc)) from exc
+            self._instrument_symbols = instrument_symbols
 
-            admission = StrategyDecreaseAdmission(
-                coordinator,
+        await self._bind_saved_grid_symbols(store, instrument_symbols, venue)
+        await self._bind_saved_manual_symbols(store, ledger, instrument_symbols, venue)
+        coordinator = LiveExecutionCoordinator(
+            venue,
+            repository,
+            LedgerFedSink(
                 ledger,
-                instrument_symbols,
-                state_store=store,
-                submit_order=submit_decrease,
-                # The view a strategy reads: a decrease is priced from the
-                # stream when it has one, rather than with a request per order.
-                venue=_market_view(self._composition, prices),
-            )
-            await admission.restore()
-            self._decrease_admission = admission
+                event_sink,
+                self._leverage_by_strategy(),
+                on_projected=self._fill_projected,
+            ),
+            policy=self._execution_policy(),
+            instrument_symbols=instrument_symbols,
+            # The delegate's, read at composition. `venue` is what
+            # `build_venue` returned, which on a read-only run is a view
+            # carrying none of them.
+            declarations=self._composition.declarations,
+        )
+        # Where a pushed price lands. Empty and harmless on a venue that
+        # pushes none: every read finds nothing there and fetches, which is
+        # what every read did before there was a cache.
+        prices = MarkPriceCache()
+        self._mark_prices = prices
 
-            async def route_manual_exit(command: OrderIntent | str) -> bool:
-                order: OrderCommand = (
-                    CancelOrder(command) if isinstance(command, str) else SubmitOrder(command)
-                )
-                return await self._route(coordinator, safety, order, self._clock.now())
-
-            self._manual_exits = ManualExits(
-                store=store,
-                ledger=ledger,
-                coordinator=coordinator,
-                route=route_manual_exit,
-                round_quantity=self._round_down,
-                minimum_quantity=self._minimum_quantity,
-                now=self._clock.now,
-                alert=self._alert,
-            )
-            await self._manual_exits.load()
-            saved_watchlist = await store.get_kv(_WATCHLIST_KEY)
-            self._manual_watchlist = (
-                [str(item) for item in saved_watchlist] if isinstance(saved_watchlist, list) else []
-            )
-            self._manual_risk = ManualRiskRecorder(
-                record=store.record_manual_risk_event,
-                levels=self._manual_exits.working,
-                account=self._account_reading,
-                mark=self._observed_mark,
-            )
-            ledger.on_manual_change = self._manual_holding_changed
-            # Restore identities before the stream opens. Otherwise a fill
-            # pushed while the strict open-book read is in flight has nothing
-            # to match and can be lost before per-order recovery begins.
-            await coordinator.recover([])
-            # Only now does the book hold what the last run left, so a notifier
-            # that reads order facts gets it here rather than re-reading the
-            # checkpoint file on its own schedule.
-            observe_orders = getattr(notifier, "observe_orders", None)
-            if callable(observe_orders):
-                observe_orders(coordinator.orders)
-            # Opened before recovery reads the venue, so an order that fills
-            # while the run is still starting is heard rather than waited for.
-            # The teardown is promised before the socket exists, for the reason
-            # the venue session's is.
-            market = market_stream_binding(
-                venue, sorted({*instruments, *(trade.pair for trade in ledger.positions())})
-            )
-            self._market_binding = market
-            if market is not None:
-                quotes = StreamedPrices(
-                    market, prices, clean_symbol=venue.clean_symbol, on_price=self._prices_moved
-                )
-                stack.push_async_callback(_bounded, quotes.close, "the venue price stream")
-                try:
-                    await quotes.open()
-                except Exception:
-                    # As with fills: an accelerator that would not start leaves
-                    # the run correct and asking the venue for every price --
-                    # which the poll timer does only while no stream is held.
-                    logger.exception("could not open this venue's price stream; prices are fetched")
-                else:
-                    self._streamed_prices = quotes
-
-            binding = order_stream_binding(venue)
-            self._order_binding = binding
-            if binding is not None and self._order_stream_epoch() is None:
-                logger.warning(
-                    "this venue's order stream does not publish how many sockets it has "
-                    "opened, so a reconnection cannot be told from a quiet socket; the "
-                    "account is audited on its interval alone and a dropped socket's gap "
-                    "waits for it"
-                )
-            if binding is not None:
-                fills = StreamedFills(
-                    binding,
-                    coordinator,
-                    before_update=lambda: self._record(
-                        lambda: recorder.update_started(at=self._clock.now())
-                    ),
-                    after_update=lambda: self._record(
-                        lambda: recorder.update_completed(
-                            at=self._clock.now(), counters=self._counters()
-                        )
-                    ),
-                    after_projection=self._after_order_change,
-                    on_foreign_update=self._request_order_audit,
-                    on_reconnect=self._stream_reconnected,
-                    enqueue=self._enqueue_order_update,
-                )
-                stack.push_async_callback(_bounded, fills.close, "the venue order stream")
-                try:
-                    await fills.open()
-                except Exception:
-                    # An accelerator that would not start. The run is correct
-                    # without it and slower, and saying so is better than
-                    # refusing to trade over a socket.
-                    logger.exception(
-                        "could not open this venue's order stream; fills are polled for"
-                    )
-
-            self._leverage_admission = LeverageAdmission(
-                venue,
-                self._composition.config.account.max_leverage,
-                self._composition.strategies,
-                instrument_symbols,
-                fixed_leverage=_fixed_leverage(self._composition.declarations),
-            )
-            await self._leverage_admission.restore(store)
-            async with _venue_phase("setting the account's margin and leverage"):
-                await self._bind_margin(venue)
-
-            # Only an already acknowledged subscription can be covered by
-            # these reads. An ACK arriving during recovery needs a later audit.
-            recovery_stream_epoch = self._order_stream_epoch() if self._stream_connected() else None
-            async with _venue_phase("reading the orders already resting"):
-                await self._recover(
-                    coordinator, venue, store=store, ledger=ledger, checkpoint_restored=True
-                )
-                if self._composition.gate.orders_enabled:
-                    async with self._account_submission.hold():
-                        self._submitted += await admission.recover(venue)
-                    self._decrease_admission_ready = True
-                    for symbol in instruments:
-                        await self._resume_decreases(admission, symbol)
-            # Offered to a reader only now. A coordinator that exists but has
-            # not read back what the last run left resting answers "no orders",
-            # and an empty answer is indistinguishable from a true one -- an
-            # operator watching a restart would see the orders they are
-            # restarting *for* disappear and come back.
-            self._coordinator = coordinator
-            # Said before the first decision: the ledger has just been taken
-            # back from disk and the venue has just been read, and this is the
-            # one moment where the two can be compared before anything acts.
-            async with _venue_phase("reading the positions already open"):
-                observed = await venue.get_positions()
-            await self._bind_external_order_symbols([position.symbol for position in observed])
-            await self._collect_external_manual(
-                coordinator, ledger, observed, tuple(self._listed_external_orders.values())
-            )
-            await self._reconcile_positions(coordinator, ledger, observed)
-            self._report_undeclared_owners(coordinator, ledger, startup=True)
-            # The full reconciliation just done is what the stream's socket is
-            # measured against from here on, and what a run without a stream
-            # answers "may I add exposure" from until its first audit.
-            self._account_audited_stream_epoch = (
-                recovery_stream_epoch
-                if self._stream_connected() and self._order_stream_epoch() == recovery_stream_epoch
-                else None
-            )
-            self._account_audited_at = time.monotonic()
-            self._orders_audited_at = self._account_audited_at
-            self._audit_ok = True
-            await self._converge_manual_exits()
-            costs = LiveCostLedger(
-                store,
-                venue,
-                symbols=sorted(
-                    {
-                        *instruments,
-                        *self._external_manual_instruments,
-                        *(trade.pair for trade in ledger.manual_positions()),
-                    }
-                ),
-                funding=self._composition.declarations.margin_supported,
-            )
-            self._cost_ledger = costs
-            stack.push_async_callback(_bounded, costs.close, "the live cost ledger")
-            await costs.start()
-
+        async def submit_decrease(intent: OrderIntent) -> bool:
             context = LiveContext(
-                now=self._clock.now(),
-                market=_market_view(self._composition, prices),
-                order_book=LiveOrderBook(coordinator),
-                orders_enabled=self._composition.gate.orders_enabled,
-                store=store,
-                ledger=ledger,
+                self._clock.now(),
+                _market_view(self._composition, prices),
+                LiveOrderBook(coordinator),
+                self._composition.gate.orders_enabled,
+                store,
+                ledger,
             )
-            self._live_context = context
-            await self._sync_held_prices(context)
-            portfolio_prices = getattr(notifier, "observe_portfolio_prices", None)
-            if callable(portfolio_prices):
-                portfolio_prices(context.market.get_current_price)
-            for strategy in self._composition.strategies:
-                stack.push_async_callback(
-                    _bounded, strategy.stop, f"strategy {strategy.strategy_id}"
-                )
-                await strategy.start(context)
+            return await self._submit_account_order(coordinator, intent, context=context)
 
-            if self._control_store is not None:
-                self._operator_control = OperatorControl(
-                    self._control_store,
-                    self._composition.strategies,
-                    coordinator,
-                    self._route,
-                    self._breaches_limits,
-                    safety,
-                    admission,
-                    increase_admission=self._increase_admission,
-                    refuse_increase=self._increase_refusal,
-                    entry_block=self._operator_entry_block,
-                    manual_instruments=ManualInstruments(
-                        refusal=self._manual_instrument_refusal,
-                        prepare=self._prepare_manual_instrument,
-                        leverage=self._manual_leverage,
-                        attach=self._attach_manual_exits,
-                    ),
-                    handlers={
-                        "import_capital_baseline": self._import_capital,
-                        "resolve_leverage": self._resolve_leverage,
-                        "manual_cash_flow_add": self._manual_cash_flow_add,
-                        "manual_cash_flow_edit": self._manual_cash_flow_edit,
-                        "manual_cash_flow_delete": self._manual_cash_flow_delete,
-                        "adopt_residual": self._adopt_residual,
-                        "release_manual": self._release_manual,
-                        "restate_split": self._restate_split,
-                        "manual_exit_set": self._manual_exit_set,
-                        "manual_exit_remove": self._manual_exit_remove,
-                        "manual_venue_exit_cancel": self._manual_venue_exit_cancel,
-                        "manual_venue_order_cancel": self._manual_venue_order_cancel,
-                        "manual_watch": self._manual_watch,
-                        "block_entries": self._block_entries,
-                        "lift_entry_block": self._lift_entry_block,
-                        "resume_portfolio": self._resume_portfolio_command,
-                        "safety_halt": self._safety_halt_command,
-                        "safety_rearm": self._safety_rearm_command,
-                    },
-                )
-                # Unwound before the coordinator and the stores it writes to are:
-                # a command arriving after that is refused, not sent into them.
-                stack.callback(setattr, self, "_operator_control", None)
-            self._install_signal_handlers(stack)
-            await announce(
-                notifier,
-                "info",
-                f"live run started on {venue.name} with orders {self._composition.gate.mode}",
+        admission = StrategyDecreaseAdmission(
+            coordinator,
+            ledger,
+            instrument_symbols,
+            state_store=store,
+            submit_order=submit_decrease,
+            # The view a strategy reads: a decrease is priced from the
+            # stream when it has one, rather than with a request per order.
+            venue=_market_view(self._composition, prices),
+        )
+        await admission.restore()
+        self._decrease_admission = admission
+
+        async def route_manual_exit(command: OrderIntent | str) -> bool:
+            order: OrderCommand = (
+                CancelOrder(command) if isinstance(command, str) else SubmitOrder(command)
             )
-            for strategy in self._composition.strategies:
-                summary = getattr(strategy, "placement_summary", None)
-                if callable(summary):
-                    logger.info(
-                        "strategy %s placement: %s",
-                        strategy.strategy_id,
-                        ", ".join(f"{key}={value}" for key, value in summary().items()),
-                    )
-            stack.push_async_callback(_bounded, lambda: drain(notifier), "the notifier")
-            if on_ready is not None:
-                on_ready()
-            await self._record(lambda: recorder.running(at=self._clock.now()))
-            monitor = RuntimeMonitorRecorder(store)
-            self._monitor = monitor
-            await self._serve(
+            return await self._route(coordinator, safety, order, self._clock.now())
+
+        self._manual_exits = ManualExits(
+            store=store,
+            ledger=ledger,
+            coordinator=coordinator,
+            route=route_manual_exit,
+            round_quantity=self._round_down,
+            minimum_quantity=self._minimum_quantity,
+            now=self._clock.now,
+            alert=self._alert,
+        )
+        await self._manual_exits.load()
+        saved_watchlist = await store.get_kv(_WATCHLIST_KEY)
+        self._manual_watchlist = (
+            [str(item) for item in saved_watchlist] if isinstance(saved_watchlist, list) else []
+        )
+        self._manual_risk = ManualRiskRecorder(
+            record=store.record_manual_risk_event,
+            levels=self._manual_exits.working,
+            account=self._account_reading,
+            mark=self._observed_mark,
+        )
+        ledger.on_manual_change = self._manual_holding_changed
+        # Restore identities before the stream opens. Otherwise a fill
+        # pushed while the strict open-book read is in flight has nothing
+        # to match and can be lost before per-order recovery begins.
+        await coordinator.recover([])
+        # Only now does the book hold what the last run left, so a notifier
+        # that reads order facts gets it here rather than re-reading the
+        # checkpoint file on its own schedule.
+        observe_orders = getattr(notifier, "observe_orders", None)
+        if callable(observe_orders):
+            observe_orders(coordinator.orders)
+        # Opened before recovery reads the venue, so an order that fills
+        # while the run is still starting is heard rather than waited for.
+        # The teardown is promised before the socket exists, for the reason
+        # the venue session's is.
+        market = market_stream_binding(
+            venue, sorted({*instruments, *(trade.pair for trade in ledger.positions())})
+        )
+        self._market_binding = market
+        if market is not None:
+            quotes = StreamedPrices(
+                market, prices, clean_symbol=venue.clean_symbol, on_price=self._prices_moved
+            )
+            stack.push_async_callback(_bounded, quotes.close, "the venue price stream")
+            try:
+                await quotes.open()
+            except Exception:
+                # As with fills: an accelerator that would not start leaves
+                # the run correct and asking the venue for every price --
+                # which the poll timer does only while no stream is held.
+                logger.exception("could not open this venue's price stream; prices are fetched")
+            else:
+                self._streamed_prices = quotes
+
+        binding = order_stream_binding(venue)
+        self._order_binding = binding
+        if binding is not None and self._order_stream_epoch() is None:
+            logger.warning(
+                "this venue's order stream does not publish how many sockets it has "
+                "opened, so a reconnection cannot be told from a quiet socket; the "
+                "account is audited on its interval alone and a dropped socket's gap "
+                "waits for it"
+            )
+        if binding is not None:
+            fills = StreamedFills(
+                binding,
                 coordinator,
-                safety,
-                context,
-                recorder,
-                monitor,
-                venue=venue,
-                costs=costs,
-                rounds=rounds,
+                before_update=lambda: self._record(
+                    lambda: recorder.update_started(at=self._clock.now())
+                ),
+                after_update=lambda: self._record(
+                    lambda: recorder.update_completed(
+                        at=self._clock.now(), counters=self._counters()
+                    )
+                ),
+                after_projection=self._after_order_change,
+                on_foreign_update=self._request_order_audit,
+                on_reconnect=self._stream_reconnected,
+                enqueue=self._enqueue_order_update,
             )
-            await self._record(lambda: recorder.stopping(at=self._clock.now()))
+            stack.push_async_callback(_bounded, fills.close, "the venue order stream")
+            try:
+                await fills.open()
+            except Exception:
+                # An accelerator that would not start. The run is correct
+                # without it and slower, and saying so is better than
+                # refusing to trade over a socket.
+                logger.exception("could not open this venue's order stream; fills are polled for")
+
+        self._leverage_admission = LeverageAdmission(
+            venue,
+            self._composition.config.account.max_leverage,
+            self._composition.strategies,
+            instrument_symbols,
+            fixed_leverage=_fixed_leverage(self._composition.declarations),
+        )
+        await self._leverage_admission.restore(store)
+        async with _venue_phase("setting the account's margin and leverage"):
+            await self._bind_margin(venue)
+
+        # Only an already acknowledged subscription can be covered by
+        # these reads. An ACK arriving during recovery needs a later audit.
+        recovery_stream_epoch = self._order_stream_epoch() if self._stream_connected() else None
+        async with _venue_phase("reading the orders already resting"):
+            await self._recover(
+                coordinator, venue, store=store, ledger=ledger, checkpoint_restored=True
+            )
+            if self._composition.gate.orders_enabled:
+                async with self._account_submission.hold():
+                    self._submitted += await admission.recover(venue)
+                self._decrease_admission_ready = True
+                for symbol in instruments:
+                    await self._resume_decreases(admission, symbol)
+        # Offered to a reader only now. A coordinator that exists but has
+        # not read back what the last run left resting answers "no orders",
+        # and an empty answer is indistinguishable from a true one -- an
+        # operator watching a restart would see the orders they are
+        # restarting *for* disappear and come back.
+        self._coordinator = coordinator
+        # Said before the first decision: the ledger has just been taken
+        # back from disk and the venue has just been read, and this is the
+        # one moment where the two can be compared before anything acts.
+        async with _venue_phase("reading the positions already open"):
+            observed = await venue.get_positions()
+        await self._bind_external_order_symbols([position.symbol for position in observed])
+        await self._collect_external_manual(
+            coordinator, ledger, observed, tuple(self._listed_external_orders.values())
+        )
+        await self._reconcile_positions(coordinator, ledger, observed)
+        self._report_undeclared_owners(coordinator, ledger, startup=True)
+        # The full reconciliation just done is what the stream's socket is
+        # measured against from here on, and what a run without a stream
+        # answers "may I add exposure" from until its first audit.
+        self._account_audited_stream_epoch = (
+            recovery_stream_epoch
+            if self._stream_connected() and self._order_stream_epoch() == recovery_stream_epoch
+            else None
+        )
+        self._account_audited_at = time.monotonic()
+        self._orders_audited_at = self._account_audited_at
+        self._audit_ok = True
+        await self._converge_manual_exits()
+        costs = LiveCostLedger(
+            store,
+            venue,
+            symbols=sorted(
+                {
+                    *instruments,
+                    *self._external_manual_instruments,
+                    *(trade.pair for trade in ledger.manual_positions()),
+                }
+            ),
+            funding=self._composition.declarations.margin_supported,
+        )
+        self._cost_ledger = costs
+        stack.push_async_callback(_bounded, costs.close, "the live cost ledger")
+        await costs.start()
+
+        context = LiveContext(
+            now=self._clock.now(),
+            market=_market_view(self._composition, prices),
+            order_book=LiveOrderBook(coordinator),
+            orders_enabled=self._composition.gate.orders_enabled,
+            store=store,
+            ledger=ledger,
+        )
+        self._live_context = context
+        await self._sync_held_prices(context)
+        portfolio_prices = getattr(notifier, "observe_portfolio_prices", None)
+        if callable(portfolio_prices):
+            portfolio_prices(context.market.get_current_price)
+        for strategy in self._composition.strategies:
+            stack.push_async_callback(_bounded, strategy.stop, f"strategy {strategy.strategy_id}")
+            await strategy.start(context)
+
+        if self._control_store is not None:
+            self._operator_control = OperatorControl(
+                self._control_store,
+                self._composition.strategies,
+                coordinator,
+                self._route,
+                self._breaches_limits,
+                safety,
+                admission,
+                increase_admission=self._increase_admission,
+                refuse_increase=self._increase_refusal,
+                entry_block=self._operator_entry_block,
+                manual_instruments=ManualInstruments(
+                    refusal=self._manual_instrument_refusal,
+                    prepare=self._prepare_manual_instrument,
+                    leverage=self._manual_leverage,
+                    attach=self._attach_manual_exits,
+                ),
+                handlers={
+                    "import_capital_baseline": self._import_capital,
+                    "resolve_leverage": self._resolve_leverage,
+                    "manual_cash_flow_add": self._manual_cash_flow_add,
+                    "manual_cash_flow_edit": self._manual_cash_flow_edit,
+                    "manual_cash_flow_delete": self._manual_cash_flow_delete,
+                    "adopt_residual": self._adopt_residual,
+                    "release_manual": self._release_manual,
+                    "restate_split": self._restate_split,
+                    "manual_exit_set": self._manual_exit_set,
+                    "manual_exit_remove": self._manual_exit_remove,
+                    "manual_venue_exit_cancel": self._manual_venue_exit_cancel,
+                    "manual_venue_order_cancel": self._manual_venue_order_cancel,
+                    "manual_watch": self._manual_watch,
+                    "block_entries": self._block_entries,
+                    "lift_entry_block": self._lift_entry_block,
+                    "resume_portfolio": self._resume_portfolio_command,
+                    "safety_halt": self._safety_halt_command,
+                    "safety_rearm": self._safety_rearm_command,
+                },
+            )
+            # Unwound before the coordinator and the stores it writes to are:
+            # a command arriving after that is refused, not sent into them.
+            stack.callback(setattr, self, "_operator_control", None)
+        self._install_signal_handlers(stack)
+        await announce(
+            notifier,
+            "info",
+            f"live run started on {venue.name} with orders {self._composition.gate.mode}",
+        )
+        for strategy in self._composition.strategies:
+            summary = getattr(strategy, "placement_summary", None)
+            if callable(summary):
+                logger.info(
+                    "strategy %s placement: %s",
+                    strategy.strategy_id,
+                    ", ".join(f"{key}={value}" for key, value in summary().items()),
+                )
+        stack.push_async_callback(_bounded, lambda: drain(notifier), "the notifier")
+        if on_ready is not None:
+            on_ready()
+        await self._record(lambda: recorder.running(at=self._clock.now()))
+        monitor = RuntimeMonitorRecorder(store)
+        self._monitor = monitor
+        await self._serve(
+            coordinator,
+            safety,
+            context,
+            recorder,
+            monitor,
+            venue=venue,
+            costs=costs,
+            rounds=rounds,
+        )
+        await self._record(lambda: recorder.stopping(at=self._clock.now()))
 
         return LiveRunSummary(
             tasks=int(self._scheduler.stats()["ran"]),
@@ -2291,9 +2286,6 @@ class LiveApplication:
                 self._unowned_conditionals.pop(key, None)
                 self._observed_external_conditionals.pop(key, None)
         self._sync_external_exits()
-
-    def _held_by_unowned_conditional(self, symbol: str) -> bool:
-        return any(key[0] == symbol for key in self._unowned_conditionals)
 
     def _conditional_hold_reason(self, symbol, intent=None, context=None) -> str | None:
         orders = [order for key, order in self._unowned_conditionals.items() if key[0] == symbol]

@@ -775,36 +775,6 @@ class LivePositionLedger:
             residual=self.external_residual(pair, observed),
         )
 
-    def report_disagreements(
-        self,
-        observed: Iterable[ExchangePosition],
-        *,
-        now: datetime | None = None,
-        grace: timedelta = RECENT_FILL_GRACE,
-    ) -> None:
-        """Say so when the sum and the venue have parted company.
-
-        Reported and not corrected. A ledger that silently adopted the venue's
-        number would attribute someone's position to whichever strategy it
-        adjusted, and a ledger that overrode the venue would trade against a
-        book that does not exist. Which of the two is wrong is an operator's
-        call, and this is what puts it in front of them.
-
-        A fill this ledger has just applied is the one case where the two are
-        expected to differ. A venue's position endpoint is a separate read from
-        the fill stream and catches up afterwards, so a gap seconds after a fill
-        is very likely the endpoint lagging rather than an account nobody
-        understands. That is said differently rather than not said: an operator
-        told to check the account every time a position opens stops reading the
-        line that matters.
-        """
-
-        by_pair: Mapping[str, ExchangePosition] = {
-            position.symbol: position for position in observed
-        }
-        for pair in sorted({*by_pair, *(trade.pair for trade in self.positions())}):
-            self.report_disagreement(pair, by_pair.get(pair), now=now, grace=grace)
-
     def report_disagreement(
         self,
         pair: str,

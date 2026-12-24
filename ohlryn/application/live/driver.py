@@ -480,9 +480,6 @@ class LiveStrategyDriver:
         # closed. Zero, and nothing below it happens: the run waits for the
         # close as it always did.
         self._entry_lead = timedelta(seconds=max(float(entry_lead_seconds), 0.0))
-        # True only while `on_lead` runs: the one stretch in which the candle
-        # being written is read as the newest closed one.
-        self._leading = False
         # The close each instrument's lead decision last placed an order for.
         # That candle's close is not decided again for an entry.
         self._lead_placed_through: dict[str, datetime] = {}
@@ -499,9 +496,6 @@ class LiveStrategyDriver:
         # instrument, and how many times it has been.
         self._decision_retry_at: dict[str, datetime] = {}
         self._decision_retries: dict[str, int] = {}
-        # When a refused entry's next attempt is due, per instrument, read off
-        # the order book as the candle is decided.
-        self._refusal_due: dict[str, datetime] = {}
         # A venue's definitive refusal of a protective order, per (instrument,
         # kind): how many in a row, and when it is asked again. The engine
         # holds the level against the price in between.
@@ -531,7 +525,6 @@ class LiveStrategyDriver:
         # No interval chosen yet, which is distinct from every answer the
         # cursor can give -- including its negative ones.
         self._schedule_index = _NO_INTERVAL_YET
-        self._base_parameters: dict[str, Any] = {}
         self._base_parameters_by_strategy: dict[int, dict[str, Any]] = {}
         self._declared_parameter_schedule = (
             None
@@ -1044,7 +1037,6 @@ class LiveStrategyDriver:
             id(strategy): {key: getattr(strategy, key) for key in self._schedule.scheduled_keys}
             for strategy in self._strategies
         }
-        self._base_parameters = self._base_parameters_by_strategy[id(self._strategy)]
 
     def _last_started_interval(self, schedule: ParameterSchedule) -> int | None:
         """The latest interval that has already begun, or ``None`` before the first.
@@ -1299,7 +1291,6 @@ class LiveStrategyDriver:
         """
 
         self._now = context.now
-        self._leading = False
         self._session_closed = False
         # Cleared here and drained below: a ranking strategy chooses between
         # instruments, so its entries cannot be decided while the instruments
@@ -1386,59 +1377,51 @@ class LiveStrategyDriver:
             return ()
         self._now = context.now
         self._lead_window_asked = self._clock.forming_close(self._now)
-        self._leading = True
-        try:
-            view = self._view
-            if view is None:  # pragma: no cover - start binds it
-                raise LiveConfigError("the live driver was asked before it was started")
-            self._candidates = []
-            self._apply_schedule()
-            await self._refresh_due()
-            if self._ranks:
-                for symbol in self._instrument_ids:
-                    self._strategy = self._strategy_by_instrument[symbol]
-                    try:
-                        await self._prepare_analysis(symbol)
-                    except SpecValidationError:
-                        raise
-                    except Exception:
-                        logger.exception(
-                            "strategy %s universe analysis incomplete", self.strategy_id
-                        )
-                        return ()
-            await self._mark_open_positions(context)
-            commands: list[OrderCommand] = []
+        view = self._view
+        if view is None:  # pragma: no cover - start binds it
+            raise LiveConfigError("the live driver was asked before it was started")
+        self._candidates = []
+        self._apply_schedule()
+        await self._refresh_due()
+        if self._ranks:
             for symbol in self._instrument_ids:
-                held = context.ledger.position(symbol, self.strategy_id)
-                if held is not None and not self._ranks:
-                    continue
                 self._strategy = self._strategy_by_instrument[symbol]
                 try:
-                    await self._receive(symbol)
-                    self._executor.observe(symbol, held)
-                    commands.extend(await self._candle_decision(context, symbol, view))
+                    await self._prepare_analysis(symbol)
                 except SpecValidationError:
                     raise
                 except Exception:
-                    logger.exception(
-                        "strategy %s could not decide %s early; the close decides it",
-                        self.strategy_id,
-                        symbol,
-                    )
-            if self._candidates:
-                commands.extend(await self._rank_and_enter(context))
-            placed = {
-                command.intent.symbol for command in commands if isinstance(command, SubmitOrder)
-            }
-            for symbol in placed:
-                self._lead_placed_through[symbol] = self._lead_window_asked
-                # The close does not decide this candle again for an entry:
-                # what it asked for has been placed, and a second look would
-                # be a second position on one signal.
-                self._decided_through[symbol] = self._clock.opening(self._lead_window_asked)
-            return tuple(commands)
-        finally:
-            self._leading = False
+                    logger.exception("strategy %s universe analysis incomplete", self.strategy_id)
+                    return ()
+        await self._mark_open_positions(context)
+        commands: list[OrderCommand] = []
+        for symbol in self._instrument_ids:
+            held = context.ledger.position(symbol, self.strategy_id)
+            if held is not None and not self._ranks:
+                continue
+            self._strategy = self._strategy_by_instrument[symbol]
+            try:
+                await self._receive(symbol)
+                self._executor.observe(symbol, held)
+                commands.extend(await self._candle_decision(context, symbol, view))
+            except SpecValidationError:
+                raise
+            except Exception:
+                logger.exception(
+                    "strategy %s could not decide %s early; the close decides it",
+                    self.strategy_id,
+                    symbol,
+                )
+        if self._candidates:
+            commands.extend(await self._rank_and_enter(context))
+        placed = {command.intent.symbol for command in commands if isinstance(command, SubmitOrder)}
+        for symbol in placed:
+            self._lead_placed_through[symbol] = self._lead_window_asked
+            # The close does not decide this candle again for an entry:
+            # what it asked for has been placed, and a second look would
+            # be a second position on one signal.
+            self._decided_through[symbol] = self._clock.opening(self._lead_window_asked)
+        return tuple(commands)
 
     async def watch_prices(self, context: LiveContext) -> Sequence[OrderCommand]:
         """Hold every registered level against the price the stream just pushed.
@@ -1520,7 +1503,6 @@ class LiveStrategyDriver:
         if strategy is None:
             return ()
         self._now = context.now
-        self._leading = False
         self._strategy = strategy
         commands: list[OrderCommand] = []
         for closed in context.ledger.take_closed(symbol, self.strategy_id):
@@ -1953,7 +1935,6 @@ class LiveStrategyDriver:
         ):
             return ()
         self._now = context.now
-        self._leading = False
         self._strategy = strategy
         self._executor.observe(symbol, held)
         if not is_order_eligible(self._calendar, self._now) and (

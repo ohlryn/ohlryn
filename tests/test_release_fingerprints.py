@@ -313,16 +313,12 @@ def test_the_documents_schedule_is_attested_instead_of_a_class_default(tmp_path:
 #: 2026-10-16: get_capital contract source changes source/semantic identity only;
 #: base ac1f89c2 probe confirms config/schedule/data/execution components unchanged.
 _GOLDEN = {
-    "semantic_fingerprint": "e1050e04221a9238641832bd0515c4e09adff29f1f45ac0540eb01f5a5791903",
-    "strategy_source_fingerprint": (
-        "33d8338536bdcaac1f16e57347e990e9ff2f4b3ad6bde5ae8f6e77a3fa83206d"
-    ),
-    "strategy_config_fingerprint": (
-        "f9ada28c9792822c0d2066338deff0f4dfa8ec7f5d9e107e5a6242a2e6eed5ff"
-    ),
-    "parameter_schedule_fingerprint": None,
-    "data_fingerprint": "9fee6d7381695b60cdf08e504a9c274e60fc70253e9365d21d0f5638c5725b85",
-    "execution_fingerprint": "a99764dc7b8710acf0de7a4cd2688effdce69c9bff2ea0279775bbc64a72ed54",
+    "semantic": "e1050e04221a9238641832bd0515c4e09adff29f1f45ac0540eb01f5a5791903",
+    "strategy_source": "33d8338536bdcaac1f16e57347e990e9ff2f4b3ad6bde5ae8f6e77a3fa83206d",
+    "strategy_config": "f9ada28c9792822c0d2066338deff0f4dfa8ec7f5d9e107e5a6242a2e6eed5ff",
+    "parameter_schedule": None,
+    "data": "9fee6d7381695b60cdf08e504a9c274e60fc70253e9365d21d0f5638c5725b85",
+    "execution": "a99764dc7b8710acf0de7a4cd2688effdce69c9bff2ea0279775bbc64a72ed54",
 }
 
 
@@ -337,4 +333,6 @@ def test_the_hashing_rules_are_pinned_rather_than_merely_implemented(
     that every lock in existence has to be regenerated.
     """
 
-    assert _resolve(tmp_path).as_lock_fields() == _GOLDEN
+    fingerprints = _resolve(tmp_path)
+
+    assert {name: getattr(fingerprints, name) for name in _GOLDEN} == _GOLDEN

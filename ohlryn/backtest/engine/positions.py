@@ -1536,17 +1536,6 @@ class EnsemblePositionManager(PositionManager):
             )
         return None
 
-    def get_used_margin(self) -> float:
-        """Stake committed across every strategy."""
-        if self._fx_conversion is not None:
-            return float(sum(position.margin for position in self._ledger._open_positions()))
-        used_margin = 0.0
-        for trade in self.current_trades.values():
-            if trade is not None and trade.is_open:
-                if not self._cash_spot(trade.pair):
-                    used_margin += trade.current_stake_amount * self._account_rate(trade.pair)
-        return used_margin
-
     def _get_strategy_used_margin(self, strategy_id: str) -> float:
         """Stake committed by one strategy."""
         if self._fx_conversion is not None:

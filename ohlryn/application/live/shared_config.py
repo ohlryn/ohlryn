@@ -198,11 +198,6 @@ class SharedStrategyConfig:
     #: nor a connector and is outside the live release fingerprint.
     historical_data_exchange: str | None = None
 
-    def params_for(self, instrument_id: str) -> dict[str, Any]:
-        """Base parameters overlaid by this instrument's declared overrides."""
-
-        return {**self.params, **self.pair_params.get(instrument_id, {})}
-
 
 #: What one strategy entry in a bot document may state. Everything a backtest
 #: reads of a strategy plus everything a live run reads, because they are the

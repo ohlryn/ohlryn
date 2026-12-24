@@ -491,12 +491,6 @@ class _PackedBacktestCheckpoint(BacktestCheckpoint):
         return checkpoint
 
     @classmethod
-    def _from_bytes(cls, contents):
-        import io
-
-        return cls._from_stream(io.BytesIO(contents))
-
-    @classmethod
     def _from_stream(cls, stream):
         from ohlryn.backtest.engine.checkpoint_storage import FileSnapshot, read_document
 
