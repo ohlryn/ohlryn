@@ -1,3 +1,4 @@
+import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -752,31 +753,15 @@ async def test_editing_a_missing_manual_cash_flow_window_is_refused(tmp_path):
         await delete_manual_window(tmp_path, 404)
 
 
-def test_projection_cost_does_not_grow_with_the_square_of_the_series():
-    """A long series must not re-merge its coverage windows once per point.
-
-    Every reading of the account carries the window it was observed over, so a
-    run recording once a minute has as many windows as points. Asking "is this
-    point covered?" per point re-sorted and re-walked all of them: 3,300 points
-    took seven seconds, and the cost quadruples each time the series doubles.
-    Twenty thousand points is minutes that way and milliseconds this way, so the
-    bound below separates the two without being sensitive to a slow machine.
-    """
-
-    import time
-
-    from ohlryn.application.live.capital import project_capital
-
-    count = 20_000
-    start = NOW
-    records = [
+def _capital_readings(count: int) -> list[dict]:
+    return [
         {
-            "captured_at": (at := start + timedelta(minutes=index)).isoformat(),
+            "captured_at": (at := NOW + timedelta(minutes=index)).isoformat(),
             "account": {"total_equity": 100 + index},
             "cashflows": {
                 "availability": "available",
                 "value": {
-                    "observed_from": start.isoformat(),
+                    "observed_from": NOW.isoformat(),
                     "observed_to": at.isoformat(),
                     "flows": [],
                 },
@@ -784,17 +769,41 @@ def test_projection_cost_does_not_grow_with_the_square_of_the_series():
         }
         for index in range(count)
     ]
-    bases = {"account": {"effective_at": start.isoformat(), "amount": 100, "currency": "USDT"}}
 
-    began = time.perf_counter()
-    value = project_capital(records, bases)
-    elapsed = time.perf_counter() - began
 
-    account = value["account"]
-    assert len(account["equity_history"]) == count
-    assert account["equity_history"][-1]["adjusted_equity"] == 100 + count - 1
+def _project_counting_lines(count: int) -> tuple[dict, int]:
+    from ohlryn.application.live import capital
+
+    records = _capital_readings(count)
+    bases = {"account": {"effective_at": NOW.isoformat(), "amount": 100, "currency": "USDT"}}
+    lines = 0
+
+    def count_line(_frame, event, _argument):
+        nonlocal lines
+        lines += event == "line"
+        return count_line
+
+    def enter(frame, _event, _argument):
+        return count_line if frame.f_code.co_filename == capital.__file__ else None
+
+    previous = sys.gettrace()
+    sys.settrace(enter)
+    try:
+        projection = capital.project_capital(records, bases)
+    finally:
+        sys.settrace(previous)
+    return projection, lines
+
+
+def test_projecting_ten_times_the_readings_takes_about_ten_times_the_work():
+    _, short = _project_counting_lines(100)
+    projection, long = _project_counting_lines(1000)
+
+    account = projection["account"]
+    assert len(account["equity_history"]) == 1000
+    assert account["equity_history"][-1]["adjusted_equity"] == 1099
     assert account["cashflows"]["availability"] == "available"
-    assert elapsed < 5, f"projecting {count} points took {elapsed:.1f}s"
+    assert 0 < long <= short * 11
 
 
 async def test_the_capital_page_is_sent_the_latest_equity_point_with_whole_path_metrics(tmp_path):
