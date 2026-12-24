@@ -1,5 +1,6 @@
 """Exercise the offline query as an operator runs it from a checkout."""
 
+import gzip
 import json
 import subprocess
 import sys
@@ -116,3 +117,85 @@ def test_offline_query_groups_http_and_deduplicates_one_trade_across_rotation(tm
             "audit-span",
             "reconcile",
         }
+
+
+def _write(path, rows, *, compress=False):
+    content = "".join(json.dumps(row) + "\n" for row in rows).encode()
+    path.write_bytes(gzip.compress(content) if compress else content)
+
+
+def _ids(result):
+    return [json.loads(line)["span_id"] for line in result.stdout.splitlines()]
+
+
+def _one_order():
+    order = {"ohlryn.order.key": "entry"}
+    position = {"ohlryn.position.key": "held"}
+    return [
+        _row("decision", "plan", "order.planned", **order),
+        _row("decision", "retry", "exchange.retry", offset=1, parent="call"),
+        _row("decision", "call", "order.connector", offset=2, **order),
+        _row("event", "projected", "position.fill_projected", offset=3, **order, **position),
+        _row("later", "protect", "position.protection", offset=4, **position),
+        _row("noise", "unrelated", "exchange.request", offset=5),
+    ]
+
+
+def test_one_order_reads_the_same_from_plain_compressed_and_mixed_files(tmp_path):
+    rows = _one_order()
+    layouts = {
+        "plain": [("trace.jsonl", rows, False)],
+        "legacy": [("trace.jsonl.2026-12-18", rows[:3], False), ("trace.jsonl", rows[3:], False)],
+        "compressed": [("trace.jsonl.2026-12-18.0001.gz", rows, True)],
+        "mixed": [
+            ("trace.jsonl.2026-12-18", rows[:1], False),
+            ("trace.jsonl.2026-12-18.0001.gz", rows[1:3], True),
+            ("trace.jsonl.2026-12-19.0001", rows[3:4], False),
+            ("trace.jsonl", rows[4:], False),
+        ],
+    }
+    for name, files in layouts.items():
+        directory = tmp_path / name
+        directory.mkdir()
+        for file, content, compress in files:
+            _write(directory / file, content, compress=compress)
+        result = _query(directory, "--order-key", "entry")
+        assert _ids(result) == ["plan", "retry", "call", "projected", "protect"], name
+        assert result.stderr == ""
+
+
+def test_an_interrupted_archive_is_read_once_and_damage_is_reported(tmp_path):
+    rows = _one_order()
+    _write(tmp_path / "trace.jsonl.2026-12-18.0001", rows[:2])
+    _write(tmp_path / "trace.jsonl.2026-12-18.0001.gz", rows[:2], compress=True)
+    _write(tmp_path / "trace.jsonl", [rows[1], rows[5]])
+    damaged = tmp_path / "trace.jsonl.2026-12-19.0001.gz"
+    _write(damaged, rows[2:4], compress=True)
+    damaged.write_bytes(damaged.read_bytes()[:-8])
+
+    result = _query(tmp_path)
+
+    assert sorted(_ids(result)) == sorted(row["span_id"] for row in rows if row != rows[4])
+    assert "Ignored 1 duplicate" in result.stderr
+    assert f"{damaged.name} is damaged" in result.stderr
+
+
+def test_rollups_stay_out_of_spans_and_http_statistics(tmp_path):
+    rollup = {
+        "kind": "rollup",
+        "version": 1,
+        "run_id": "run",
+        "minute_utc": "2026-12-19T00:00Z",
+        "work": "price watch",
+        "count": 12,
+        "sum_ns": 40,
+        "max_ns": 9,
+        "max_late_ns": 3,
+    }
+    route = {"http.route": "/api/v1/snapshot", "http.request.method": "GET"}
+    _write(tmp_path / "trace.jsonl", [rollup, _row("a", "http", "http.server.request", **route)])
+
+    assert _ids(_query(tmp_path)) == ["http"]
+    assert json.loads(_query(tmp_path, "--summary").stdout)[0]["requests"] == 1
+    assert json.loads(_query(tmp_path, "--rollups").stdout) == rollup
+    assert _query(tmp_path, "--rollups", "--since", "2026-12-19T00:01:00Z").stdout == ""

@@ -6,6 +6,20 @@ This file records user-facing changes to Ohlryn. It follows
 
 ## [Unreleased]
 
+### Added
+
+- Live runs log one status line a minute in `bot.log` at the level of their
+  worst unresolved problem, log new problems at once, and log each recovery once.
+- `scripts/query_live_trace.py` reads gzip trace files and prints per-minute
+  counts of routine work with `--rollups`.
+
+### Changed
+
+- Live traces combine routine successful work into per-minute rows and count
+  history reads postponed by the request budget on their account audit. Closed
+  trace files rotate at 16 MiB, are compressed, and are kept for 30 days within
+  512 MiB. Dated trace files from earlier versions are no longer removed.
+
 ### Fixed
 
 - Portfolio rebalances close a dropped or flipped futures holding worth less

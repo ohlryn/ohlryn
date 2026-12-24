@@ -11,10 +11,41 @@ replay, timeout, restart recovery를 소유하는 canonical single source of tru
 `IExchange`를 조합하며 connector를 대체하거나 전략이 무엇을 거래할지 결정하지
 않습니다.
 
+## `bot.log`에서 실행 상태 읽기
+
+라이브 러너는 `ohlryn.live.health` 로거로 매분 상태를 한 줄 기록합니다.
+
+```text
+[...] [INFO] [ohlryn.live.health] [...] status | 0 unresolved | scheduler ok | prices ok (3) | account audit ok
+[...] [WARNING] [ohlryn.live.health] [...] stream down | orders
+[...] [ERROR] [ohlryn.live.health] [...] status | 2 unresolved | order refused: demo ETH/USDT:USDT BUY 28s x3 | stream down: orders 48s | scheduler ok | prices ok (3) | account audit ok
+[...] [INFO] [ohlryn.live.health] [...] recovered | stream down | orders | the stream is connected | WARNING for 56s | 1 unresolved
+```
+
+- 새 문제는 해당 레벨로 즉시 기록합니다. 같은 문제는 원인이 바뀌거나 레벨이
+  올라갈 때만 다시 기록하고, 그 밖에는 분당 줄에 지속 시간과 횟수를 적습니다.
+- 분당 줄의 레벨은 해결되지 않은 문제 중 가장 높은 레벨입니다. 시작 중이거나
+  스케줄러·시세·계좌를 확인할 수 없으면 최소 `WARNING`입니다. 그래서 배포 시작
+  확인이 보고하는 경고에 `starting` 줄이 포함될 수 있습니다.
+- 복구는 그 문제가 풀렸다는 근거를 확인했을 때 한 번 기록합니다. 더는 해당하지
+  않게 된 문제는 복구로 적지 않고 `closed`로 기록합니다.
+- 시세는 가격 변화가 아니라 수신 시각으로 판단하며 60초가 지나면 지연입니다.
+  러너가 직접 조회하는 시세는 70초이며, 포지션을 잡기 전에 감시하는 진입 레벨도
+  포함합니다.
+  장이 닫혀 있으면 `prices waiting`입니다.
+- 상태는 실행 중인 프로세스가 이미 메모리에 가진 값만 읽습니다. 거래소 요청을
+  보내지 않으며 이 줄은 텔레그램으로 전달하지 않습니다.
+
 ## 로컬 실행 로그 조회
 
 라이브 러너는 `bot.log`와 주문 원장이 있는 디렉터리에 `trace.jsonl`을 기록합니다.
-백그라운드 기록기는 매일 파일을 회전하고 최대 30개의 회전 파일을 보관합니다.
+백그라운드 기록기는 날짜가 바뀌거나 16 MiB에 이르면 파일을
+`trace.jsonl.YYYY-MM-DD.NNNN`으로 닫습니다. 별도 스레드가 닫힌 파일을 `.gz`로
+압축하고, 압축을 풀어 내용이 같은지 확인한 뒤 원본을 지웁니다. 닫힌 파일은
+기록이 있는 날짜 30일, 합계 512 MiB까지 보관하고 오래된 것부터 지웁니다. 최근
+48시간 안에 닫힌 파일은 한도를 넘어도 보관하고 상태 줄에 알립니다. 순번이 없는
+이전 버전의 날짜 파일은 압축하거나 지우지 않습니다.
+
 저장소에서 Python 표준 라이브러리만으로 런타임 디렉터리 하나 또는 JSONL 파일
 하나를 조회할 수 있습니다.
 
@@ -23,7 +54,10 @@ python3 scripts/query_live_trace.py /path/to/runtime --summary --since 2026-12-1
 python3 scripts/query_live_trace.py /path/to/runtime --route '/api/v1/commands/{request_id}' --error-type 503
 python3 scripts/query_live_trace.py /path/to/runtime --trace-id TRACE_ID
 python3 scripts/query_live_trace.py /path/to/runtime --order-key ORDER_KEY
+python3 scripts/query_live_trace.py /path/to/runtime --rollups
 ```
+
+평문과 gzip 파일을 함께 읽습니다.
 
 집계는 완료한 HTTP 요청을 메서드와 경로 템플릿별로 묶습니다. HTTP 400 이상,
 처리되지 않은 예외, 요청 취소를 오류로 세며 P50과 P95는 오름차순에서 해당
@@ -36,6 +70,12 @@ python3 scripts/query_live_trace.py /path/to/runtime --order-key ORDER_KEY
 접수 기록은 거래소의 응답을, 체결 사건은 주문 코디네이터가 체결을 적용한 사실을
 나타냅니다. 페이퍼 주문은 HTTP 시도 없이 접수되고 체결될 수 있습니다. 명령
 영수증에는 바깥 API의 HTTP 결과와 별도로 장부에 저장된 명령 상태가 기록됩니다.
+
+성공한 가격 감시, 수동 레벨 확인, 정기 점검 가운데 실행과 지연이 각각 1초
+미만이고 하위 구간이나 추가 속성이 없는 작업은 분당 한 줄로 합쳐 횟수, 합계,
+최대 소요 시간, 최대 지연을 남깁니다. 이 줄은 `--rollups`로 조회합니다. 요청
+예산이 부족해 보내기 전에 미룬 이력 조회는 실패한 요청으로 남기지 않고 계좌
+점검 구간에 이유별 건수로 기록합니다. 실패와 실제로 보낸 요청은 각각 기록합니다.
 
 회전, 기록 대기열 포화, 프로세스 중단으로 로그에 빈 구간이 생길 수 있습니다.
 지속되는 주문 상태는 주문 원장에서 확인합니다.

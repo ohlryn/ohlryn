@@ -85,6 +85,12 @@ from ohlryn.application.live.handler import (
     ProtectingHandler,
     SubmitOrder,
 )
+from ohlryn.application.live.health import (
+    SETTLING_GRACE,
+    Observation,
+    PriceHealth,
+    RuntimeHealth,
+)
 from ohlryn.application.live.leverage import LeverageAdmission, LeverageAdmissionError
 from ohlryn.application.live.manual_attribution import placed_by_ohlryn, placed_by_the_venue
 from ohlryn.application.live.manual_exits import AttachedExit, ExitRejection, ManualExits
@@ -107,10 +113,13 @@ from ohlryn.application.live.notify import (
     drain,
 )
 from ohlryn.application.live.observation import (
+    Availability,
     ObservationValue,
+    ProcessStatus,
     RunCounters,
     RuntimeObservationReader,
     RuntimeObservationRecorder,
+    stop_protection_of,
 )
 from ohlryn.application.live.operator_observation import json_value
 from ohlryn.application.live.order_recovery import (
@@ -132,7 +141,12 @@ from ohlryn.application.live.position_ledger import (
     LivePositionLedger,
 )
 from ohlryn.application.live.runtime_logs import configure_runtime_logging
-from ohlryn.application.live.safety import LedgerSafetyRepository, SafetyTransitionError
+from ohlryn.application.live.safety import (
+    UNINITIALIZED_INCIDENT_ID,
+    LedgerSafetyRepository,
+    SafetyStatus,
+    SafetyTransitionError,
+)
 from ohlryn.application.live.schedule import LiveScheduler, Priority, Run
 from ohlryn.application.live.streams import (
     MarkPriceCache,
@@ -141,10 +155,11 @@ from ohlryn.application.live.streams import (
     market_stream_binding,
     order_stream_binding,
 )
-from ohlryn.application.live.trace_logs import record_runtime_trace
+from ohlryn.application.live.trace_logs import TraceLogHealth, record_runtime_trace
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import (
     CONDITIONAL_ORDER_TYPES,
+    AmbiguousOrderSubmission,
     Clock,
     DuplicateOrderError,
     EventSink,
@@ -175,7 +190,7 @@ from ohlryn.live import (
 )
 from ohlryn.live._order_identity import is_compact_grid_order_id
 from ohlryn.live._quantity import quantity_difference, quantity_total
-from ohlryn.live.errors import LiveError
+from ohlryn.live.errors import HistoryBudgetDeferred, HistoryReadDeferred, LiveError
 from ohlryn.live.exchange.declarations import VenueDeclarations
 from ohlryn.live.instruments import LINEAR_PERPETUAL_ID, STOCK_TICKER_ID
 from ohlryn.live.trace import (
@@ -265,6 +280,61 @@ MONITOR_INTERVAL_CEILING = timedelta(minutes=1)
 #: what catches a level whose order was refused, or a pass that failed. In
 #: memory unless an order has to be sent, so it is the old tick's cadence.
 MANUAL_CONVERGE_INTERVAL = timedelta(seconds=5)
+
+
+HEALTH_OBSERVE_SECONDS = 5.0
+
+_ORDER_REFUSED = "order refused"
+_ORDER_UNKNOWN = "order outcome unknown"
+_FILL_UNRECORDED = "fill not recorded"
+_STOP_MISSING = "protective stop missing"
+_PROTECTION_FAILED = "protection after fill failed"
+_POSITION_MISMATCH = "position mismatch"
+_ACCOUNT_FAILED = "account audit failed"
+_ACCOUNT_LATE = "account audit late"
+_BALANCE_UNREAD = "account balance unread"
+_HISTORY_FAILED = "order history failed"
+_HISTORY_STALLED = "order history stalled"
+_ENTRY_HALTED = "entry halted"
+_LATCH_UNREAD = "safety latch unreadable"
+_STRATEGY_FAILED = "strategy failed"
+_TASK_FAILED = "task failed"
+_TASK_OVERDUE = "task overdue"
+_SCHEDULER_STALLED = "scheduler stalled"
+_STREAM_DOWN = "stream down"
+_TRACE_LOG = "trace log"
+_TRANSIENT_HISTORY_DEFERRALS = frozenset({"network_deferred", "priority_yield"})
+
+
+@dataclass(frozen=True, slots=True)
+class _RefusedOrder:
+    strategy_id: str
+    symbol: str | None
+    client_order_id: str
+    increase: bool
+    cancel: bool
+    at: datetime
+
+
+class _HealthObservedSink:
+    def __init__(
+        self,
+        delegate: EventSink,
+        *,
+        observed: Callable[[ExecutionEvent], None],
+        unrecorded: Callable[[ExecutionEvent], None],
+    ) -> None:
+        self._delegate = delegate
+        self._observed = observed
+        self._unrecorded = unrecorded
+
+    async def emit(self, event: ExecutionEvent) -> None:
+        try:
+            await self._delegate.emit(event)
+        except Exception:
+            self._unrecorded(event)
+            raise
+        self._observed(event)
 
 
 class AccountObservation(Enum):
@@ -700,6 +770,16 @@ class LiveApplication:
         # Where state alerts go; bound once the run's notifier is open.
         self._state_notifier: Notifier | None = None
         self._logged_position_evidence: dict[str, tuple[object, ...]] = {}
+        self._health = RuntimeHealth()
+        self._price_health = PriceHealth(self._health)
+        self._refused_orders: dict[str, _RefusedOrder] = {}
+        self._serving_since: datetime | None = None
+        self._account_checked_at: datetime | None = None
+        self._history_idle_audits: dict[str, int] = {}
+        self._history_tracked = 0
+        self._trace_log: TraceLogHealth | None = None
+        self._trace_losses_seen = 0
+        self._trace_written_at_loss = 0
         # What undeclared strategy IDs were last reported as owning, so an
         # audit repeats the alarm only when something new is left behind.
         self._reported_undeclared_owners: frozenset[tuple[str, str, str]] = frozenset()
@@ -863,7 +943,9 @@ class LiveApplication:
 
             async with AsyncExitStack() as stack:
                 runtime = stack.enter_context(RuntimeDirectory(config.runtime.directory).acquired())
-                await stack.enter_async_context(record_runtime_trace(runtime.directory))
+                self._trace_log = await stack.enter_async_context(
+                    record_runtime_trace(runtime.directory)
+                )
                 stack.enter_context(trace_span(TraceStage.LIVE_RUN))
                 # The directory lock above keeps two runs out of one *directory*.
                 # What two runs actually share is the account, and a venue that
@@ -909,6 +991,9 @@ class LiveApplication:
                 # "not observed yet" rather than a refused connection, which is the
                 # difference between a run that is still opening and one that died.
                 await self._attached(stack)
+                stack.push_async_callback(
+                    _cancel_service, asyncio.create_task(self._watch_health())
+                )
                 recorder = RuntimeObservationRecorder()
                 self._recorder = recorder
                 await self._record(
@@ -1063,11 +1148,15 @@ class LiveApplication:
         coordinator = LiveExecutionCoordinator(
             venue,
             repository,
-            LedgerFedSink(
-                ledger,
-                event_sink,
-                self._leverage_by_strategy(),
-                on_projected=self._fill_projected,
+            _HealthObservedSink(
+                LedgerFedSink(
+                    ledger,
+                    event_sink,
+                    self._leverage_by_strategy(),
+                    on_projected=self._fill_projected,
+                ),
+                observed=self._order_event_observed,
+                unrecorded=self._order_event_unrecorded,
             ),
             policy=self._execution_policy(),
             instrument_symbols=instrument_symbols,
@@ -1254,6 +1343,7 @@ class LiveApplication:
         self._account_audited_at = time.monotonic()
         self._orders_audited_at = self._account_audited_at
         self._audit_ok = True
+        self._account_checked()
         await self._converge_manual_exits()
         costs = LiveCostLedger(
             store,
@@ -2557,6 +2647,9 @@ class LiveApplication:
                         expected, venue_position, now=observed_at, symbol=symbol
                     )
             if reconciliation.kind is PositionReconciliationKind.MATCHED:
+                self._health.recover(
+                    _POSITION_MISMATCH, symbol, "the ledger and the venue agree", now=observed_at
+                )
                 self._logged_position_evidence.pop(symbol, None)
                 self._position_mismatch_symbols.discard(symbol)
                 self._explained_residuals.pop(symbol, None)
@@ -2591,6 +2684,14 @@ class LiveApplication:
             self._logged_position_evidence[symbol] = evidence
             if not ledger.report_disagreement(symbol, venue_position, now=observed_at):
                 continue
+            self._health.report(
+                _POSITION_MISMATCH,
+                symbol,
+                now=observed_at,
+                level=logging.ERROR,
+                cause=reconciliation.kind.value,
+                detail=f"ledger {ledger.net(symbol):g}, venue {_signed_position(venue_position):g}",
+            )
             held = ledger.net(symbol)
             reported = held + ledger.external_residual(symbol, venue_position)
             if self._announced_mismatches.get(symbol) == (held, reported):
@@ -2897,7 +2998,6 @@ class LiveApplication:
             observe_account_order,
             sync_external_manual_orders,
         )
-        from ohlryn.live.errors import HistoryReadDeferred
 
         store, venue = self._trade_store, self._composition.venue
         if store is None or not callable(getattr(venue, "get_account_order_history", None)):
@@ -2926,6 +3026,10 @@ class LiveApplication:
         offset = getattr(self, "_external_history_rotation", 0) % max(len(ordered_symbols), 1)
         self._external_history_rotation = offset + 1
         ordered_symbols = ordered_symbols[offset:] + ordered_symbols[:offset]
+        audit = trace_current(TraceStage.SCHEDULED_WORK)
+        if audit is not None:
+            audit["history.symbols_checked"] = len(ordered_symbols)
+        self._history_tracked = len(ordered_symbols)
         for symbol in ordered_symbols:
             manual_before = _signed_amount(ledger.position(symbol, MANUAL_OWNER))
             position = next(
@@ -2951,6 +3055,7 @@ class LiveApplication:
                 if self._external_tracking_errors.get(symbol) != reason:
                     logger.info("%s: external Manual %s; progress retained", symbol, reason)
                 self._external_tracking_errors[symbol] = reason
+                self._history_deferred(symbol, exc)
                 continue
             except Exception:
                 self._external_tracking_symbols.add(symbol)
@@ -2958,7 +3063,10 @@ class LiveApplication:
                 logger.warning(
                     "%s: external Manual history incomplete; cursor retained", symbol, exc_info=True
                 )
+                self._problem(_HISTORY_FAILED, symbol, level=logging.WARNING, already_logged=True)
                 continue
+            self._history_idle_audits.pop(symbol, None)
+            self._recovered(_HISTORY_FAILED, symbol, "its history was collected")
             self._external_tracking_symbols.add(symbol)
             cursor = await store.get_kv("external_manual_cursor:" + symbol) or {}
             if cursor.get("initialized") and not cursor.get("error"):
@@ -2970,9 +3078,51 @@ class LiveApplication:
                     (symbol, row["order_family"], row["venue_order_id"])
                 ] = row
             await self._observe_manual_share_reversal(symbol, manual_before, ledger)
+        self._observe_history_progress(symbols)
         # The durable store keeps history; the observation cache serves the
         # bounded current API page rather than growing for the run's lifetime.
         self._retain_account_orders()
+
+    def _history_deferred(self, symbol: str, deferral: HistoryReadDeferred) -> None:
+        if deferral.pages_saved:
+            self._history_idle_audits.pop(symbol, None)
+        else:
+            self._history_idle_audits[symbol] = self._history_idle_audits.get(symbol, 0) + 1
+        reason = str(deferral)
+        if (
+            not isinstance(deferral, HistoryBudgetDeferred)
+            and reason not in _TRANSIENT_HISTORY_DEFERRALS
+        ):
+            self._problem(_HISTORY_FAILED, symbol, level=logging.WARNING, cause=reason)
+
+    def _observe_history_progress(self, tracked: set[str]) -> None:
+        now = self._clock.now()
+        self._history_idle_audits = {
+            symbol: audits
+            for symbol, audits in self._history_idle_audits.items()
+            if symbol in tracked
+        }
+        for problem in self._health.problems(_HISTORY_FAILED):
+            if problem.subject not in tracked:
+                self._health.withdraw(
+                    _HISTORY_FAILED, problem.subject, "it is no longer tracked", now=now
+                )
+        stalled = sorted(
+            symbol for symbol, audits in self._history_idle_audits.items() if audits > len(tracked)
+        )
+        if stalled:
+            self._health.hold(
+                _HISTORY_STALLED,
+                "account",
+                now=now,
+                level=logging.WARNING,
+                detail=f"{len(stalled)} of {len(tracked)} instruments moved nowhere in a full "
+                f"rotation, {stalled[0]} among them",
+            )
+        else:
+            self._health.recover(
+                _HISTORY_STALLED, "account", "every instrument is progressing", now=now
+            )
 
     # ---- the schedule ----------------------------------------------------
 
@@ -3001,6 +3151,8 @@ class LiveApplication:
         self._costs = costs
         scheduler = self._scheduler
         scheduler.on_failure(self._task_failed)
+        scheduler.on_success(self._task_succeeded)
+        self._serving_since = self._clock.now()
         try:
             # Once, before anything decides: a latch left closed by the last
             # run, or by an operator while this one was down, still has entry
@@ -3024,6 +3176,409 @@ class LiveApplication:
 
     def _task_failed(self, error: BaseException, label: str) -> None:
         logger.error("live task %s failed", label, exc_info=error)
+        self._problem(_TASK_FAILED, label, cause=type(error).__name__, already_logged=True)
+
+    def _task_succeeded(self, label: str) -> None:
+        self._recovered(_TASK_FAILED, label, "it ran again without failing")
+        self._recovered(_TASK_OVERDUE, label, "it ran")
+
+    def _problem(
+        self,
+        kind: str,
+        subject: str,
+        *,
+        level: int = logging.ERROR,
+        cause: str = "",
+        detail: str = "",
+        already_logged: bool = False,
+    ) -> None:
+        self._health.report(
+            kind,
+            subject,
+            now=self._clock.now(),
+            level=level,
+            cause=cause,
+            detail=detail,
+            already_logged=already_logged,
+        )
+
+    def _recovered(self, kind: str, subject: str, evidence: str) -> None:
+        self._health.recover(kind, subject, evidence, now=self._clock.now())
+
+    async def _watch_health(self) -> None:
+        while not self._stopping.is_set():
+            now = self._clock.now()
+            try:
+                self._observe_health(now)
+            except Exception as failure:
+                self._problem(
+                    "status unreadable",
+                    "this run",
+                    level=logging.WARNING,
+                    cause=type(failure).__name__,
+                )
+                self._health.summarize(now, (Observation("health unknown", confirmed=False),))
+            else:
+                self._recovered("status unreadable", "this run", "read again")
+            until_next_minute = 60 - now.second - now.microsecond / 1_000_000
+            with suppress(TimeoutError):
+                async with asyncio.timeout(min(HEALTH_OBSERVE_SECONDS, until_next_minute)):
+                    await self._stopping.wait()
+
+    def _observe_health(self, now: datetime) -> None:
+        self._observe_trace_log(now)
+        if self._serving_since is None:
+            self._health.summarize(now, (Observation("starting", confirmed=False),))
+            return
+        observations = [
+            self._observe_scheduler(now),
+            self._observe_prices(now),
+            self._observe_account_audit(now),
+        ]
+        self._observe_streams(now)
+        self._observe_orders(now)
+        deferred = sum(
+            reason.startswith("history_deferred:")
+            for reason in self._external_tracking_errors.values()
+        )
+        if deferred:
+            observations.append(
+                Observation(f"order history waiting ({deferred}/{self._history_tracked})")
+            )
+        self._health.summarize(now, observations)
+
+    def _observe_scheduler(self, now: datetime) -> Observation:
+        reading = self._observations.process(captured_at=now)
+        process = reading.value
+        if process is None or process.status not in {ProcessStatus.RUNNING, ProcessStatus.UPDATING}:
+            return Observation("scheduler not running", confirmed=False)
+        serving_since = self._serving_since or now
+        allowed = process.heartbeat_interval_seconds * 3
+        if process.last_heartbeat_at is None and (now - serving_since).total_seconds() <= allowed:
+            return Observation("scheduler unconfirmed", confirmed=False)
+        if reading.availability is Availability.AVAILABLE:
+            self._health.recover(_SCHEDULER_STALLED, "heartbeat", "it beat again", now=now)
+            return Observation("scheduler ok")
+        last = process.last_heartbeat_at
+        running = self._scheduler.running
+        self._health.hold(
+            _SCHEDULER_STALLED,
+            "heartbeat",
+            now=now,
+            level=logging.WARNING,
+            detail=f"last {'none' if last is None else f'{last:%H:%M:%S} UTC'}"
+            + ("" if running is None else f", running {running}"),
+        )
+        return Observation("scheduler stalled", confirmed=False)
+
+    def _observe_prices(self, now: datetime) -> Observation:
+        prices, ledger = self._mark_prices, self._ledger
+        if prices is None or ledger is None:
+            return Observation("prices unconfirmed", confirmed=False)
+        quotes, venue = self._streamed_prices, self._composition.venue
+        pushes_marks = not self._splits_shares()
+        required: set[str] = set()
+        waiting: set[str] = set()
+        polled: set[str] = set()
+
+        def streamed(symbol: str) -> bool:
+            return quotes is not None and quotes.covers(symbol)
+
+        for strategy in self._composition.strategies:
+            watches_at = getattr(strategy, "watches_prices_at", None)
+            open_now = not callable(watches_at) or bool(watches_at(now))
+            polls = callable(getattr(strategy, "watch_prices", None))
+            watched = {trade.pair for trade in ledger.positions_of(strategy.strategy_id)}
+            watched.update(getattr(strategy, "entry_watched_instrument_ids", ()))
+            for symbol in watched:
+                if polls and open_now:
+                    polled.add(symbol)
+                if streamed(symbol) and pushes_marks:
+                    required.add(symbol)
+                elif polls:
+                    (required if open_now else waiting).add(symbol)
+            for symbol in getattr(
+                strategy, "price_instrument_ids", getattr(strategy, "instrument_ids", ())
+            ):
+                if streamed(symbol) and pushes_marks:
+                    required.add(symbol)
+                elif polls and open_now and prices.failing(venue.clean_symbol(symbol)):
+                    required.add(symbol)
+                elif not open_now:
+                    waiting.add(symbol)
+        required.update(
+            trade.pair
+            for trade in ledger.manual_positions()
+            if pushes_marks and streamed(trade.pair)
+        )
+        return self._price_health.observe(
+            {symbol: prices.received_at(venue.clean_symbol(symbol), now) for symbol in required},
+            waiting - required,
+            now,
+            polled=polled,
+        )
+
+    def _account_checked(self) -> None:
+        self._account_checked_at = self._clock.now()
+        for kind in (_ACCOUNT_FAILED, _ACCOUNT_LATE):
+            self._recovered(kind, "account", "the account was read and compared")
+
+    def _observe_account_audit(self, now: datetime) -> Observation:
+        allowed = (
+            2 * timedelta(seconds=self._composition.config.runtime.account_audit_interval_seconds)
+            + _RATE_LIMIT_OBSERVATION_STAND_DOWN_DELTA
+        )
+        checked = self._account_checked_at
+        since = checked or self._serving_since or now
+        if now - since > allowed:
+            last = "none since start" if checked is None else f"{checked:%H:%M:%S} UTC"
+            self._health.hold(
+                _ACCOUNT_LATE,
+                "account",
+                now=now,
+                level=logging.WARNING,
+                detail=f"last completed {last}",
+            )
+            return Observation("account audit late", confirmed=False)
+        if self._health.is_open(_ACCOUNT_FAILED, "account"):
+            return Observation("account audit failing", confirmed=False)
+        if checked is None:
+            return Observation("account audit unconfirmed", confirmed=False)
+        if self._account_observation_stand_down_until is not None:
+            return Observation("account audit rate limited", confirmed=False)
+        return Observation("account audit ok")
+
+    def _observe_streams(self, now: datetime) -> None:
+        quotes = self._streamed_prices
+        needed = {
+            "orders": self._order_binding,
+            "prices": self._market_binding
+            if quotes is not None and quotes.expected_streams
+            else None,
+        }
+        for name, binding in needed.items():
+            connected = getattr(getattr(binding, "manager", None), "connected", None)
+            if connected is True:
+                self._health.recover(_STREAM_DOWN, name, "the stream is connected", now=now)
+            elif connected is False:
+                self._health.hold(
+                    _STREAM_DOWN, name, now=now, level=logging.WARNING, grace=SETTLING_GRACE
+                )
+
+    def _observe_orders(self, now: datetime) -> None:
+        coordinator, ledger = self._coordinator, self._ledger
+        if coordinator is None or ledger is None:
+            return
+        orders = coordinator.orders()
+        by_id = {order.client_order_id: order for order in orders}
+        for problem in self._health.problems(_ORDER_UNKNOWN):
+            order = by_id.get(problem.subject)
+            if order is None or order.status.is_terminal:
+                self._health.recover(
+                    _ORDER_UNKNOWN, problem.subject, "the order reached its end", now=now
+                )
+            elif (
+                order.last_venue_observed_at is not None
+                and order.last_venue_observed_at > problem.latest
+            ):
+                self._health.recover(
+                    _ORDER_UNKNOWN, problem.subject, "the venue reported the order", now=now
+                )
+        for order in orders:
+            if order.status is ExecutionStatus.SUBMITTING and order.order_id is None:
+                self._health.hold(
+                    _ORDER_UNKNOWN,
+                    order.client_order_id,
+                    now=now,
+                    level=logging.ERROR,
+                    detail=_order_reference(order.symbol, order.client_order_id),
+                    grace=SWEEP_INTERVAL,
+                )
+        self._observe_refused_orders(by_id, ledger, now)
+        self._observe_stops(orders, ledger, now)
+
+    def _observe_refused_orders(
+        self,
+        orders: Mapping[str, ExecutionOrderSnapshot],
+        ledger: LivePositionLedger,
+        now: datetime,
+    ) -> None:
+        for subject, refused in tuple(self._refused_orders.items()):
+            order = orders.get(refused.client_order_id)
+            if refused.cancel:
+                settled = "the order reached its end"
+                resolved = order is None or order.status.is_terminal
+            else:
+                settled = "the position is closed"
+                resolved = (
+                    not refused.increase
+                    and refused.symbol is not None
+                    and ledger.position(refused.symbol, refused.strategy_id) is None
+                )
+            if resolved:
+                del self._refused_orders[subject]
+                self._health.recover(_ORDER_REFUSED, subject, settled, now=now)
+
+    def _observe_stops(
+        self,
+        orders: tuple[ExecutionOrderSnapshot, ...],
+        ledger: LivePositionLedger,
+        now: datetime,
+    ) -> None:
+        missing: set[str] = set()
+        held: set[str] = set()
+        for trade in ledger.positions():
+            subject = f"{trade.strategy_id} {trade.pair}"
+            held.add(subject)
+            unprotected = self._unprotected_quantity(trade, orders)
+            if unprotected <= NET_TOLERANCE:
+                continue
+            missing.add(subject)
+            refused = trade.get_custom_data("live_venue_protection_shortfall:vsl") is not None
+            self._health.hold(
+                _STOP_MISSING,
+                subject,
+                now=now,
+                level=logging.ERROR,
+                detail=f"{unprotected:g} of {trade.current_amount:g} unprotected",
+                grace=timedelta(0) if refused else SETTLING_GRACE,
+            )
+        for kind in (_STOP_MISSING, _PROTECTION_FAILED):
+            for problem in self._health.problems(kind):
+                if problem.subject not in held:
+                    self._health.recover(kind, problem.subject, "the position is closed", now=now)
+        self._health.recover_missing(
+            _STOP_MISSING, missing, "the stop is confirmed for the whole position", now=now
+        )
+
+    def _unprotected_quantity(
+        self, trade: Trade, orders: tuple[ExecutionOrderSnapshot, ...]
+    ) -> float:
+        protection = stop_protection_of(trade, orders)
+        if protection is None or protection.unprotected_quantity <= NET_TOLERANCE:
+            return 0.0
+        if trade.get_custom_data("live_venue_protection_shortfall:vsl") is not None:
+            return protection.unprotected_quantity
+        owner = trade.get_custom_data("live_position_order_id:vsl")
+        acknowledged = sum(
+            order.amount - order.cumulative_filled_quantity
+            for order in orders
+            if order.client_order_id == owner
+            and order.order_id is not None
+            and not order.status.is_terminal
+            and not order.conditional_triggered
+        )
+        missing = quantity_difference(protection.requested_quantity, acknowledged)
+        if missing <= NET_TOLERANCE:
+            return 0.0
+        return self._round_down(trade.pair, missing)
+
+    def _observe_trace_log(self, now: datetime) -> None:
+        trace = self._trace_log
+        if trace is None:
+            return
+        if trace.lost > self._trace_losses_seen:
+            self._problem(
+                _TRACE_LOG,
+                "records lost",
+                level=logging.WARNING,
+                detail=f"{trace.lost - self._trace_losses_seen} records",
+            )
+            self._trace_losses_seen = trace.lost
+            self._trace_written_at_loss = trace.written
+        elif trace.written > self._trace_written_at_loss:
+            for problem in self._health.problems(_TRACE_LOG):
+                if problem.subject == "records lost" and now - problem.latest >= timedelta(
+                    minutes=1
+                ):
+                    self._health.recover(
+                        _TRACE_LOG,
+                        problem.subject,
+                        f"writing again, {trace.lost} lost in total",
+                        now=now,
+                    )
+        for subject, failing, evidence in (
+            ("rotation failing", trace.rotation_failing, "the file rotated"),
+            ("compression failing", trace.archive_failures > 0, "closed files are compressed"),
+            ("over its size limit", trace.bytes_over_limit > 0, "back within the limit"),
+        ):
+            if failing:
+                self._health.hold(_TRACE_LOG, subject, now=now, level=logging.WARNING)
+            else:
+                self._health.recover(_TRACE_LOG, subject, evidence, now=now)
+
+    def _order_event_observed(self, event: ExecutionEvent) -> None:
+        identity = event.client_order_id
+        if identity is None:
+            return
+        if event.kind in (ExecutionEventKind.FILL_APPLIED, ExecutionEventKind.TERMINAL_CONFIRMED):
+            self._recovered(_FILL_UNRECORDED, identity, "the ledger holds the fill")
+        if event.kind is ExecutionEventKind.RECOVERY_REQUIRED:
+            self._problem(_ORDER_UNKNOWN, identity, detail=_order_reference(event.symbol, identity))
+        elif event.kind not in (
+            ExecutionEventKind.SUBMISSION_REGISTERED,
+            ExecutionEventKind.CANCEL_REQUESTED,
+        ):
+            self._recovered(_ORDER_UNKNOWN, identity, f"the venue answered: {event.kind.value}")
+        if event.strategy_id != MANUAL_OWNER or event.logical_risk is StrategyRisk.INCREASE:
+            return
+        subject = _order_subject(MANUAL_OWNER, event.symbol, event.side, event.tag)
+        if event.kind is ExecutionEventKind.SUBMISSION_REJECTED:
+            self._order_refused(
+                subject,
+                _RefusedOrder(
+                    MANUAL_OWNER, event.symbol, identity, False, False, self._clock.now()
+                ),
+                "rejected",
+            )
+        elif event.kind is ExecutionEventKind.ORDER_ACCEPTED:
+            self._order_accepted(subject)
+
+    def _order_event_unrecorded(self, event: ExecutionEvent) -> None:
+        if event.client_order_id is not None:
+            self._problem(
+                _FILL_UNRECORDED,
+                event.client_order_id,
+                detail=_order_reference(event.symbol, event.client_order_id),
+            )
+
+    def _order_refused(self, subject: str, refused: _RefusedOrder, cause: str) -> None:
+        self._refused_orders[subject] = refused
+        self._problem(
+            _ORDER_REFUSED,
+            subject,
+            cause=cause,
+            detail=_order_reference(refused.symbol, refused.client_order_id),
+        )
+
+    def _order_accepted(self, subject: str) -> None:
+        if self._refused_orders.pop(subject, None) is not None:
+            self._recovered(_ORDER_REFUSED, subject, "the venue accepted the order")
+
+    def _forget_superseded_entries(self, strategy_id: str, decided_at: datetime) -> None:
+        for subject, refused in tuple(self._refused_orders.items()):
+            if refused.increase and refused.strategy_id == strategy_id and refused.at < decided_at:
+                del self._refused_orders[subject]
+                self._health.withdraw(
+                    _ORDER_REFUSED,
+                    subject,
+                    "the next decision did not ask for it again",
+                    now=self._clock.now(),
+                )
+
+    def _safety_observed(self, status: SafetyStatus) -> None:
+        if status.exposure_allowed:
+            self._recovered(_ENTRY_HALTED, "safety latch", "the latch is armed")
+            return
+        unarmed = status.incident_id == UNINITIALIZED_INCIDENT_ID
+        self._health.hold(
+            _ENTRY_HALTED,
+            "safety latch",
+            now=self._clock.now(),
+            level=logging.WARNING if unarmed else logging.ERROR,
+            cause=status.incident_id or status.artifact_status.value,
+            detail=status.reason or "",
+        )
 
     def _schedule_startup(self, now: datetime) -> None:
         """Set every timer the run keeps, as the first moments of a run set them.
@@ -3345,7 +3900,18 @@ class LiveApplication:
                         "strategy %s could not hold its levels against the price",
                         strategy.strategy_id,
                     )
+                    _mark_work_failed("strategy_exception")
+                    self._problem(
+                        _STRATEGY_FAILED,
+                        f"{strategy.strategy_id} price watch",
+                        already_logged=True,
+                    )
                     continue
+                self._recovered(
+                    _STRATEGY_FAILED,
+                    f"{strategy.strategy_id} price watch",
+                    "it watched the price again",
+                )
                 if commands:
                     await self._apply_commands(
                         coordinator,
@@ -3455,6 +4021,9 @@ class LiveApplication:
                 await self._observe(coordinator)
         except Exception:
             logger.exception("live order reconciliation failed")
+            self._problem(_TASK_FAILED, "order reconciliation", already_logged=True)
+        else:
+            self._recovered(_TASK_FAILED, "order reconciliation", "it ran again without failing")
         finally:
             self._schedule_coordinator(self._clock.now())
             self._revision += 1
@@ -3523,6 +4092,7 @@ class LiveApplication:
             return
         except Exception:
             logger.exception("could not reconcile after the order stream reconnected")
+            self._problem(_TASK_FAILED, "stream gap reconciliation", already_logged=True)
             self._scheduler.at(
                 ("reconnect-retry",),
                 now + timedelta(seconds=_MIN_SECONDS_BETWEEN_FORCED_AUDITS),
@@ -3540,6 +4110,8 @@ class LiveApplication:
         self._account_audited_at = time.monotonic()
         self._orders_audited_at = self._account_audited_at
         self._audit_ok = True
+        self._account_checked()
+        self._recovered(_TASK_FAILED, "stream gap reconciliation", "the gap is reconciled")
         self._scheduler.cancel(("reconnect-retry",))
         self._schedule_coordinator(self._clock.now())
         self._revision += 1
@@ -3616,6 +4188,7 @@ class LiveApplication:
             except Exception:
                 # The last capital stands; the next reading is tried again.
                 logger.exception("could not size strategies from this account reading")
+            await self._observe_balance()
             await self._record(self._record_capital)
         finally:
             self._scheduler.at(
@@ -3626,6 +4199,21 @@ class LiveApplication:
                 label="monitor",
             )
             self._revision += 1
+
+    async def _observe_balance(self) -> None:
+        value = (await self._market.read()).value
+        if value is None:
+            return
+        if value.account.availability is Availability.UNKNOWN:
+            self._health.hold(
+                _BALANCE_UNREAD,
+                "account",
+                now=self._clock.now(),
+                level=logging.WARNING,
+                detail="" if value.account.reason is None else value.account.reason.value,
+            )
+        elif value.account.availability is Availability.AVAILABLE:
+            self._recovered(_BALANCE_UNREAD, "account", "the balance was read")
 
     async def _run_manual(self, now: datetime, payloads: tuple[Any, ...]) -> None:
         coordinator, safety = self._coordinator, self._safety
@@ -3675,8 +4263,15 @@ class LiveApplication:
                     label,
                 )
                 self._sweep_recovered += 1
+                self._problem(
+                    _TASK_OVERDUE,
+                    label.split(" for ")[0],
+                    level=logging.WARNING,
+                    already_logged=True,
+                )
                 self._scheduler.at(key, now, run, priority=priority, label=label, payload=payload)
             if overdue:
+                _mark_work_failed("overdue_work")
                 await self._alert(
                     f"⚠️ The run's internal sweep found {len(overdue)} overdue item(s) with no "
                     f"timer and ran them: {', '.join(item[0] for item in overdue)}. "
@@ -3792,7 +4387,11 @@ class LiveApplication:
             status = await safety.status()
         except Exception:
             logger.exception("the sweep could not read the safety latch")
+            _mark_work_failed("safety_unreadable")
+            self._problem(_LATCH_UNREAD, "safety latch", already_logged=True)
             return
+        self._recovered(_LATCH_UNREAD, "safety latch", "it was read again")
+        self._safety_observed(status)
         incident = status.incident_id
         if status.exposure_allowed:
             self._converged_incident = None
@@ -3915,6 +4514,8 @@ class LiveApplication:
                 )
                 ticked.add(strategy.strategy_id)
                 timings[(strategy.strategy_id, trigger)]["submitted_at"] = self._clock.now()
+                if trigger == "candle":
+                    self._forget_superseded_entries(strategy.strategy_id, now)
                 # Inside the same turn, so a fill this submission made is
                 # protected before the next strategy's orders are let in --
                 # through the same gate, so its failures end the turns still
@@ -3961,7 +4562,13 @@ class LiveApplication:
                 if trace is not None:
                     trace["error.type"] = "strategy_exception"
                 logger.exception("strategy %s failed to decide (%s)", strategy.strategy_id, trigger)
+                self._problem(
+                    _STRATEGY_FAILED, f"{strategy.strategy_id} {trigger}", already_logged=True
+                )
                 return None
+            self._recovered(
+                _STRATEGY_FAILED, f"{strategy.strategy_id} {trigger}", "it decided again"
+            )
             if not answer and before is not None and callable(token) and token() != before:
                 # A turn that moved the target on without sending anything has
                 # no fill coming to wake it, and the next candle may be a
@@ -4502,6 +5109,13 @@ class LiveApplication:
                 self._account_observation_stand_downs,
                 self._account_observation_stand_downs * _RATE_LIMIT_OBSERVATION_STAND_DOWN,
             )
+            self._problem(
+                _ACCOUNT_FAILED,
+                "account",
+                level=logging.WARNING,
+                cause="rate limited",
+                already_logged=True,
+            )
             if not healthy:
                 self._audit_ok = False
             await self._count_account_observation_failure(safety)
@@ -4514,11 +5128,15 @@ class LiveApplication:
                 "live account observation failed",
                 extra=None if outage.first(failure) else {ALERT_OWNED: True},
             )
+            self._problem(
+                _ACCOUNT_FAILED, "account", cause=type(failure).__name__, already_logged=True
+            )
             if not healthy:
                 self._audit_ok = False
             await self._count_account_observation_failure(safety)
             return AccountObservation.FAILED
 
+        self._account_checked()
         self._account_observation_failure_streak = 0
         self._audit_failures_announced = False
         self._audit_failures_tripped = False
@@ -4526,9 +5144,7 @@ class LiveApplication:
         self._account_audited_at = time.monotonic()
         outage, self._account_outage = self._account_outage, None
         if outage is not None:
-            recovered = outage.recovery(self._clock.now())
-            logger.info("%s", recovered)
-            await self._alert(recovered)
+            await self._alert(outage.recovery(self._clock.now()))
         if not healthy:
             self._audit_ok = True
         if orders_due:
@@ -4813,6 +5429,9 @@ class LiveApplication:
                                 symbol,
                                 COORDINATOR_FLOOR.total_seconds(),
                             )
+                            self._problem(
+                                _PROTECTION_FAILED, f"{strategy_id} {symbol}", already_logged=True
+                            )
                             self._scheduler.at(
                                 ("protect-retry", strategy_id, symbol),
                                 self._clock.now() + COORDINATOR_FLOOR,
@@ -4833,6 +5452,11 @@ class LiveApplication:
                             context.now,
                             context,
                             allow_increase=self._exposure_ready,
+                        )
+                        self._recovered(
+                            _PROTECTION_FAILED,
+                            f"{strategy_id} {symbol}",
+                            "the strategy reconciled its protection",
                         )
                         self._scheduler.cancel(("protect-retry", strategy_id, symbol))
 
@@ -6330,6 +6954,19 @@ class LiveApplication:
                             )
                         },
                     )
+                    if not isinstance(exc, AmbiguousOrderSubmission):
+                        self._order_refused(
+                            _command_subject(strategy.strategy_id, command, target),
+                            _RefusedOrder(
+                                strategy.strategy_id,
+                                target.symbol,
+                                _command_order_id(command),
+                                increase,
+                                isinstance(command, CancelOrder),
+                                now,
+                            ),
+                            code,
+                        )
                     threshold = self._composition.config.runtime.order_command_refusal_threshold
                     if threshold == self._order_command_refusal_streak:
                         await self._trip_safety(
@@ -6344,6 +6981,13 @@ class LiveApplication:
                 else:
                     if routed:
                         self._order_command_refusal_streak = 0
+                        self._order_accepted(
+                            _command_subject(
+                                strategy.strategy_id,
+                                command,
+                                _command_target(coordinator, command),
+                            )
+                        )
                         self._settle_if_done(coordinator, command)
                     else:
                         if increase:
@@ -6453,12 +7097,20 @@ class LiveApplication:
                 trigger,
                 reason,
             )
+            self._problem(
+                "safety halt not recorded",
+                "safety latch",
+                level=logging.CRITICAL,
+                cause=trigger,
+                already_logged=True,
+            )
             raise
         logger.error(
             "safety-control entry halt latched: incident %s (%s)",
             status.incident_id,
             reason,
         )
+        self._safety_observed(status)
         self._converged_incident = status.incident_id
         # The latch closed this instant; the entry orders it withholds are
         # cancelled this instant too, not at a later look.
@@ -6489,6 +7141,7 @@ class LiveApplication:
             status.incident_id,
             request["reason"],
         )
+        self._safety_observed(status)
         coordinator = self._coordinator
         if coordinator is not None:
             await self._converge_safety(coordinator, safety)
@@ -6510,6 +7163,7 @@ class LiveApplication:
             logger.error("the operator's safety re-arm could not be recorded: %s", exc)
             raise ControlRejection("safety_rearm_failed") from None
         logger.warning("safety-control re-armed by the operator (revision %s)", status.revision)
+        self._safety_observed(status)
         self._converged_incident = None
         return "completed", {"safety": _safety_document(status)}
 
@@ -7166,6 +7820,38 @@ def _command_target(coordinator: LiveExecutionCoordinator, command: OrderCommand
         parts.append(f"risk={order.logical_risk.value}")
     parts.append(f"({identity})")
     return _CommandTarget(" ".join(parts), order.symbol, order.side.value, order.tag)
+
+
+def _order_reference(symbol: str | None, client_order_id: str) -> str:
+    key = trace_key("order", client_order_id)
+    return " ".join(filter(None, (symbol, client_order_id, f"order_key={key}")))
+
+
+def _order_subject(
+    strategy_id: str, symbol: str | None, side: OrderSide | str | None, tag: str | None
+) -> str:
+    direction = side.value if isinstance(side, OrderSide) else side
+    return " ".join(filter(None, (strategy_id, symbol, direction, tag)))
+
+
+def _command_order_id(command: OrderCommand) -> str:
+    return (
+        command.intent.client_order_id
+        if isinstance(command, SubmitOrder)
+        else command.client_order_id
+    )
+
+
+def _command_subject(strategy_id: str, command: OrderCommand, target: _CommandTarget) -> str:
+    if isinstance(command, CancelOrder):
+        return f"{strategy_id} cancel {command.client_order_id}"
+    return _order_subject(strategy_id, target.symbol, target.side, target.tag)
+
+
+def _mark_work_failed(error: str) -> None:
+    work = trace_current(TraceStage.SCHEDULED_WORK)
+    if work is not None:
+        work["error.type"] = error
 
 
 def _refusal_code(exc: BaseException) -> str:

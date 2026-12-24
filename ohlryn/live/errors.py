@@ -21,7 +21,7 @@ numbers to compare against.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 
 class LiveError(Exception):
@@ -30,6 +30,16 @@ class LiveError(Exception):
 
 class HistoryReadDeferred(LiveError):
     """Background history yielded with its durable progress still incomplete."""
+
+    def __init__(self, reason: str, *, pages_saved: int = 0) -> None:
+        super().__init__(reason)
+        self.pages_saved = pages_saved
+
+
+class HistoryBudgetDeferred(HistoryReadDeferred):
+    def __init__(self, reason: Literal["batch_budget", "minute_budget", "ip_weight"]) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 class LiveDependencyError(LiveError):

@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import math
 import re
 import sys
+import zlib
 from collections import defaultdict, deque
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 Record = dict[str, Any]
 _ORDER = "ohlryn.order.key"
@@ -20,48 +23,165 @@ _IDENTITIES = (_ORDER, _POSITION)
 _HTTP = "http.server.request"
 
 
-def read_records(source: Path) -> list[Record]:
-    if source.is_dir():
-        files = sorted(
+_ROLLUP_COUNTS = ("count", "sum_ns", "max_ns", "max_late_ns")
+_CLOSED_NAME = re.compile(r"(trace\.jsonl\.(\d{4}-\d{2}-\d{2})(?:\.\d{4,})?)(\.gz)?")
+_DAY_NS = 86_400 * 1_000_000_000
+
+
+class TraceSource:
+    def __init__(self, source: Path) -> None:
+        self._source = source
+        self.skipped: dict[Path, int] = {}
+        self.damaged: dict[Path, str] = {}
+
+    def files(self, since: int | None, until: int | None) -> list[Path]:
+        if not self._source.is_dir():
+            return [self._source]
+        closed: dict[str, tuple[str, Path]] = {}
+        for path in sorted(self._source.glob("trace.jsonl.*")):
+            named = _CLOSED_NAME.fullmatch(path.name)
+            if named is not None:
+                closed.setdefault(named[1], (named[2], path))
+        files = [
             path
-            for path in source.glob("trace.jsonl.*")
-            if re.fullmatch(r"trace\.jsonl\.\d{4}-\d{2}-\d{2}", path.name)
-        )
-        active = source / "trace.jsonl"
+            for _, (day, path) in sorted(closed.items())
+            if self._may_overlap(day, path, since, until)
+        ]
+        active = self._source / "trace.jsonl"
         if active.exists():
             files.append(active)
-        if not files:
+        elif not closed:
             raise ValueError("the runtime directory has no trace.jsonl files")
-    else:
-        files = [source]
+        return files
 
-    records = []
-    skipped = 0
-    for path in files:
-        with path.open("rb") as stream:
-            for line in stream:
-                try:
-                    row = json.loads(line)
-                except (ValueError, UnicodeError):
-                    skipped += 1
-                    continue
-                if (
-                    not isinstance(row, dict)
-                    or not all(
-                        isinstance(row.get(key), str) for key in ("trace_id", "span_id", "stage")
-                    )
-                    or row.get("outcome") not in ("ok", "error", "cancelled")
-                    or type(row.get("timestamp_ns")) is not int
-                    or type(row.get("duration_ns")) is not int
-                    or row["duration_ns"] < 0
-                    or not isinstance(row.get("attributes", {}), dict)
-                ):
-                    skipped += 1
-                    continue
-                records.append(row)
-    if skipped:
-        print(f"Skipped {skipped} invalid JSONL records.", file=sys.stderr)
-    return records
+    @staticmethod
+    def _may_overlap(day: str, path: Path, since: int | None, until: int | None) -> bool:
+        if until is not None and utc_ns(f"{day}T00:00:00+00:00") - _DAY_NS >= until:
+            return False
+        try:
+            return since is None or path.stat().st_mtime_ns + _DAY_NS >= since
+        except FileNotFoundError:
+            return True
+
+    def rows(self, since: int | None = None, until: int | None = None) -> Iterator[Record]:
+        for path in self.files(since, until):
+            self.skipped[path] = 0
+            try:
+                with self._open(path) as stream:
+                    for line in stream:
+                        row = parse(line)
+                        if row is None:
+                            self.skipped[path] += 1
+                        else:
+                            yield row
+            except (EOFError, zlib.error, gzip.BadGzipFile) as damage:
+                self.damaged[path] = str(damage)
+
+    @staticmethod
+    def _open(path: Path) -> IO[bytes]:
+        try:
+            if path.suffix == ".gz":
+                return gzip.open(path, "rb")
+            return path.open("rb")
+        except FileNotFoundError:
+            return gzip.open(path.with_name(path.name + ".gz"), "rb")
+
+    def report(self, duplicates: int) -> None:
+        if skipped := sum(self.skipped.values()):
+            print(f"Skipped {skipped} invalid JSONL records.", file=sys.stderr)
+        for path, damage in self.damaged.items():
+            print(f"{path.name} is damaged after its readable records: {damage}", file=sys.stderr)
+        if duplicates:
+            print(f"Ignored {duplicates} duplicate records.", file=sys.stderr)
+
+
+def parse(line: bytes) -> Record | None:
+    try:
+        row = json.loads(line)
+    except (ValueError, UnicodeError):
+        return None
+    if not isinstance(row, dict):
+        return None
+    return row if (is_rollup(row) if row.get("kind") == "rollup" else is_span(row)) else None
+
+
+def is_span(row: Record) -> bool:
+    return (
+        all(isinstance(row.get(key), str) for key in ("trace_id", "span_id", "stage"))
+        and row.get("outcome") in ("ok", "error", "cancelled")
+        and type(row.get("timestamp_ns")) is int
+        and type(row.get("duration_ns")) is int
+        and row["duration_ns"] >= 0
+        and isinstance(row.get("attributes", {}), dict)
+    )
+
+
+def is_rollup(row: Record) -> bool:
+    if (
+        row.get("version") != 1
+        or not all(isinstance(row.get(key), str) for key in ("run_id", "minute_utc", "work"))
+        or not all(type(row.get(key)) is int and row[key] >= 0 for key in _ROLLUP_COUNTS)
+    ):
+        return False
+    try:
+        utc_ns(row["minute_utc"])
+    except argparse.ArgumentTypeError:
+        return False
+    return True
+
+
+def completed_ns(row: Record) -> int:
+    return utc_ns(row["minute_utc"]) if row.get("kind") == "rollup" else row["timestamp_ns"]
+
+
+def distinct(rows: Iterable[Record]) -> tuple[list[Record], int]:
+    kept: dict[object, Record] = {}
+    total = 0
+    for row in rows:
+        total += 1
+        if row.get("kind") == "rollup":
+            key: object = tuple(sorted(row.items()))
+        else:
+            key = (row["trace_id"], row["span_id"])
+        kept.setdefault(key, row)
+    return list(kept.values()), total - len(kept)
+
+
+def identities_of(row: Record) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+    attrs = row.get("attributes", {})
+    named = {(field, attrs[field]) for field in _IDENTITIES if isinstance(attrs.get(field), str)}
+    audited = attrs.get("ohlryn.position.keys")
+    listed = {
+        (_POSITION, value)
+        for value in (audited if isinstance(audited, list) else ())
+        if isinstance(value, str)
+    }
+    return named, named | listed
+
+
+def related_traces(
+    rows: Iterable[Record], *, trace_id: str | None, order_key: str | None
+) -> set[str]:
+    followed: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    holders: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for row in rows:
+        if row.get("kind") == "rollup":
+            continue
+        named, mentioned = identities_of(row)
+        if named:
+            followed[row["trace_id"]] |= named
+        for identity in mentioned:
+            holders[identity].add(row["trace_id"])
+    pending = set() if trace_id is None else {trace_id}
+    if order_key is not None:
+        pending |= holders.get((_ORDER, order_key), set())
+    found: set[str] = set()
+    while pending:
+        trace = pending.pop()
+        found.add(trace)
+        for identity in followed.get(trace, ()):
+            pending |= holders[identity] - found
+    return found
 
 
 def related_records(
@@ -185,26 +305,51 @@ def main() -> None:
     parser.add_argument(
         "--summary", action="store_true", help="emit grouped HTTP counts and latency"
     )
+    parser.add_argument(
+        "--rollups", action="store_true", help="emit per-minute counts of routine work"
+    )
     args = parser.parse_args()
     if args.since is not None and args.until is not None and args.since >= args.until:
         parser.error("--since must precede --until")
-    try:
-        rows = read_records(args.source)
-    except (OSError, ValueError) as exc:
-        parser.error(str(exc))
+    if args.rollups and (
+        args.summary or args.route or args.error_type or args.trace_id or args.order_key
+    ):
+        parser.error("--rollups accepts only --since and --until")
 
-    if args.trace_id or args.order_key:
-        rows = related_records(rows, trace_id=args.trace_id, order_key=args.order_key)
-    rows = unique_records(
-        [
-            row
-            for row in rows
-            if (args.since is None or row["timestamp_ns"] >= args.since)
-            and (args.until is None or row["timestamp_ns"] < args.until)
+    def selected(row: Record) -> bool:
+        completed = completed_ns(row)
+        return (
+            (row.get("kind") == "rollup") is args.rollups
+            and (args.since is None or completed >= args.since)
+            and (args.until is None or completed < args.until)
             and (args.error_type is None or row.get("error.type") == args.error_type)
             and (args.route is None or row.get("attributes", {}).get("http.route") == args.route)
-        ]
-    )
+        )
+
+    source = TraceSource(args.source)
+    try:
+        if args.trace_id or args.order_key:
+            traces = related_traces(source.rows(), trace_id=args.trace_id, order_key=args.order_key)
+            rows, duplicates = distinct(
+                row for row in source.rows() if row.get("trace_id") in traces
+            )
+            rows = related_records(rows, trace_id=args.trace_id, order_key=args.order_key)
+            rows = [row for row in rows if selected(row)]
+        else:
+            rows, duplicates = distinct(
+                row
+                for row in source.rows(args.since, args.until)
+                if selected(row) and (not args.summary or row["stage"] == _HTTP)
+            )
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    source.report(duplicates)
+
+    if args.rollups:
+        for row in sorted(rows, key=lambda item: (item["minute_utc"], item["work"])):
+            print(json.dumps(row))
+        return
+    rows = unique_records(rows)
     if args.summary:
         print(json.dumps(summarize(rows), indent=2))
     else:
