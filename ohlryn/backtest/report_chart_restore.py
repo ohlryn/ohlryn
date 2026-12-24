@@ -401,7 +401,6 @@ class LegacyChartRestore:
             datetime.fromisoformat(self.manifest["created_at"].replace("Z", "+00:00")),
         )
         inputs, assembly, _ = resolver._resolve(request, catalog)
-        self.reference_assembly = assembly
         self.native = native
         self.inputs = inputs
         declarations = producer_chart_declarations(assembly)

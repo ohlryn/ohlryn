@@ -53,11 +53,6 @@ def _reach(windows: list[tuple[datetime, datetime]], start: datetime) -> tuple[b
     return found, covered
 
 
-def _covers(windows: list[tuple[datetime, datetime]], start: datetime, end: datetime) -> bool:
-    found, covered = _reach(windows, start)
-    return found and covered >= end
-
-
 class _Coverage:
     """The union of observed windows, kept merged as each one arrives.
 

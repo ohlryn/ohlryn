@@ -735,9 +735,6 @@ class BacktestSpec:
             return NotImplemented
         return self.canonical_json_bytes() == other.canonical_json_bytes()
 
-    def _canonical_json_bytes(self) -> bytes:
-        return self.canonical_json_bytes()
-
     def _canonical_snapshot(self) -> dict[str, object]:
         try:
             value = _canonicalize_json_numbers(_to_plain(self))

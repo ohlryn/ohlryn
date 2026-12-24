@@ -219,12 +219,6 @@ class _HistoricalFrameReader:
         ).load_candles()
         self._frames[(pair, duration)] = candles
 
-    def publish_candles(self, frame: CandleFrame) -> None:
-        self._frames[(frame.instrument_id, frame.timeframe)] = frame
-
-    def has_frame(self, pair: str, timeframe: str) -> bool:
-        return (pair, parse_timeframe(timeframe)) in self._frames
-
     def has_duration(self, instrument_id: str, timeframe: timedelta) -> bool:
         return (instrument_id, timeframe) in self._frames
 

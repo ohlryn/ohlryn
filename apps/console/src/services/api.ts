@@ -3,7 +3,6 @@ import axios, { type AxiosInstance } from 'axios';
 import type { BotDetail, ControlAction, ManualEntryRequest, ManualAddRequest, ManualReduceRequest, CapitalPageData, CostReconcileStatus, ManualSection, ManualExitLevel, ManualInstrumentRow, ManualQuote, ManualRiskEvent, ManualClosedPosition, EntryBlock, Candle } from '../types';
 import type { ManualCashFlowEventInput } from './operatorCommands';
 import type { BotConnection } from '../store/connectionStore';
-import { normalizeStreamStatuses } from '../utils/streamStatus';
 import { sendOperatorCommand } from './operatorCommands';
 import { shareInFlight, type ShareOptions } from './inFlight';
 
@@ -282,12 +281,6 @@ export const getLogs = async (
     if (level) params.set('level', level);
     const response = await api.get(`/logs?${params.toString()}`, { signal });
     return response.data;
-};
-
-export const getStreamStatus = async (connection: BotConnection, signal?: AbortSignal): Promise<import('../types').StreamStatus[]> => {
-    const api = getApi(connection);
-    const response = await api.get('/streams/status', { signal });
-    return normalizeStreamStatuses(response.data);
 };
 
 export const getVenue = async (connection: BotConnection, signal?: AbortSignal): Promise<import('../types').VenueFacts> => {

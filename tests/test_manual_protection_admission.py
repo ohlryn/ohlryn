@@ -183,7 +183,7 @@ async def test_still_resting_protector_keeps_the_hold_and_alerts_after_refresh(t
         await app._reassess_admitted_manual_protections()
 
         assert app._state_notifier.notify.await_count == 1
-        assert app._held_by_unowned_conditional(PAIR)
+        assert any(symbol == PAIR for symbol, *_ in app._unowned_conditionals)
         assert PAIR in app._admitted_manual_protection_symbols
     finally:
         store.close()

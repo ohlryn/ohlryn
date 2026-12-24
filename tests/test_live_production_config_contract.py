@@ -84,8 +84,8 @@ def test_a_production_document_preserves_every_live_execution_input() -> None:
     config = load_live_run_config(_FIXTURE)
     (strategy,) = config.strategies
 
-    assert strategy.params_for("BTC/USDT:USDT") == {"lookback": 20, "threshold": 1.5}
-    assert strategy.params_for("ETH/USDT:USDT") == {"lookback": 20, "threshold": 2.5}
+    assert strategy.params == {"lookback": 20, "threshold": 1.5}
+    assert strategy.pair_params == {"ETH/USDT:USDT": {"threshold": 2.5}}
     assert strategy.parameter_schedule == (
         {
             "start": "2026-09-01T00:00:00+00:00",
