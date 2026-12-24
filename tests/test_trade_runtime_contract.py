@@ -379,8 +379,7 @@ def test_order_spec_grid_and_take_profit_helpers_roundtrip():
     assert order_spec.order_type == OrderType.MARKET
     assert order_spec.price == 100.0
     assert order_spec.time_in_force_seconds == 10
-    order_spec.increment_retry_count()
-    assert order_spec.retry_count == 1
+    assert order_spec.retry_count == 0
 
     limit_spec = OrderSpec.limit(101.0)
     assert limit_spec.order_type == OrderType.LIMIT

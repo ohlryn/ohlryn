@@ -169,7 +169,6 @@ def create_app(
     )
     app = FastAPI(title="Ohlryn observation API", version="1")
     app.state.served_runtime = runtime
-    app.state.monitor_auth_enabled = authentication_enabled
     if writes_enabled:
         assert basic_username is not None and basic_password is not None
         app.state.operator_authorization = OperatorAuthorization(

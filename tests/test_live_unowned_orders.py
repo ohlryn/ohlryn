@@ -129,7 +129,7 @@ async def test_verified_bounded_manual_tp_allows_strategy_entry_without_cancelli
     }
     await run.tick()
     assert len(_entries(run)) == 1
-    assert run.app._held_by_unowned_conditional(PAIR)
+    assert any(symbol == PAIR for symbol, *_ in run.app._unowned_conditionals)
     assert run.ledger.position(PAIR, "manual").current_amount == 1
 
 
