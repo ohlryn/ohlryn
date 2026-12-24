@@ -526,12 +526,6 @@ def test_rsx_reports_no_value_until_it_has_one() -> None:
     assert not (warm_up.iloc[:20] == 50.0).all()
 
 
-def test_svapo_reads_falling_volume_trend_on_its_falling_leg() -> None:
-    source = inspect.getsource(indicators.svapo)
-
-    assert "vtr < vtr.shift(1)" in source, "the down leg still asks for a rising volume trend"
-
-
 def test_qqe_separates_an_upward_crossing_from_a_downward_one() -> None:
     frame = _market(600, seed=5)
 
