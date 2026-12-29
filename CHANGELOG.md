@@ -36,6 +36,10 @@ This file records user-facing changes to Ohlryn. It follows
 
 ### Fixed
 
+- `build-candidate` includes stored open interest, taker volume and funding in the
+  data its local backtest reads. Before, a strategy that loads them, such as the
+  one in the `ohlryn init` demo, failed at the backtest. Files on the server are
+  not touched.
 - Portfolio rebalances close a dropped or flipped futures holding worth less
   than the exchange's minimum order value with a reduce-only order instead of
   keeping it. Both backtests follow the same rule, so results can change for

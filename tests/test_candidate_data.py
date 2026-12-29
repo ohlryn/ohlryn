@@ -322,6 +322,32 @@ def test_a_host_is_seeded_with_what_it_does_not_acquire_and_nothing_it_does(
     assert list(result) == ["data_digest", "as_of", "files"]
 
 
+def test_stored_open_interest_is_frozen_for_the_backtest_but_never_seeded_to_a_host(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config, _calls, _funded = _skip_fixture(
+        tmp_path,
+        monkeypatch,
+        strategies=[_universe_strategy(_LIVE_PAIR)],
+        unavailable={},
+    )
+    as_of = datetime(2024, 1, 2, tzinfo=UTC)
+    prepare_candidate_data(config, data_dir=tmp_path / "data", as_of=as_of)
+    series = "binance/futures/BTC_USDT_USDT-1d-oi.feather"
+    (tmp_path / "data" / series).write_bytes(b"open interest")
+
+    from ohlryn.application.live.candidate_data import read_seedable
+
+    snapshot = tmp_path / "snapshot"
+    result = prepare_candidate_data(
+        config, data_dir=tmp_path / "data", snapshot_dir=snapshot, acquire=False, as_of=as_of
+    )
+
+    assert series in result["files"]
+    assert (snapshot / series).read_bytes() == b"open interest"
+    assert read_seedable(snapshot) == []
+
+
 def test_a_skipped_instrument_is_dropped_from_every_timeframe(tmp_path: Path, monkeypatch) -> None:
     strategy = _universe_strategy(_GONE_PAIR, _LIVE_PAIR)
     strategy["informative_timeframes"] = ["4h"]
