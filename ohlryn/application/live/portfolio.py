@@ -45,7 +45,6 @@ from ohlryn.strategy.rebalance import (
     Funding,
     Holding,
     TargetSlot,
-    headroom_quantity,
     size_target,
 )
 
@@ -55,6 +54,8 @@ logger = logging.getLogger("ohlryn.live")
 #: a run that restarts across a few missed windows; a target older than that
 #: is never offered again, because a newer one has replaced it.
 _SKIPS_REMEMBERED = 12
+
+FUNDING_SHORTFALL = "available balance cannot fund the remaining orders"
 
 _BY_HAND = "enter by hand and adopt it to the strategy, or resume the rebalance"
 
@@ -131,6 +132,15 @@ def _outcome(state: dict[str, Any]) -> tuple[str, str | None]:
         f"holdings outside the target could not be closed ({', '.join(unresolved)}): below the "
         "exchange minimum quantity, or below its minimum order value with no reduce-only close "
         "possible; the next target tries again"
+    )
+
+
+def _funding_shortfall(context: LiveContext, required: Decimal, available: Decimal) -> str:
+    cent = Decimal("0.01")
+    currency = context.market.balance_currency
+    return (
+        f"{FUNDING_SHORTFALL}: {required.quantize(cent, rounding=ROUND_UP)} {currency} needed, "
+        f"{max(Decimal(0), available).quantize(cent, rounding=ROUND_DOWN)} {currency} available"
     )
 
 
@@ -992,7 +1002,8 @@ class PortfolioRebalancer:
                 if not self._net_margin_mode and required > Decimal(str(balance.free)):
                     if self.limit_orders is None:
                         return await self.incomplete(
-                            context, "fresh margin cannot fund remaining target"
+                            context,
+                            _funding_shortfall(context, required, Decimal(str(balance.free))),
                         )
                     await self._shrink_remaining(context, held, remaining, required, balance.free)
                     amounts = state["amounts"]
@@ -1137,7 +1148,7 @@ class PortfolioRebalancer:
         required: Decimal,
         free: float,
     ) -> None:
-        """Fit unsent increases to fresh funds, preserving fills and the cycle's budget.
+        """Fit unsent limit increases to the free balance, preserving fills.
 
         Called only after pending orders settle, before limit increases. One scale
         applies to the remaining notional, then each venue lot is rounded down.
@@ -1147,12 +1158,7 @@ class PortfolioRebalancer:
         """
 
         assert self.state is not None
-        available = min(
-            Decimal(str(free)),
-            max(
-                Decimal(0), Decimal(str(self.state["budget"])) - await self._marked_margin(context)
-            ),
-        )
+        available = Decimal(str(free))
         scale = available / required
         amounts = dict(self.state["amounts"])
         skipped = dict(self.state.get("skipped_minimum", {}))
@@ -1199,8 +1205,6 @@ class PortfolioRebalancer:
             balance, _ = await self._account(context, {spec[0] for spec in specs})
         entries = []
         reserve = Decimal(0)
-        marked = await self._marked_margin(context)
-        headroom = max(Decimal(0), Decimal(str(self.state["budget"])) - marked)
         phase_id = f"{self.state['phase']}:{self.state['attempt'] + 1}"
         session = self.sessions(context.now) if self.limit_orders is not None else None
         if session is not None and self.state.get("session") != session.key:
@@ -1233,25 +1237,14 @@ class PortfolioRebalancer:
                 order_terms = {"reference_price": price}
             if adding:
                 price = self._cost_price(context, pair, side, price)
-                amount = headroom_quantity(
-                    amount,
-                    float(headroom - reserve),
-                    leverage,
-                    price,
-                    price,
-                    _VenueLots(self, context, pair),
-                )
-            else:
-                # A close under the minimum order value is decrease admission's to
-                # send reduce-only or refuse; a reduction can wait for its size.
-                amount = self._quantity(
-                    context,
-                    pair,
-                    amount,
-                    price,
-                    allow_dust=True,
-                    reduce_only=self.state["phase"] == "CLOSE",
-                )
+            amount = self._quantity(
+                context,
+                pair,
+                amount,
+                price,
+                allow_dust=True,
+                reduce_only=self.state["phase"] == "CLOSE",
+            )
             if not amount:
                 continue
             margin = (
@@ -1293,16 +1286,11 @@ class PortfolioRebalancer:
             )
             if reserve > Decimal(str(balance.free)):
                 return await self.incomplete(context, "net position margin changed after preflight")
-        if (
-            not self._net_margin_mode
-            and reserve
-            and (
-                balance is None
-                or reserve > Decimal(str(balance.free))
-                or marked + reserve > Decimal(str(self.state["budget"]))
-            )
-        ):
-            return await self.incomplete(context, "margin changed after preflight")
+        elif reserve:
+            assert balance is not None
+            free = Decimal(str(balance.free))
+            if reserve > free:
+                return await self.incomplete(context, _funding_shortfall(context, reserve, free))
         self.state.update(
             phase_id=phase_id,
             prepared_at=context.now.isoformat(),
@@ -1530,6 +1518,8 @@ class PortfolioRebalancer:
             await self._save(context)
             unsent = []
         if unsent:
+            if self.state["status"] == "INCOMPLETE":
+                await self._retry_phase(context)
             return tuple(SubmitOrder(self._intent(e)) for e in unsent)
         if waiting:
             return ()
@@ -1539,6 +1529,17 @@ class PortfolioRebalancer:
         self.state.pop("phase_id", None)
         await self._save(context)
         return None
+
+    async def _retry_phase(self, context: LiveContext) -> None:
+        """Measure what a stopped phase has left to send against the balance as it is now."""
+
+        assert self.state is not None
+        if self.state.get("phase_funding") is not None and not self._net_margin_mode:
+            balance, _ = await self._account(context, self._phase_symbols(context))
+            sent, _ = await self._phase_costs(context)
+            self.state["phase_funding"] = float(Decimal(str(balance.free)) + sent)
+        self.state.update(status="RUNNING", reason=None, retry_at=None)
+        await self._save(context)
 
     async def observe_window(
         self,
@@ -1712,72 +1713,30 @@ class PortfolioRebalancer:
             _include_unrealized(self.capital_basis)
             if self.state.get("capital_basis", "account_equity") != self.capital_basis:
                 raise PortfolioTargetError("capital_basis changed for a frozen portfolio target")
-            # Re-observe ACK/fill effects before every sequential submission.
             await self._settle_for_admission(context)
-            if self._net_margin_mode:
-                balance, _ = await self._account(
-                    context,
-                    set(self.state["amounts"])
-                    | {p.pair for p in context.ledger.positions_of(self.strategy_id)}
-                    | {e["symbol"] for e in self._active_orders()},
-                )
-                assert self._net_margin is not None
-                unsent_specs = tuple(
-                    (
-                        e["symbol"],
-                        OrderSide(e["side"]),
-                        max(0.0, self._delta(e["amount"], e["filled_quantity"])),
+            adding = entry["logical_risk"] == StrategyRisk.INCREASE.value
+            if self._net_margin_mode or adding:
+                balance, _ = await self._account(context, self._phase_symbols(context))
+                self._release_excess(context)
+                if entry.get("retired"):
+                    await self._save(context)
+                    return False
+                if self._net_margin_mode:
+                    assert self._net_margin is not None
+                    unsent_specs = tuple(
+                        (
+                            e["symbol"],
+                            OrderSide(e["side"]),
+                            max(0.0, self._delta(e["amount"], e["filled_quantity"])),
+                        )
+                        for e in self._active_orders()
+                        if e["status"] in _NEVER_SENT_ORDER_STATUSES
                     )
-                    for e in self._active_orders()
-                    if e["status"] in ("planned", "blocked")
-                )
-                if self._net_margin.additional(unsent_specs) > Decimal(str(balance.free)):
-                    raise PortfolioTargetError("net position margin changed after preflight")
-            elif entry["logical_risk"] == StrategyRisk.INCREASE.value:
-                symbols = set(self.state["amounts"]) | {
-                    p.pair for p in context.ledger.positions_of(self.strategy_id)
-                }
-                balance, _ = await self._account(context, symbols)
-                marked = await self._marked_margin(context)
-                sent = Decimal(0)
-                unsent = Decimal(0)
-                for other in self._active_orders():
-                    if other["status"] in ("filled", "rejected", "canceled", "expired"):
-                        continue
-                    price = float(await context.market.get_current_price(other["symbol"]))
-                    missing = max(0.0, self._delta(other["amount"], other["filled_quantity"]))
-                    margin = (
-                        Decimal(str(missing))
-                        * Decimal(str(price))
-                        / Decimal(str(other["sizing_leverage"]))
-                    )
-                    other["reserved_margin"] = float(margin)
-                    if other["status"] in ("planned", "blocked"):
-                        unsent += margin
-                    else:
-                        sent += margin
-                phase_cost = Decimal(0)
-                for planned in self._active_orders():
-                    if planned["logical_risk"] != StrategyRisk.INCREASE.value or planned.get(
-                        "retired"
-                    ):
-                        continue
-                    price = float(await context.market.get_current_price(planned["symbol"]))
-                    phase_cost += (
-                        Decimal(str(planned["amount"]))
-                        * Decimal(str(price))
-                        / Decimal(str(planned["sizing_leverage"]))
-                    )
-                if self.state.get("phase_funding") is not None and phase_cost > Decimal(
-                    str(self.state["phase_funding"])
-                ):
-                    raise PortfolioTargetError("phase margin changed after preflight")
-                if unsent > Decimal(str(balance.free)) or marked + unsent + sent > Decimal(
-                    str(self.state["budget"])
-                ):
-                    raise PortfolioTargetError("margin changed after preflight")
+                    if self._net_margin.additional(unsent_specs) > Decimal(str(balance.free)):
+                        raise PortfolioTargetError("net position margin changed after preflight")
+                else:
+                    await self._require_funding(context, Decimal(str(balance.free)))
             if entry["symbol"] in self._restating:
-                # A restatement began while this was being admitted.
                 return False
             entry["status"] = "submitting"
             await self._save(context)
@@ -1786,6 +1745,103 @@ class PortfolioRebalancer:
             entry["status"] = "blocked"
             await self._stopped_short(context, exc, under_way=True)
             return False
+
+    def _phase_symbols(self, context: LiveContext) -> set[str]:
+        assert self.state is not None
+        return (
+            set(self.state["amounts"])
+            | {p.pair for p in context.ledger.positions_of(self.strategy_id)}
+            | {e["symbol"] for e in self._active_orders()}
+        )
+
+    def _release_excess(self, context: LiveContext) -> None:
+        for entry in self._active_orders():
+            if (
+                entry["status"] in _NEVER_SENT_ORDER_STATUSES
+                and entry["logical_risk"] == StrategyRisk.INCREASE.value
+                and self._exceeds_target(context, entry)
+            ):
+                entry.update(status="planned", retired=True, reserved_margin=0.0)
+
+    def _exceeds_target(self, context: LiveContext, entry: dict[str, Any]) -> bool:
+        """Whether sending this increase could carry its holding past the sized quantity."""
+
+        assert self.state is not None
+        pair = entry["symbol"]
+        side = PositionSide.LONG if entry["side"] == OrderSide.BUY.value else PositionSide.SHORT
+        committed = Decimal(str(entry["amount"]))
+        for position in context.ledger.positions_of(self.strategy_id):
+            if position.pair != pair:
+                continue
+            if position.side is not side:
+                return True
+            committed += Decimal(str(self._held_amount(position)))
+        for order in context.order_book.all():
+            if (
+                order.strategy_id != self.strategy_id
+                or order.symbol != pair
+                or order.logical_risk is not StrategyRisk.INCREASE
+                or order.client_order_id == entry["client_order_id"]
+            ):
+                continue
+            if context.order_book.has_pending_fill_projection(order.client_order_id):
+                committed += Decimal(str(order.amount))
+            elif not order.status.is_terminal:
+                committed += Decimal(
+                    str(max(0.0, self._delta(order.amount, order.cumulative_filled_quantity)))
+                )
+        return committed > Decimal(str(self.state["amounts"].get(pair, 0.0))) + Decimal("1e-10")
+
+    async def _require_funding(self, context: LiveContext, free: Decimal) -> None:
+        """Refuse what the free balance cannot pay for, one trailing its own fills included."""
+
+        assert self.state is not None
+        sent, unsent = await self._phase_costs(context)
+        funding = self.state.get("phase_funding")
+        available = free if funding is None else min(free, Decimal(str(funding)) - sent)
+        if unsent > available:
+            raise PortfolioTargetError(_funding_shortfall(context, unsent, available))
+
+    async def _phase_costs(self, context: LiveContext) -> tuple[Decimal, Decimal]:
+        """Margin of this phase's increases already sent, and of those still unsent."""
+
+        sent = unsent = Decimal(0)
+        for entry in self._active_orders():
+            if entry["logical_risk"] != StrategyRisk.INCREASE.value:
+                continue
+            leverage = Decimal(str(entry["sizing_leverage"]))
+            price = await self._order_price(context, entry)
+            missing = Decimal(str(max(0.0, self._delta(entry["amount"], entry["filled_quantity"]))))
+            outstanding = missing * price / leverage
+            if entry["status"] in _FINISHED_ORDER_STATUSES:
+                outstanding = Decimal(0)
+            entry["reserved_margin"] = float(outstanding)
+            if entry["status"] in _NEVER_SENT_ORDER_STATUSES:
+                unsent += outstanding
+                continue
+            filled = Decimal(str(entry["filled_quantity"]))
+            sent += outstanding + filled * self._settled_price(context, entry, price) / leverage
+        return sent, unsent
+
+    async def _order_price(self, context: LiveContext, entry: dict[str, Any]) -> Decimal:
+        price = float(await context.market.get_current_price(entry["symbol"]))
+        if not math.isfinite(price) or price <= 0:
+            raise PortfolioTargetError("invalid portfolio mark")
+        if entry.get("order_type") != OrderType.LIMIT.value:
+            return Decimal(str(price))
+        if entry["side"] == OrderSide.BUY.value:
+            return Decimal(str(entry["price"]))
+        return Decimal(str(max(price, entry["price"])))
+
+    @staticmethod
+    def _settled_price(context: LiveContext, entry: dict[str, Any], current: Decimal) -> Decimal:
+        """The least a unit filled can have taken from the free balance, whichever way it moved."""
+
+        order = context.order_book.get(entry["client_order_id"])
+        if order is not None and order.average_fill_price:
+            return min(current, Decimal(str(order.average_fill_price)))
+        planned = entry.get("price") or entry.get("reference_price")
+        return current if planned is None else min(current, Decimal(str(planned)))
 
     async def _settle_for_admission(self, context: LiveContext) -> None:
         for entry in self._active_orders():
@@ -1828,17 +1884,6 @@ class PortfolioRebalancer:
         amounts = self.state["amounts"]
         if set(held) != set(amounts):
             return False
-        if not self.state.get("completed_at"):
-            marked = Decimal(0)
-            for p in held.values():
-                mark = await context.market.get_current_price(p.pair)
-                marked += (
-                    Decimal(str(self._held_amount(p)))
-                    * Decimal(str(mark))
-                    / Decimal(str(self.leverage_for(p.pair)))
-                )
-            if marked > Decimal(str(self.state["budget"])):
-                return False
         dust = {}
         equity = self.state.get("equity", self.state["budget"] / self.capital_weight)
         for pair, side in executable_sides(target, self.state.get("skipped_minimum", {})).items():

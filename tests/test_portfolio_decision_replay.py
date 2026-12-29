@@ -492,8 +492,8 @@ async def test_held_position_keeps_the_leverage_it_was_opened_at(tmp_path):
         for (pair, side, _), amount in zip(EXPECTED_TARGET, case["backtest"], strict=True)
     ]
     assert orders[ROTATION] == [tuple(order) for order in case["rotation_orders"]]
-    assert state["amounts"] == {PAIRS[3]: 230.4, PAIRS[1]: 4.8, PAIRS[0]: 2.4}
-    assert state["status"] == "INCOMPLETE"
+    assert state["amounts"] == {PAIRS[3]: 230.4, PAIRS[1]: 3.6, PAIRS[0]: 2.4}
+    assert state["status"] == "COMPLETE"
 
 
 def test_live_refuses_the_leverage_change_a_held_position_needs():

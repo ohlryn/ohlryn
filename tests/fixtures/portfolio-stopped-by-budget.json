@@ -1,0 +1,498 @@
+{
+ "_comment": "Checkpoints written by the engine that compared holdings at the current price with the starting budget, stopped by that comparison. Synthetic instruments and amounts.",
+ "cases": [
+  {
+   "name": "half_filled",
+   "price": 101.0,
+   "wallet": 10000.0,
+   "seeded": 0,
+   "state": {
+    "slots": {
+     "P0/USDT:USDT": {
+      "held": 0.0,
+      "price": 100.0,
+      "leverage": 1,
+      "sized": 47.5
+     },
+     "P1/USDT:USDT": {
+      "held": 0.0,
+      "price": 100.0,
+      "leverage": 1,
+      "sized": 47.5
+     }
+    },
+    "adjustments": {},
+    "capital_basis": "account_equity",
+    "net_margin": false,
+    "target_id": "834263a0eb0c75161adde0e75225710ff6ad3def6b69b36b8cbd080435880204",
+    "target": {
+     "version": 1,
+     "strategy_id": "portfolio",
+     "request": {
+      "signal_at": "2026-03-01T16:00:00+00:00",
+      "revision": "price-moves",
+      "data_fingerprint": "synthetic",
+      "data_through": "2026-03-01T17:00:00+00:00",
+      "long_count": 1,
+      "short_count": 1,
+      "deadband": 0
+     },
+     "weights": [
+      {
+       "instrument_id": "P0/USDT:USDT",
+       "side": 1,
+       "weight": 0.5
+      },
+      {
+       "instrument_id": "P1/USDT:USDT",
+       "side": -1,
+       "weight": 0.5
+      }
+     ]
+    },
+    "budget": 9500.0,
+    "equity": 10000.0,
+    "dust": {},
+    "scale": 1.0,
+    "amounts": {
+     "P0/USDT:USDT": 47.5,
+     "P1/USDT:USDT": 47.5
+    },
+    "skipped_minimum": {},
+    "phase": "OPEN",
+    "status": "INCOMPLETE",
+    "orders": [
+     {
+      "client_order_id": "ohp_b60886d89ebd702c02170a6db022",
+      "symbol": "P0/USDT:USDT",
+      "side": "BUY",
+      "amount": 47.5,
+      "strategy_id": "portfolio",
+      "logical_risk": "increase",
+      "sizing_leverage": 1,
+      "phase": "OPEN",
+      "phase_id": "OPEN:1",
+      "status": "filled",
+      "reserved_margin": 4750.0,
+      "filled_quantity": 47.5,
+      "reference_price": 100.0
+     },
+     {
+      "client_order_id": "ohp_21e697322ff2d7ff76816a3ee6bd",
+      "symbol": "P1/USDT:USDT",
+      "side": "SELL",
+      "amount": 47.5,
+      "strategy_id": "portfolio",
+      "logical_risk": "increase",
+      "sizing_leverage": 1,
+      "phase": "OPEN",
+      "phase_id": "OPEN:1",
+      "status": "blocked",
+      "reserved_margin": 4797.5,
+      "filled_quantity": 0.0,
+      "reference_price": 100.0
+     }
+    ],
+    "attempt": 2,
+    "reason": "margin changed after preflight",
+    "retry_at": "2026-03-01T17:01:30+00:00",
+    "started_at": "2026-03-01T17:00:15+00:00",
+    "notifications_enabled": true,
+    "strategy_id": "portfolio",
+    "progress": {
+     "planned": 2,
+     "unsent": 1,
+     "accepted": 0,
+     "filled": 1,
+     "failed": 1,
+     "unfinished_symbols": [
+      "P1/USDT:USDT"
+     ]
+    },
+    "phase_id": "OPEN:1",
+    "prepared_at": "2026-03-01T17:00:30+00:00",
+    "reservation_used": 0,
+    "reservation_held": 0.0,
+    "phase_funding": 10000.0,
+    "reservation_basis": {
+     "used": 0,
+     "positions": {},
+     "other_unreflected": 0.0,
+     "other_orders": {}
+    },
+    "reservation_reflected": {},
+    "reservation_observation": {
+     "used": 4797.5,
+     "positions": {
+      "P0/USDT:USDT": [
+       47.5,
+       "LONG",
+       100.0,
+       1.0,
+       4750.0,
+       0.0,
+       4797.5
+      ]
+     },
+     "other_unreflected": 0.0,
+     "other_orders": {}
+    },
+    "result_snapshot": {
+     "captured_at": "2026-03-01T17:00:30+00:00",
+     "held": [
+      {
+       "trade_id": null,
+       "symbol": "P0/USDT:USDT",
+       "side": 1,
+       "amount": 47.5
+      }
+     ],
+     "unrealized_pnl": 47.5
+    }
+   }
+  },
+  {
+   "name": "filled",
+   "price": 101.0,
+   "wallet": 10000.0,
+   "seeded": 0,
+   "state": {
+    "slots": {
+     "P0/USDT:USDT": {
+      "held": 0.0,
+      "price": 100.0,
+      "leverage": 1,
+      "sized": 47.5
+     },
+     "P1/USDT:USDT": {
+      "held": 0.0,
+      "price": 100.0,
+      "leverage": 1,
+      "sized": 47.5
+     }
+    },
+    "adjustments": {},
+    "capital_basis": "account_equity",
+    "net_margin": false,
+    "target_id": "834263a0eb0c75161adde0e75225710ff6ad3def6b69b36b8cbd080435880204",
+    "target": {
+     "version": 1,
+     "strategy_id": "portfolio",
+     "request": {
+      "signal_at": "2026-03-01T16:00:00+00:00",
+      "revision": "price-moves",
+      "data_fingerprint": "synthetic",
+      "data_through": "2026-03-01T17:00:00+00:00",
+      "long_count": 1,
+      "short_count": 1,
+      "deadband": 0
+     },
+     "weights": [
+      {
+       "instrument_id": "P0/USDT:USDT",
+       "side": 1,
+       "weight": 0.5
+      },
+      {
+       "instrument_id": "P1/USDT:USDT",
+       "side": -1,
+       "weight": 0.5
+      }
+     ]
+    },
+    "budget": 9500.0,
+    "equity": 10000.0,
+    "dust": {},
+    "scale": 1.0,
+    "amounts": {
+     "P0/USDT:USDT": 47.5,
+     "P1/USDT:USDT": 47.5
+    },
+    "skipped_minimum": {},
+    "phase": "CLOSE",
+    "status": "INCOMPLETE",
+    "orders": [
+     {
+      "client_order_id": "ohp_b60886d89ebd702c02170a6db022",
+      "symbol": "P0/USDT:USDT",
+      "side": "BUY",
+      "amount": 47.5,
+      "strategy_id": "portfolio",
+      "logical_risk": "increase",
+      "sizing_leverage": 1,
+      "phase": "OPEN",
+      "phase_id": "OPEN:1",
+      "status": "filled",
+      "reserved_margin": 4750.0,
+      "filled_quantity": 47.5,
+      "reference_price": 100.0
+     },
+     {
+      "client_order_id": "ohp_21e697322ff2d7ff76816a3ee6bd",
+      "symbol": "P1/USDT:USDT",
+      "side": "SELL",
+      "amount": 47.5,
+      "strategy_id": "portfolio",
+      "logical_risk": "increase",
+      "sizing_leverage": 1,
+      "phase": "OPEN",
+      "phase_id": "OPEN:1",
+      "status": "filled",
+      "reserved_margin": 4750.0,
+      "filled_quantity": 47.5,
+      "reference_price": 100.0
+     }
+    ],
+    "attempt": 2,
+    "reason": "final slot/side/size reconciliation failed",
+    "retry_at": "2026-03-01T17:01:45+00:00",
+    "started_at": "2026-03-01T17:00:15+00:00",
+    "notifications_enabled": true,
+    "strategy_id": "portfolio",
+    "progress": {
+     "planned": 2,
+     "unsent": 0,
+     "accepted": 0,
+     "filled": 2,
+     "failed": 0,
+     "unfinished_symbols": []
+    },
+    "prepared_at": "2026-03-01T17:00:30+00:00",
+    "reservation_used": 0,
+    "reservation_held": 0.0,
+    "phase_funding": 10000.0,
+    "reservation_basis": {
+     "used": 0,
+     "positions": {},
+     "other_unreflected": 0.0,
+     "other_orders": {}
+    },
+    "reservation_reflected": {},
+    "reservation_observation": {
+     "used": 9595.0,
+     "positions": {
+      "P0/USDT:USDT": [
+       47.5,
+       "LONG",
+       100.0,
+       1.0,
+       4750.0,
+       0.0,
+       4797.5
+      ],
+      "P1/USDT:USDT": [
+       47.5,
+       "SHORT",
+       100.0,
+       1.0,
+       4750.0,
+       0.0,
+       4797.5
+      ]
+     },
+     "other_unreflected": 0.0,
+     "other_orders": {}
+    },
+    "result_snapshot": {
+     "captured_at": "2026-03-01T17:00:45+00:00",
+     "held": [
+      {
+       "trade_id": null,
+       "symbol": "P0/USDT:USDT",
+       "side": 1,
+       "amount": 47.5
+      },
+      {
+       "trade_id": null,
+       "symbol": "P1/USDT:USDT",
+       "side": -1,
+       "amount": 47.5
+      }
+     ],
+     "unrealized_pnl": 0.0
+    }
+   }
+  },
+  {
+   "name": "increase_cut",
+   "price": 101.0,
+   "wallet": 10000.0,
+   "seeded": 20,
+   "state": {
+    "slots": {
+     "P0/USDT:USDT": {
+      "held": 20.0,
+      "price": 100.0,
+      "leverage": 1,
+      "sized": 47.5
+     },
+     "P1/USDT:USDT": {
+      "held": 0.0,
+      "price": 100.0,
+      "leverage": 1,
+      "sized": 47.5
+     }
+    },
+    "adjustments": {},
+    "capital_basis": "account_equity",
+    "net_margin": false,
+    "target_id": "834263a0eb0c75161adde0e75225710ff6ad3def6b69b36b8cbd080435880204",
+    "target": {
+     "version": 1,
+     "strategy_id": "portfolio",
+     "request": {
+      "signal_at": "2026-03-01T16:00:00+00:00",
+      "revision": "price-moves",
+      "data_fingerprint": "synthetic",
+      "data_through": "2026-03-01T17:00:00+00:00",
+      "long_count": 1,
+      "short_count": 1,
+      "deadband": 0
+     },
+     "weights": [
+      {
+       "instrument_id": "P0/USDT:USDT",
+       "side": 1,
+       "weight": 0.5
+      },
+      {
+       "instrument_id": "P1/USDT:USDT",
+       "side": -1,
+       "weight": 0.5
+      }
+     ]
+    },
+    "budget": 9500.0,
+    "equity": 10000.0,
+    "dust": {},
+    "scale": 1.0,
+    "amounts": {
+     "P0/USDT:USDT": 47.5,
+     "P1/USDT:USDT": 47.5
+    },
+    "skipped_minimum": {},
+    "phase": "INCREASE",
+    "status": "INCOMPLETE",
+    "orders": [
+     {
+      "client_order_id": "ohp_b60886d89ebd702c02170a6db022",
+      "symbol": "P1/USDT:USDT",
+      "side": "SELL",
+      "amount": 47.5,
+      "strategy_id": "portfolio",
+      "logical_risk": "increase",
+      "sizing_leverage": 1,
+      "phase": "OPEN",
+      "phase_id": "OPEN:1",
+      "status": "filled",
+      "reserved_margin": 4750.0,
+      "filled_quantity": 47.5,
+      "reference_price": 100.0
+     },
+     {
+      "client_order_id": "ohp_21e697322ff2d7ff76816a3ee6bd",
+      "symbol": "P0/USDT:USDT",
+      "side": "BUY",
+      "amount": 26.55,
+      "strategy_id": "portfolio",
+      "logical_risk": "increase",
+      "sizing_leverage": 1,
+      "phase": "INCREASE",
+      "phase_id": "INCREASE:2",
+      "status": "filled",
+      "reserved_margin": 2681.55,
+      "filled_quantity": 26.55,
+      "reference_price": 101.0
+     }
+    ],
+    "attempt": 2,
+    "reason": "remaining orders below exchange minimum",
+    "retry_at": "2026-03-01T17:02:00+00:00",
+    "started_at": "2026-03-01T17:00:15+00:00",
+    "notifications_enabled": true,
+    "strategy_id": "portfolio",
+    "progress": {
+     "planned": 2,
+     "unsent": 0,
+     "accepted": 0,
+     "filled": 2,
+     "failed": 0,
+     "unfinished_symbols": []
+    },
+    "prepared_at": "2026-03-01T17:00:45+00:00",
+    "reservation_used": 6817.5,
+    "reservation_held": 6817.5,
+    "phase_funding": 3155.0,
+    "reservation_basis": {
+     "used": 6817.5,
+     "positions": {
+      "P0/USDT:USDT": [
+       20.0,
+       "LONG",
+       100.0,
+       1.0,
+       2000.0,
+       0.0,
+       2020.0
+      ],
+      "P1/USDT:USDT": [
+       47.5,
+       "SHORT",
+       100.0,
+       1.0,
+       4750.0,
+       0.0,
+       4797.5
+      ]
+     },
+     "other_unreflected": 0.0,
+     "other_orders": {}
+    },
+    "reservation_reflected": {},
+    "reservation_observation": {
+     "used": 9499.05,
+     "positions": {
+      "P0/USDT:USDT": [
+       46.55,
+       "LONG",
+       101.0,
+       1.0,
+       4701.549999999999,
+       0.0,
+       4701.549999999999
+      ],
+      "P1/USDT:USDT": [
+       47.5,
+       "SHORT",
+       100.0,
+       1.0,
+       4750.0,
+       0.0,
+       4797.5
+      ]
+     },
+     "other_unreflected": 0.0,
+     "other_orders": {}
+    },
+    "result_snapshot": {
+     "captured_at": "2026-03-01T17:01:00+00:00",
+     "held": [
+      {
+       "trade_id": null,
+       "symbol": "P0/USDT:USDT",
+       "side": 1,
+       "amount": 46.55
+      },
+      {
+       "trade_id": null,
+       "symbol": "P1/USDT:USDT",
+       "side": -1,
+       "amount": 47.5
+      }
+     ],
+     "unrealized_pnl": -27.500000000000163
+    }
+   }
+  }
+ ]
+}

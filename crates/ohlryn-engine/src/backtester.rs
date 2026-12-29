@@ -1536,7 +1536,7 @@ impl Backtester {
                                     }
                                 }
                             } else {
-                                pm.adjust_position_quantity(global_pi, false, quantity, prices[global_pi], current_time, Some(&tag), None, &prices);
+                                pm.adjust_position_quantity(global_pi, false, quantity, prices[global_pi], current_time, Some(&tag));
                                 pm.set_take_profit_request(global_pi, None);
                             }
                             continue;

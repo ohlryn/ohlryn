@@ -4,6 +4,7 @@ from datetime import timedelta
 
 import pytest
 from _live_driver_fixtures import MemoryRepository
+from _margin_account import MarginAccount, PriceMoveRun
 from test_live_portfolio import OLD, PortfolioVenue, Run, sessions  # noqa: F401 -- a fixture
 from test_live_trade_notifications import confirm_fee, notifier
 
@@ -179,6 +180,36 @@ async def test_failed_target_reports_once_and_allows_a_completion_after_recovery
         run.clock.set(run.now + timedelta(seconds=10))
         await adapter.process_pending()
         assert len(messages) == 2 and "리밸런싱 완료" in messages[-1]
+    finally:
+        adapter._journal.close()
+        store.close()
+
+
+async def test_a_shortage_whose_amounts_keep_moving_is_reported_once(tmp_path):
+    messages = []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    run = PriceMoveRun(MarginAccount(moves={1: 112.0}), store=store)
+    adapter = notifier(tmp_path, run.clock, messages)
+    run.coordinator = LiveExecutionCoordinator(
+        run.venue,
+        MemoryRepository(),
+        LedgerFedSink(run.ledger, adapter, {"portfolio": 1}),
+        clock=run.clock,
+    )
+    adapter.observe_orders(run.coordinator.orders)
+    adapter.observe_portfolio_prices(run.venue.get_current_price)
+    try:
+        reasons = set()
+        for price in (112.0, 113.0, 114.0):
+            await run.until("INCOMPLETE")
+            await run.until("COMPLETE", ticks=6)
+            reasons.add(run.state["reason"])
+            await adapter.process_pending()
+            run.venue.price_override = price + 1
+        assert len(reasons) == 3
+        shortages = [m for m in messages if "available balance cannot fund" in m]
+        assert len(shortages) == 1
+        assert "5320.00 USDT needed, 5250.00 USDT available" in shortages[0]
     finally:
         adapter._journal.close()
         store.close()

@@ -155,9 +155,19 @@ base units one contract represents. It changes the quantity unit, but the
 same stake still buys the same notional value. The calculation is in
 [Configuration, account and costs](../config-and-account.md).
 
-**`capital_weight` limits a strategy's share of account capital.** The
-walkthrough uses `0.5` for `crossover-perp`. Strategies share the account;
-Ohlryn does not rescale their weights to add up to one.
+**`capital_weight` caps the account capital a strategy can use at the moment it
+sizes a quantity.** The walkthrough uses `0.5` for `crossover-perp`. A portfolio
+rebalance never raises the quantities sized then while its orders go out.
+
+The share left over absorbs price moves and fees while orders are being sent. If
+prices rise, holdings can be worth more than the weight you set, and the
+rebalance still finishes as long as the free balance pays for the rest. If it
+does not, market orders stop with the amount needed and the amount available,
+and are tried again on the balance at that time. With a weight of `1` there is
+no such room, so a small price move or a fee can stop them.
+
+Strategies on one account share that room too. Ohlryn does not rescale their
+weights to add up to one.
 
 ## Where the inputs live
 

@@ -1473,7 +1473,6 @@ class EnsemblePositionManager(PositionManager):
         timestamp: datetime,
         tag: str | None = None,
         strategy_id: str | None = None,
-        target_budget: float | None = None,
         quantity: float | None = None,
         fill_style: FillStyle = FillStyle.MARKET,
     ) -> Order | None:
@@ -1503,24 +1502,12 @@ class EnsemblePositionManager(PositionManager):
             if stake_amount > available:
                 return None
             assert sid is not None, "strategy_id must be provided"
-            weight = self.strategy_weights[sid]
-            strategy_margin = self._get_strategy_used_margin(sid)
-            strategy_available = self.current_capital * weight - strategy_margin
-            if target_budget is not None:
-                # A portfolio transaction already fixes its equity budget. Mark
-                # retained slots instead of applying the realized-capital cap twice.
-                marked_margin = sum(
-                    p.current_amount
-                    * self._current_prices.get(p.pair, p.entry_price)
-                    * p.multiplier
-                    * self._account_rate(p.pair, timestamp)
-                    / p.leverage
-                    for _, owner, p in self.get_all_positions()
-                    if owner == sid and not self._cash_spot(p.pair)
-                )
-                strategy_available = target_budget - marked_margin
-            if stake_amount > strategy_available + 1e-10:
-                return None
+            if quantity is None:
+                weight = self.strategy_weights[sid]
+                strategy_margin = self._get_strategy_used_margin(sid)
+                strategy_available = self.current_capital * weight - strategy_margin
+                if stake_amount > strategy_available + 1e-10:
+                    return None
             return await self._increase_position(
                 trade, stake_amount, price, timestamp, tag, quantity=quantity
             )
@@ -1535,6 +1522,25 @@ class EnsemblePositionManager(PositionManager):
                 quantity=quantity,
             )
         return None
+
+    def quantity_cost(
+        self,
+        pair: str,
+        side: PositionSide,
+        quantity: float,
+        price: float,
+        timestamp: datetime,
+        leverage: float,
+        strategy_id: str,
+    ) -> tuple[float, float]:
+        """The margin and the fees that adding exactly ``quantity`` takes from free funds."""
+        value = (
+            quantity
+            * self._apply_slippage(price, side, strategy_id)
+            * self.instrument(pair).contract_size
+            * self._account_rate(pair, timestamp)
+        )
+        return value / leverage, self._calculate_fees(value, strategy_id)
 
     def _get_strategy_used_margin(self, strategy_id: str) -> float:
         """Stake committed by one strategy."""

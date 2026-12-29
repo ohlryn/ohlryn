@@ -620,9 +620,9 @@ SCENARIOS: tuple[Scenario, ...] = (
         description=(
             "The long/short portfolio charged its own higher commission and slippage, "
             "which the transaction's spend estimate does not price, and a minimum "
-            "quantity on one pair: transactions left short of their target retry on "
-            "later candles within their fixed budget and amounts. An undersized slot "
-            "stays out for the cycle while other slots trade."
+            "quantity on one pair: a transaction the balance cannot fund whole sends "
+            "no opening and retries its fixed amounts on later candles. An undersized "
+            "slot stays out for the cycle while other slots trade."
         ),
         rules=StrategyRules(2, 0.0, 0.0, None, None),
         pairs=("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT", "DDD/USDT:USDT"),

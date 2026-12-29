@@ -7,8 +7,8 @@
 //! which share of its capital. Every candle, before any position's own lifecycle,
 //! the loop prepares that target and walks the account toward it with the
 //! ordinary position manager: positions the target dropped or flipped close,
-//! then held slots shrink, then new slots open and held ones grow, all sized
-//! from one budget fixed when the target was first admitted. The strategy's
+//! then held slots shrink, then new slots open and held ones grow, all to the
+//! quantities sized when the target was first admitted. The strategy's
 //! pairs skip the individual entry and exit stages; liquidation, stops and take
 //! profits still apply to what it holds.
 //!
@@ -23,12 +23,13 @@ use crate::candle_cache::CandleCache;
 use crate::data::{self, DataFrame};
 use crate::position_manager::{AdjustResult, PositionManager};
 use crate::quantity::{quantity_delta, rule_at, QuantityError, QuantityRule};
-use crate::rebalance::{headroom_quantity, size_target, Funding, Holding, TargetSlot};
+use crate::rebalance::{size_target, Funding, Holding, TargetSlot};
 use crate::strategy::{IStrategy, StopLossContext, TakeProfitContext};
 use crate::trade::{PositionSide, StopLossTakeProfitContext};
 
 /// The tag a portfolio transaction puts on every order it places.
 const REBALANCE_TAG: &str = "portfolio_rebalance";
+const FUNDING_ROUNDING: f64 = 1e-9;
 
 /// Canonical portfolio sizing and candle-fill policy, resolved by the caller.
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
@@ -216,7 +217,6 @@ struct Target {
 #[derive(Debug, Clone)]
 struct Transaction {
     target_id: u64,
-    budget: f64,
     /// Quantity each slot is walked to, in target order.
     amounts: Vec<(usize, f64)>,
     // Frozen holdings that cannot be resized or closed at this rebalance.
@@ -545,10 +545,9 @@ impl<'a> PortfolioBook<'a> {
             let amounts = sized.amounts;
             let retained: HashMap<usize, PositionSide> =
                 sized.skipped.iter().filter_map(|&(pair, side)| side.map(|side| (pair, side))).collect();
-            run.transaction = Some(Transaction { target_id: target.id, budget, amounts, retained, complete: false, halted: false });
+            run.transaction = Some(Transaction { target_id: target.id, amounts, retained, complete: false, halted: false });
         }
         let transaction = run.transaction.clone().unwrap();
-        let budget = transaction.budget;
         let mut halted = false;
 
         // Positions the target dropped or flipped close first.
@@ -566,10 +565,13 @@ impl<'a> PortfolioBook<'a> {
             }
         }
 
-        // Amounts were fixed before the first close; every phase spends that one
-        // budget, opens included, after realized capital has moved.
         'phases: for adding in [false, true] {
             if adding {
+                pm.set_current_strategy(si);
+                let required = self.remaining_cost(pm, si, candle, &target, &transaction, leverage)?;
+                if required > (pm.current_capital - pm.get_used_margin()) * (1.0 + FUNDING_ROUNDING) {
+                    break;
+                }
                 for slot in &target.slots {
                     pm.set_current_strategy(si);
                     if !candle.can_order(si, run.local(slot.pair), slot.pair) {
@@ -582,15 +584,7 @@ impl<'a> PortfolioBook<'a> {
                     let price = prices[slot.pair];
                     let rule = self.rule(pair_name, candle.current_time);
                     let Some(wanted) = transaction.amount(slot.pair) else { continue };
-                    let opening = headroom_quantity(
-                        wanted,
-                        budget - marked(pm, si, prices),
-                        f64::from(leverage),
-                        price * (1.0 + slippage),
-                        price,
-                        &rule,
-                    )
-                    .map_err(run_error)?;
+                    let opening = rule.normalize(wanted, price, true).map_err(run_error)?;
                     if opening == 0.0 {
                         continue;
                     }
@@ -630,7 +624,6 @@ impl<'a> PortfolioBook<'a> {
                 if transaction.retained.contains_key(&slot.pair) || position.side != slot.side {
                     continue;
                 }
-                let position_leverage = position.leverage;
                 let delta = quantity_delta(transaction.amount(slot.pair).unwrap(), position.current_amount);
                 if (delta > 0.0) != adding || delta.abs() <= 1e-10 {
                     continue;
@@ -638,24 +631,9 @@ impl<'a> PortfolioBook<'a> {
                 let pair_name = candle.all_pairs[slot.pair].as_str();
                 let price = prices[slot.pair];
                 let rule = self.rule(pair_name, candle.current_time);
-                let tradable = rule.normalize(delta.abs(), price, true).map_err(run_error)?;
-                if tradable == 0.0 {
+                let quantity = rule.normalize(delta.abs(), price, true).map_err(run_error)?;
+                if quantity == 0.0 {
                     continue;
-                }
-                let mut quantity = tradable;
-                if adding {
-                    quantity = headroom_quantity(
-                        quantity,
-                        budget - marked(pm, si, prices),
-                        f64::from(position_leverage),
-                        price * (1.0 + slippage),
-                        price,
-                        &rule,
-                    )
-                    .map_err(run_error)?;
-                    if quantity == 0.0 {
-                        continue;
-                    }
                 }
                 let local = run.local(slot.pair);
                 let result = pm.adjust_position_quantity(
@@ -665,8 +643,6 @@ impl<'a> PortfolioBook<'a> {
                     price,
                     now,
                     Some(REBALANCE_TAG),
-                    Some(budget),
-                    prices,
                 );
                 if matches!(result, AdjustResult::Ok) {
                     reprotect(pm, strategy, candle, si, local, slot.pair, price);
@@ -681,10 +657,7 @@ impl<'a> PortfolioBook<'a> {
 
         pm.set_current_strategy(si);
         let positions = pm.book_positions(si);
-        let mut complete = self.matches(pm, si, candle, &target, &transaction, &positions)?;
-        if marked(pm, si, prices) > budget + 1e-10 {
-            complete = false;
-        }
+        let complete = self.matches(pm, si, candle, &target, &transaction, &positions)?;
         let stored = run.transaction.as_mut().unwrap();
         stored.complete = complete;
         stored.halted |= halted;
@@ -828,6 +801,43 @@ impl<'a> PortfolioBook<'a> {
         Ok(Some(target))
     }
 
+    /// Canonical `_remaining_cost`: free funds that admit every opening, then
+    /// every increase, still missing at this candle's prices.
+    fn remaining_cost(
+        &self,
+        pm: &PositionManager,
+        si: usize,
+        candle: &PortfolioCandle<'_>,
+        target: &Target,
+        transaction: &Transaction,
+        leverage: i32,
+    ) -> Result<f64, Box<dyn std::error::Error>> {
+        let (openings, increases): (Vec<_>, Vec<_>) = target
+            .slots
+            .iter()
+            .filter(|slot| !transaction.retained.contains_key(&slot.pair))
+            .filter_map(|slot| Some((slot, transaction.amount(slot.pair)?, pm.position_of(slot.pair, si))))
+            .filter(|(slot, _, position)| position.is_none_or(|position| position.side == slot.side))
+            .partition(|(_, _, position)| position.is_none());
+        let (mut required, mut spent) = (0.0_f64, 0.0);
+        for (slot, amount, position) in openings.into_iter().chain(increases) {
+            let held = position.map_or(0.0, |position| position.current_amount);
+            let leverage = f64::from(position.map_or(leverage, |position| position.leverage));
+            let price = candle.prices[slot.pair];
+            let quantity = self
+                .rule(&candle.all_pairs[slot.pair], candle.current_time)
+                .normalize(quantity_delta(amount, held).max(0.0), price, true)
+                .map_err(run_error)?;
+            if quantity == 0.0 {
+                continue;
+            }
+            let (margin, fees) = pm.quantity_cost(slot.side, quantity, price, leverage);
+            required = required.max(spent + margin);
+            spent += margin + fees;
+        }
+        Ok(required)
+    }
+
     /// Canonical `_matches`: the strategy holds every slot on its side, each
     /// within an untradable remainder of its amount, and nothing else.
     fn matches(
@@ -922,17 +932,6 @@ fn validate_target(weights: &[PortfolioWeight], cash_weight: f64, data: &Portfol
         return Err("portfolio weights must sum to one".to_string());
     }
     Ok(())
-}
-
-/// Margin the strategy's open slots hold at the current marks.
-fn marked(pm: &PositionManager, si: usize, prices: &[f64]) -> f64 {
-    pm.book_positions(si)
-        .into_iter()
-        .map(|pair| {
-            let position = pm.position_of(pair, si).unwrap();
-            position.current_amount * prices[pair] / position.leverage as f64
-        })
-        .sum()
 }
 
 /// The engine's close notifies the strategy, as every engine close does.

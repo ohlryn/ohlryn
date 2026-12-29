@@ -3260,26 +3260,23 @@ async def test_a_quote_whose_acknowledgement_was_lost_is_never_placed_twice():
     assert run.driver._portfolio.state["status"] == "COMPLETE"
 
 
-async def test_a_requote_is_held_to_the_budget_at_its_limit_not_at_the_price():
+async def test_a_requote_after_a_rise_keeps_the_sized_quantity_the_balance_covers():
     run = limit_run(LimitOnlyVenue(0, 0))
     run.venue.equity = run.venue.margin_ceiling = 2001 / 0.95
     await run.start()
     assert [c.amount for c in await ticks_until_orders(run, 2)] == [9, 9]
 
-    # 9 at the ceiling's 111.45 leaves 997.95 of the 2001 budget: 8.95 shares,
-    # where the price alone (110.90) would have left room for a ninth.
+    assert run.driver._portfolio.state["budget"] < 18 * 111.45 < run.venue.margin_ceiling
     await withdraw_at_deadline(run, price=110.9)
     second = await ticks_until_orders(run, 2)
 
     assert [(c.symbol, c.price, c.amount) for c in second] == [
         (PAIRS[0], 111.23, 9),
-        (PAIRS[1], 111.23, 8),
+        (PAIRS[1], 111.23, 9),
     ]
 
 
-async def test_a_held_quote_is_planned_again_at_the_size_its_price_then_funds():
-    """Repricing a held order alone would keep a size the budget no longer covers."""
-
+async def test_a_held_quote_is_planned_again_at_the_price_then():
     from ohlryn.live.errors import AmbiguousOrderSubmission
 
     class LosesTheFirstAnswer(LimitOnlyVenue):
@@ -3303,12 +3300,10 @@ async def test_a_held_quote_is_planned_again_at_the_size_its_price_then_funds():
     await withdraw_at_deadline(run, price=110.9)
     await ticks_until_orders(run, 2)
 
-    # Planned at 100.10 for nine; at 110.90 the budget funds nine and then
-    # eight, the withdrawn one quoted a step wider and the never-sent one at the first.
     assert [(c.symbol, c.price, c.amount) for c in run.commands] == [
         (PAIRS[0], 100.1, 9),
         (PAIRS[0], 111.23, 9),
-        (PAIRS[1], 111.01, 8),
+        (PAIRS[1], 111.01, 9),
     ]
 
 
