@@ -74,7 +74,6 @@ def test_kernel_drift_restarts_and_inspects_existing_release_without_rewriting_i
             assert field in restarted.stderr
             assert manifest["dependencies"]["target"][field] in restarted.stderr
             assert value in restarted.stderr
-        assert "release integrity check failed" not in restarted.stderr
     assert {name: (release / name).read_bytes() for name in before} == before
     cold = _host_with_target(
         result,
@@ -363,16 +362,19 @@ def test_reuse_refuses_mutated_wheel_without_repair(tmp_path):
         with pytest.raises(subprocess.CalledProcessError):
             operation()
     assert changed.read_text() == "raise AssertionError('tampered')"
-    # A restart is not a new deployment: it reports the difference and runs.
-    restarted = subprocess.run([result["ohlryn"]], capture_output=True, text=True)
-    assert "release integrity check failed" in restarted.stderr
-    assert "changed site/ohlryn/cli.py" in restarted.stderr
-    assert "AssertionError('tampered')" in restarted.stderr
     assert Path(result["release"]).exists()
 
 
 def test_strategy_wheel_is_on_launcher_path_and_is_verified(tmp_path):
-    from ohlryn.deployment import EngineWheel, build_capsule, materialize_capsule, runtime_target
+    import pytest
+
+    from ohlryn.deployment import (
+        EngineWheel,
+        build_capsule,
+        inspect_materialization,
+        materialize_capsule,
+        runtime_target,
+    )
 
     engine = EngineWheel.from_path(wheel(tmp_path / "engine"), git_ref="a" * 40)
     strategy = wheel(tmp_path / "strategy", "external", name="sample_strategy", version="1.0.0")
@@ -405,16 +407,11 @@ def test_strategy_wheel_is_on_launcher_path_and_is_verified(tmp_path):
     )
     installed.chmod(0o644)
     installed.write_text("LABEL = 'changed strategy'")
-    restarted = subprocess.run(
-        [result["python"], "-c", "import sample_strategy;print(sample_strategy.LABEL)"],
-        capture_output=True,
-        text=True,
-    )
-    assert restarted.stdout.strip() == "changed strategy"
-    assert "immutable runtime layer differs" in restarted.stderr
+    with pytest.raises(subprocess.CalledProcessError):
+        inspect_materialization(result["release"])
 
 
-def test_launch_warns_on_changed_layers_but_rejects_changed_bootstrap(tmp_path):
+def test_launch_reads_no_layer_files_but_rejects_a_changed_bootstrap(tmp_path):
     from pathlib import Path
 
     from ohlryn.deployment import materialize_capsule
@@ -422,35 +419,17 @@ def test_launch_warns_on_changed_layers_but_rejects_changed_bootstrap(tmp_path):
     source, manifest = capsule(tmp_path)
     result = materialize_capsule(source, tmp_path / "runtime", expected_digest=manifest["digest"])
     release = Path(result["release"])
-    dependency = next(
-        Path(result["dependency_environment"]).glob(
-            "lib/python*/site-packages/packaging/__init__.py"
-        )
+    probe = [result["python"], "-c", "print('executed')"]
+    unread = next(
+        Path(result["dependency_environment"]).glob("lib/python*/site-packages/packaging/tags.py")
     )
-    probe = "import os;print(os.environ.get('OHLRYN_RUNTIME_INTEGRITY_WARNING', ''))"
-    for path in [
-        release / "payload/workspace/strategies/sample.py",
-        dependency,
-        release / "receipt.json",
-    ]:
-        original = path.read_bytes()
-        path.write_bytes(original + b"\n# changed\n")
-        restarted = subprocess.run([result["python"], "-c", probe], capture_output=True, text=True)
-        assert restarted.returncode == 0
-        assert "release integrity check failed" in restarted.stderr
-        assert restarted.stdout.strip(), "the running process was not told"
-        path.write_bytes(original)
-    # The bootstrap is the code doing the checking; it stays strict.
+    unread.chmod(0)
+    launched = subprocess.run(probe, capture_output=True, text=True)
+    assert (launched.returncode, launched.stdout, launched.stderr) == (0, "executed\n", "")
     bootstrap = release / "payload/bootstrap/host.pyz"
-    original = bootstrap.read_bytes()
-    bootstrap.write_bytes(original + b"\n# changed\n")
-    failed = subprocess.run(
-        [result["python"], "-c", "print('executed')"], capture_output=True, text=True
-    )
+    bootstrap.write_bytes(bootstrap.read_bytes() + b"\n# changed\n")
+    failed = subprocess.run(probe, capture_output=True, text=True)
     assert failed.returncode != 0 and "executed" not in failed.stdout
-    bootstrap.write_bytes(original)
-    clean = subprocess.run([result["python"], "-c", probe], capture_output=True, text=True)
-    assert clean.stdout.strip() == "" and clean.stderr == ""
 
 
 def test_target_drift_and_wheel_tampering_fail_before_runtime_root_is_created(tmp_path):
@@ -514,7 +493,7 @@ def test_ambient_pythonpath_cannot_replace_capsule_engine(tmp_path):
     assert output.strip() == "first"
 
 
-def test_dependency_startup_hooks_never_execute_before_verification(tmp_path):
+def test_dependency_startup_hooks_never_execute(tmp_path):
     from pathlib import Path
 
     from ohlryn.deployment import materialize_capsule
@@ -528,7 +507,7 @@ def test_dependency_startup_hooks_never_execute_before_verification(tmp_path):
     (site / "sitecustomize.py").write_text(hook)
     (site / "injected.pth").write_text(hook)
     restarted = subprocess.run([result["ohlryn"]], capture_output=True, text=True)
-    assert "added" in restarted.stderr and "injected.pth" in restarted.stderr
+    assert restarted.stdout.strip() == "first"
     assert not marker.exists(), "Python startup hooks ran in the runtime interpreter"
 
 
@@ -592,13 +571,15 @@ def test_a_bytecode_cache_left_in_a_layer_is_not_a_difference(tmp_path):
     source, manifest = capsule(tmp_path)
     result = materialize_capsule(source, tmp_path / "runtime", expected_digest=manifest["digest"])
     site = next(Path(result["dependency_environment"]).glob("lib/python*/site-packages/packaging"))
-    site.chmod(0o755)
     cache = site / "__pycache__"
-    cache.mkdir()
-    (cache / "version.cpython-312.pyc").write_bytes(b"stale")
-    site.chmod(0o555)
+    recorded = sorted(cache.iterdir())
+    cache.chmod(0o755)
+    stray = cache / "stray.cpython-312.pyc"
+    stray.write_bytes(b"stale")
+    cache.chmod(0o555)
     assert inspect_materialization(result["release"])["receipt"] == result["receipt"]
-    assert not cache.exists()
+    assert not stray.exists()
+    assert sorted(cache.iterdir()) == recorded
     clean = subprocess.run([result["ohlryn"]], capture_output=True, text=True)
     assert clean.stdout.strip() == "first" and clean.stderr == ""
     # Anything that is not a bytecode cache is still a difference.
@@ -644,18 +625,34 @@ def test_launch_still_refuses_a_release_outside_its_managed_root(tmp_path):
     assert Path(result["release"]).exists()
 
 
-def test_a_capsule_is_built_without_the_bytecode_promise_and_installed_uncompiled(tmp_path):
+def test_a_release_imports_its_dependencies_from_recorded_bytecode(tmp_path):
     from pathlib import Path
 
     from ohlryn.deployment import materialize_capsule
 
     source, manifest = capsule(tmp_path)
-    assert "bytecode" not in manifest["dependencies"]
+    assert manifest["dependencies"]["bytecode"] == "compiled"
     result = materialize_capsule(source, tmp_path / "runtime", expected_digest=manifest["digest"])
-    recorded = json.loads((Path(result["dependency_environment"]) / ".complete.json").read_bytes())[
-        "files"
-    ]
-    assert not any(name.endswith(".pyc") for name in recorded)
+    environment = Path(result["dependency_environment"])
+    recorded = json.loads((environment / ".complete.json").read_bytes())["files"]
+    traced = subprocess.run(
+        [
+            result["python"],
+            "-c",
+            "import importlib.machinery as m;"
+            "compiled=[];original=m.SourceFileLoader.source_to_code;"
+            "m.SourceFileLoader.source_to_code="
+            "lambda self,data,path,**k:(compiled.append(path),original(self,data,path,**k))[1];"
+            "import packaging.version as v;print(v.__cached__);"
+            "print([p for p in compiled if 'packaging' in p])",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    cached, compiled = traced.stdout.splitlines()
+    assert Path(cached).relative_to(environment).as_posix() in recorded
+    assert compiled == "[]"
 
 
 def test_a_check_leases_its_release_and_releasing_keeps_it_for_the_next_build(tmp_path):
@@ -717,8 +714,7 @@ def test_a_release_whose_layer_was_removed_is_materialized_again_not_just_inspec
     assert Path(again["release"]).is_dir()
 
 
-def _promising_bytecode(source, output):
-    """The same capsule as a CLI that compiled dependency bytecode would have sealed it."""
+def _without_bytecode(source, output):
     import shutil
 
     from ohlryn.deployment import read_artifact, seal
@@ -727,39 +723,37 @@ def _promising_bytecode(source, output):
     shutil.copytree(source, output)
     capsule = read_artifact(source / "capsule.json")
     unsigned = {key: value for key, value in capsule.items() if key != "digest"}
-    marked = seal({**unsigned, "dependencies": {**capsule["dependencies"], "bytecode": "compiled"}})
-    (output / "capsule.json").write_bytes(canonical_bytes(marked))
-    return output, marked
+    dependencies = {k: v for k, v in capsule["dependencies"].items() if k != "bytecode"}
+    unmarked = seal({**unsigned, "dependencies": dependencies})
+    (output / "capsule.json").write_bytes(canonical_bytes(unmarked))
+    return output, unmarked
 
 
-def test_a_capsule_promising_bytecode_keeps_its_own_compiled_environment(tmp_path):
-    """Capsules built while bytecode was compiled are still deployed, beside new ones."""
+def test_an_installed_uncompiled_environment_is_left_beside_the_compiled_one(tmp_path):
     from pathlib import Path
 
     from ohlryn.deployment import collect_garbage, inspect_materialization, materialize_capsule
 
-    source, plain = capsule(tmp_path)
-    marked_source, marked = _promising_bytecode(source, tmp_path / "marked-capsule")
+    source, marked = capsule(tmp_path)
+    old_source, old = _without_bytecode(source, tmp_path / "old-capsule")
     root = tmp_path / "runtime"
 
-    compiled = materialize_capsule(marked_source, root, expected_digest=marked["digest"])
-    compiled_environment = Path(compiled["dependency_environment"])
-    compiled_record = (compiled_environment / ".complete.json").read_bytes()
-    assert any(name.endswith(".pyc") for name in json.loads(compiled_record)["files"])
+    before = materialize_capsule(old_source, root, expected_digest=old["digest"])
+    old_environment = Path(before["dependency_environment"])
+    old_record = (old_environment / ".complete.json").read_bytes()
+    assert not any(name.endswith(".pyc") for name in json.loads(old_record)["files"])
 
-    uncompiled = materialize_capsule(source, root, expected_digest=plain["digest"])
-    uncompiled_environment = Path(uncompiled["dependency_environment"])
+    after = materialize_capsule(source, root, expected_digest=marked["digest"])
+    new_environment = Path(after["dependency_environment"])
 
-    # The plain capsule never takes over the compiled environment, nor changes it.
-    assert uncompiled_environment != compiled_environment
-    assert uncompiled["dependency_cache_hit"] is False
-    assert (compiled_environment / ".complete.json").read_bytes() == compiled_record
-    assert inspect_materialization(compiled["release"])["receipt"] == compiled["receipt"]
-    assert subprocess.check_output([compiled["ohlryn"]], text=True).strip() == "first"
-    assert subprocess.check_output([uncompiled["ohlryn"]], text=True).strip() == "first"
+    assert new_environment != old_environment
+    assert after["dependency_cache_hit"] is False
+    assert (old_environment / ".complete.json").read_bytes() == old_record
+    assert inspect_materialization(before["release"])["receipt"] == before["receipt"]
+    assert subprocess.check_output([before["ohlryn"]], text=True).strip() == "first"
+    assert subprocess.check_output([after["ohlryn"]], text=True).strip() == "first"
 
-    # Collection protects each release's own environment by its own key.
-    collect_garbage(root, min_age_seconds=0, protected_capsules=frozenset({plain["digest"]}))
-    assert not Path(compiled["release"]).exists() and not compiled_environment.exists()
-    assert uncompiled_environment.is_dir()
-    assert inspect_materialization(uncompiled["release"])["receipt"] == uncompiled["receipt"]
+    collect_garbage(root, min_age_seconds=0, protected_capsules=frozenset({marked["digest"]}))
+    assert not Path(before["release"]).exists() and not old_environment.exists()
+    assert new_environment.is_dir()
+    assert inspect_materialization(after["release"])["receipt"] == after["receipt"]

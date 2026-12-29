@@ -89,15 +89,18 @@ implementation, ABI, CPU, OS and platform-tag changes still fail.
 Missing,
 unknown or invalid target fields also fail. Capsule, dependency and receipt
 digests retain their original target; these documents are never resealed for a
-kernel update. Materialize/inspect still verify payload, installed dependency,
-wheel and launcher bytes; restart keeps its existing integrity-warning policy.
+kernel update. Materialize/inspect verify payload, installed dependency, wheel and launcher
+bytes. Starting a release checks only the bootstrap, the capsule identity and the
+target; it does not read the installed files again. Releases built by earlier
+versions keep their own launcher, which still compares every file on each start
+and reports a difference without stopping.
 
 This behavior belongs to the bootstrap shipped inside a capsule. Upgrading the
 operator's CLI does not replace an older release's immutable bootstrap. A release
 whose bootstrap still rejects kernel drift needs a newly built and explicitly
 deployed candidate; do not edit its stored capsule, receipt or launcher.
 
-Releases run with `-B` and compile imports at startup. Older capsules marked `"bytecode": "compiled"` retain their precompiled environment on deployment and rollback. Unmarked capsules reuse a matching uncompiled environment.
+Dependencies are compiled once, when their environment is installed, and releases run with `-B`, so starting a bot or a server command reads the compiled files and writes none. New capsules are marked `"bytecode": "compiled"`, and the marker is part of the environment's name: the first deploy of such a capsule installs a new environment, and later ones with the same dependencies reuse it. An uncompiled environment already on the server is never changed; unmarked capsules keep deploying and rolling back with it.
 
 `local` means **where the process executes**, not paper trading or a testnet.
 The assembled bot has orders enabled and a live endpoint by default; a bot
@@ -489,8 +492,8 @@ with `server = "local"` can be planned and have a candidate built locally, but
 **Remote deployment**
 
 1. Send the capsule and sealed candidate together, then the verified run. Check each file’s digest on the target and verify managed environment files individually.
-2. Install the release and run `live doctor`. Activate the candidate, back up the unit to `.before` and check the needrestart exclusion.
-3. **Starting a bot with apply can authorize its first entry.** Just before restart, apply arms only a new runtime with no previous latch (`uninitialized`). Disabled bots (`enabled = false`) and unreadable latches stay untouched. Existing incidents require `live safety re-arm` with the incident ID. [Safety controls](live-safety.md#runtime-safety-controls)
+2. Install the release and run `live doctor`. Only after it passes, register and activate the candidate in one step, back up the unit to `.before` and check the needrestart exclusion.
+3. **Starting a bot with apply can authorize its first entry.** Just before restart, apply arms only a new runtime with no previous latch (`uninitialized`). A bot whose ledger already records a latch skips this without starting Python. Disabled bots (`enabled = false`) and unreadable latches stay untouched. Existing incidents require `live safety re-arm` with the incident ID. [Safety controls](live-safety.md#runtime-safety-controls)
 
 **Check the result**
 

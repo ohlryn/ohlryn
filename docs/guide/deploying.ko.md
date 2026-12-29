@@ -83,15 +83,17 @@ jq '.stages[] | {name, seconds, outcome}' <candidate_root>/build-records/<record
 
 누락·알 수 없는·유효하지 않은 target 필드도 거절한다. Capsule·dependency·receipt의
 digest에는 원래 target을 유지하며 커널 변경 때문에 문서를 다시 봉인하지 않는다.
-Materialize/inspect는 payload·설치 의존성·wheel·launcher bytes를 계속 검증하고,
-restart는 기존 integrity-warning 정책을 유지한다.
+Materialize/inspect는 payload·설치 의존성·wheel·launcher bytes를 검증한다.
+릴리스를 시작할 때는 bootstrap, capsule 신원, target만 확인하고 설치된 파일은 다시 읽지
+않는다. 이전 버전으로 만든 릴리스는 자기 launcher를 그대로 쓰므로, 시작할 때마다 모든
+파일을 대조하고 다르면 멈추지 않고 알린다.
 
 이 동작은 capsule 안에 포함된 bootstrap에 속한다. 운영자 CLI를 업그레이드해도
 기존 release의 불변 bootstrap은 교체되지 않는다. 커널 변경을 거절하는 이전
 bootstrap의 release에는 새 후보를 빌드해 명시적으로 배포해야 한다.
 저장된 capsule·receipt·launcher를 직접 수정하지 않는다.
 
-릴리스는 `-B`로 실행하며 시작할 때 가져온 모듈을 컴파일합니다. 기존 패키지에 `"bytecode": "compiled"`가 있으면 배포·롤백 시 해당 패키지의 사전 컴파일 환경을 유지합니다. 표시가 없으면 같은 의존성의 미컴파일 환경을 재사용합니다.
+의존성은 환경을 설치할 때 한 번 컴파일합니다. 릴리스는 `-B`로 실행하므로 봇과 서버 명령은 컴파일된 파일을 읽기만 하고 새로 쓰지 않습니다. 새 패키지에는 `"bytecode": "compiled"` 표시가 붙고 이 표시는 환경 이름에 들어갑니다. 그래서 이런 패키지의 첫 배포는 환경을 새로 설치하고, 의존성이 같은 다음 배포부터 재사용합니다. 서버에 이미 있는 미컴파일 환경은 바꾸지 않으며, 표시가 없는 패키지는 그 환경으로 계속 배포·롤백합니다.
 
 `local`은 **실행 위치**이며 paper 거래나 testnet이 아니다. 조립된 봇은 기본적으로
 주문이 enabled이고 실거래 endpoint를 사용한다. environment 파일이 `ACCOUNT=paper`라고
@@ -442,8 +444,8 @@ ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest> --yes
 **원격 배포 순서**
 
 1. 패키지와 봉인된 후보, 검증 실행을 두 묶음으로 보냅니다. 대상에서 파일별 지문을 대조하고 환경 파일은 개별 검증합니다.
-2. 릴리스를 설치하고 `live doctor`를 실행합니다. 후보 활성화 후 서비스 설정을 `.before`에 백업하고 needrestart 제외를 확인합니다.
-3. **봇을 시작하는 배포는 첫 진입을 허용할 수 있습니다.** 재시작 직전에 처음 만든 런타임의 `uninitialized` 잠금만 해제합니다. `enabled = false`이거나 잠금을 읽지 못하면 해제하지 않습니다. 기존 사고는 해당 ID로 `live safety re-arm`해야 합니다. [안전 제어](live-safety.md#실행-중-안전-제어)
+2. 릴리스를 설치하고 `live doctor`를 실행합니다. 통과한 뒤에만 후보 등록과 활성화를 한 번에 하고, 서비스 설정을 `.before`에 백업하고 needrestart 제외를 확인합니다.
+3. **봇을 시작하는 배포는 첫 진입을 허용할 수 있습니다.** 재시작 직전에 처음 만든 런타임의 `uninitialized` 잠금만 해제합니다. 장부에 잠금 기록이 있는 봇은 Python을 띄우지 않고 넘어갑니다. `enabled = false`이거나 잠금을 읽지 못하면 해제하지 않습니다. 기존 사고는 해당 ID로 `live safety re-arm`해야 합니다. [안전 제어](live-safety.md#실행-중-안전-제어)
 
 **결과 확인**
 

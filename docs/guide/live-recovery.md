@@ -156,9 +156,9 @@ is not a manifest field; `--candidate <digest>` selects a previously built one.
 The remote order is **ship, check, then restart**:
 
 1. ship and verify the immutable capsule and candidate;
-2. materialize the release and register it;
+2. materialize the release;
 3. run `live doctor` while the old process still runs;
-4. activate the candidate and install the systemd unit;
+4. register and activate the candidate and install the systemd unit;
 5. install and verify the needrestart exclusion;
 6. restart and wait until the run prints that it finished starting (recovery
    passed, every strategy started) while the same unit process stays active.

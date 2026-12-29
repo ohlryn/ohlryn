@@ -147,7 +147,7 @@ def test_candidate_plan_checks_before_activate_and_restart(tmp_path: Path) -> No
 
     assert MATERIALIZE_STEP_LABEL in labels
     assert labels.index("assemble the new release without running it") < labels.index(
-        "activate the candidate for bot_a"
+        "register and activate the candidate for bot_a"
     )
     assert labels.index("verify the needrestart exclusion") < labels.index(
         "restart the bot on the new release"
@@ -176,9 +176,9 @@ def test_a_plan_that_starts_the_bot_arms_a_runtime_never_armed(tmp_path: Path) -
     )
     argv = plan.steps[labels.index(ARM_NEW_RUNTIME_LABEL)].argv
     release = candidate["capsule"]["digest"]
-    assert f"/srv/ohlryn/runtime/releases/{release}/bin/python" in argv[-1]
-    # The runtime directory the assembled document names for this bot.
-    assert argv[-1].endswith("/srv/ohlryn/bot-a")
+    words = shlex.split(argv[-1])
+    assert f"/srv/ohlryn/runtime/releases/{release}/bin/python" in words
+    assert "/srv/ohlryn/bot-a" in words
 
 
 def test_a_bot_declared_off_is_not_armed(tmp_path: Path) -> None:
@@ -200,72 +200,121 @@ def test_a_bot_declared_off_is_not_armed(tmp_path: Path) -> None:
     assert ARM_NEW_RUNTIME_LABEL not in [step.label for step in plan.steps]
 
 
-def _arm(runtime: Path) -> str:
-    """Run the arm step's script, as the release runs it, against ``runtime``."""
-
+def _arm(runtime: Path) -> tuple[str, bool]:
     import sys
 
-    from ohlryn.application.live.rollout import _ARM_NEW_RUNTIME_SCRIPT
+    from ohlryn.application.live.deploy import ServerSettings
+    from ohlryn.application.live.rollout import _arm_new_runtime_step
 
-    finished = subprocess.run(
-        [sys.executable, "-c", _ARM_NEW_RUNTIME_SCRIPT, str(runtime)],
-        check=True,
-        capture_output=True,
-        text=True,
+    launched = runtime.parent / "launched"
+    launched.unlink(missing_ok=True)
+    python = runtime.parent / "python"
+    python.write_text(
+        f'#!/bin/sh\ntouch {shlex.quote(str(launched))}\nexec {shlex.quote(sys.executable)} "$@"\n'
     )
-    return finished.stdout
+    python.chmod(0o755)
+    root = PurePosixPath(runtime.parent.as_posix())
+    server = ServerSettings("s", "s", None, "ops", "ohlryn", root / "runtime", root / "reference")
+    step = _arm_new_runtime_step(
+        server, SimpleNamespace(name=runtime.name), PurePosixPath(python.as_posix())
+    )
+    finished = subprocess.run(
+        ["sh", "-c", step.argv[2]], check=True, capture_output=True, text=True
+    )
+    return finished.stdout, launched.exists()
 
 
-def test_the_arm_step_arms_only_a_runtime_that_has_no_latch(tmp_path: Path) -> None:
-    """새 디렉터리만 켜고, 켜진 것·사고로 잠긴 것은 그대로 둔다."""
-
+def _latch(runtime: Path):
     import asyncio
 
     from ohlryn.application.live.safety import LedgerSafetyRepository
 
-    fresh = tmp_path / "fresh"
-    fresh.mkdir()
-    assert "armed a runtime that was never armed" in _arm(fresh)
-    armed = asyncio.run(LedgerSafetyRepository(fresh).status())
+    return asyncio.run(LedgerSafetyRepository(runtime).status())
+
+
+def test_the_arm_step_arms_only_a_runtime_that_has_no_latch(tmp_path: Path) -> None:
+    import asyncio
+
+    from ohlryn.application.live.safety import LedgerSafetyRepository
+
+    runtime = tmp_path / "bot-a"
+
+    output, launched = _arm(runtime)
+    armed = _latch(runtime)
+    assert launched and "armed a runtime that was never armed" in output
     assert armed.exposure_allowed and armed.revision == 1
 
-    # Running already: a second apply changes nothing.
-    assert "never armed" not in _arm(fresh)
-    assert asyncio.run(LedgerSafetyRepository(fresh).status()) == armed
+    assert _arm(runtime)[1] is False
+    assert _latch(runtime) == armed
 
-    # An incident's halt waits for its own re-arm.
     halted = asyncio.run(
-        LedgerSafetyRepository(fresh).halt(
+        LedgerSafetyRepository(runtime).halt(
             trigger="operator", source="test", reason="account observation degraded"
         )
     )
-    output = _arm(fresh)
-    assert "never armed" not in output and "entry-halted" in output
-    assert asyncio.run(LedgerSafetyRepository(fresh).status()) == halted
+    assert _arm(runtime)[1] is False
+    assert _latch(runtime) == halted
 
 
-def test_the_arm_step_leaves_a_latch_it_cannot_read(tmp_path: Path) -> None:
-    """읽을 수 없는 잠금은 새 것으로 보지 않고 그대로 둔다."""
-
+def test_the_arm_step_sees_a_halt_a_running_bot_has_not_checkpointed(tmp_path: Path) -> None:
     import asyncio
     import sqlite3
 
-    from ohlryn.application.live.safety import SAFETY_STATE_KEY, LedgerSafetyRepository
+    from ohlryn.application.live.safety import LedgerSafetyRepository
 
-    runtime = tmp_path / "runtime"
+    runtime = tmp_path / "bot-a"
     runtime.mkdir()
-    _arm(runtime)
-    connection = sqlite3.connect(runtime / "trades.db")
-    connection.execute(
-        "UPDATE control_state SET value = ? WHERE key = ?", ("{not json", SAFETY_STATE_KEY)
+    running = sqlite3.connect(runtime / "trades.db")
+    running.execute("PRAGMA journal_mode = WAL")
+    running.execute("CREATE TABLE trades (id INTEGER)")
+    halted = asyncio.run(
+        LedgerSafetyRepository(runtime).halt(trigger="operator", source="test", reason="stop")
     )
-    connection.commit()
-    connection.close()
 
-    output = _arm(runtime)
+    assert _arm(runtime)[1] is False
+    assert _latch(runtime) == halted
+    running.close()
 
-    assert "never armed" not in output and "corrupt" in output
-    assert not asyncio.run(LedgerSafetyRepository(runtime).status()).exposure_allowed
+
+def test_the_arm_step_arms_a_ledger_that_never_held_a_latch(tmp_path: Path) -> None:
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+
+    runtime = tmp_path / "bot-a"
+    runtime.mkdir()
+    store = SqliteTradeStore(runtime / "trades.db")
+    store.close()
+
+    output, launched = _arm(runtime)
+
+    assert launched and "armed a runtime that was never armed" in output
+    assert _latch(runtime).exposure_allowed
+
+
+@pytest.mark.parametrize("damage", ["row", "file", "permissions"])
+def test_the_arm_step_leaves_a_latch_it_cannot_read(tmp_path: Path, damage: str) -> None:
+    import sqlite3
+
+    from ohlryn.application.live.safety import SAFETY_STATE_KEY
+
+    runtime = tmp_path / "bot-a"
+    _arm(runtime)
+    ledger = runtime / "trades.db"
+    if damage == "row":
+        connection = sqlite3.connect(ledger)
+        connection.execute(
+            "UPDATE control_state SET value = ? WHERE key = ?", ("{not json", SAFETY_STATE_KEY)
+        )
+        connection.commit()
+        connection.close()
+    elif damage == "file":
+        ledger.write_bytes(b"not a database" * 100)
+    else:
+        ledger.chmod(0)
+
+    output, _launched = _arm(runtime)
+
+    assert "never armed" not in output
+    assert not _latch(runtime).exposure_allowed
 
 
 #: The signal timeout in these tests, shorter than the real one so a silent bot
@@ -859,7 +908,9 @@ def test_completed_receipt_is_uploaded_atomically_under_the_server_managed_root(
 def test_activate_step_receives_candidate_digest_not_capsule_digest(tmp_path: Path) -> None:
     plan, candidate = _plan(tmp_path)
     assert candidate["digest"] != candidate["capsule"]["digest"]
-    activate = next(step for step in plan.steps if step.label == "activate the candidate for bot_a")
+    activate = next(
+        step for step in plan.steps if step.label == "register and activate the candidate for bot_a"
+    )
 
     assert shlex.split(activate.argv[2])[-1] == candidate["digest"]
 
@@ -871,9 +922,8 @@ def test_candidate_plan_orders_publish_check_activate_and_restart(tmp_path: Path
     assert (
         labels.index(_SHIP_CAPSULE)
         < labels.index(MATERIALIZE_STEP_LABEL)
-        < labels.index("register the candidate for bot_a")
         < labels.index("assemble the new release without running it")
-        < labels.index("activate the candidate for bot_a")
+        < labels.index("register and activate the candidate for bot_a")
         < labels.index("restart the bot on the new release")
     )
 
@@ -1520,7 +1570,7 @@ def test_a_failure_says_what_it_left_running_by_where_it_stopped(tmp_path: Path)
 
     plan, candidate = _plan(tmp_path)
     labels = [step.label for step in plan.steps]
-    gate = labels.index("activate the candidate for bot_a")
+    gate = labels.index("register and activate the candidate for bot_a")
     restart = labels.index("restart the bot on the new release")
     previous = "b" * 64
 

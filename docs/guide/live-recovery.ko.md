@@ -140,9 +140,9 @@ candidate에는 배포용 불변 snapshot만 담긴다. Candidate 선택은 mani
 원격 순서는 **싣고, 확인하고, 재시작**이다.
 
 1. 불변 capsule과 candidate를 전송하고 byte를 검증한다.
-2. release를 materialize하고 등록한다.
+2. release를 materialize한다.
 3. 옛 프로세스가 도는 동안 `live doctor`를 실행한다.
-4. candidate를 활성화하고 systemd unit을 설치한다.
+4. candidate를 등록·활성화하고 systemd unit을 설치한다.
 5. needrestart 제외 규칙을 설치하고 검증한다.
 6. 재시작한 뒤 같은 unit 프로세스가 active를 유지한 채 run이 시작 완료(복구 통과, 모든 전략
    시작)를 출력할 때까지 기다린다.

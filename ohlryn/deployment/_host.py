@@ -50,9 +50,6 @@ _LEGACY_VERSION_FIELD = "schema_version"
 #: in the file shipped to hosts, so the host check and the builder's default
 #: cannot name two releases.
 UV_VERSION = "0.12.18"
-#: Set by the launcher when the release it started no longer matches its
-#: record, so the running process can tell a person.
-INTEGRITY_WARNING_ENV = "OHLRYN_RUNTIME_INTEGRITY_WARNING"
 
 
 def _sha(data: bytes) -> str:
@@ -106,9 +103,7 @@ def _publish(path: Path, contents: bytes, *, mode: int = 0o644) -> None:
         temporary.unlink()
 
 
-def _load_capsule(
-    directory: Path, expected_digest: str, *, verify_payload: bool = True, warn_kernel: bool = True
-) -> dict:
+def _load_capsule(directory: Path, expected_digest: str, *, verify_payload: bool = True) -> dict:
     _canonical(directory)
     if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
         raise ValueError("expected capsule digest is required")
@@ -139,7 +134,7 @@ def _load_capsule(
         for key in sorted(kernel_fields)
         if recorded[key] != current[key]
     }
-    if drift and warn_kernel:
+    if drift:
         print(f"ohlryn runtime: WARNING kernel observations changed: {drift}", file=sys.stderr)
     if dependencies["uv_version"] != UV_VERSION:
         raise ValueError("unsupported uv toolchain")
@@ -159,24 +154,10 @@ def _is_owner_marker(document: object) -> bool:
     )
 
 
-#: What some capsules promise about their dependency environment: its imports
-#: were compiled to bytecode when it was installed. Capsules are no longer built
-#: with it: a launcher checks every file of the environment on every start, and
-#: the compiled files cost that check about as much as they saved importing.
-#: Capsules that carry it are still deployed, so it still names their own
-#: environment, apart from the uncompiled one -- which is never rewritten in
-#: place, since running releases and their launchers check it file by file.
 BYTECODE_COMPILED = "compiled"
 
 
 def _dependency_key(capsule: dict) -> str:
-    """The name of the dependency environment one capsule runs from.
-
-    A capsule without ``bytecode`` -- every one built before it existed, and
-    every one built since it was dropped -- keeps exactly the key it always had,
-    so its releases, their launchers, collection and recovery all still find the
-    environment they were installed with.
-    """
     deps = capsule["dependencies"]
     identity = {
         "graph": deps["dependency_digest"],
@@ -694,8 +675,6 @@ def materialize(
             _canonical(venv, create=True)
             _publish(venv / ".owner.json", canonical_bytes(identity))
             _run(uv, "--no-config", "venv", "--python", sys.executable, venv, "--allow-existing")
-            # Only a capsule that promises bytecode gets it compiled, and is
-            # recorded with the layer; see BYTECODE_COMPILED.
             compiled = capsule["dependencies"].get("bytecode") == BYTECODE_COMPILED
             _run(
                 uv,
@@ -795,19 +774,8 @@ def inspect_release(release: Path, *, expected_digest: str) -> dict:
 
 
 def _launch(release: Path, expected_digest: str, kind: str, arguments: list[str]) -> None:
-    # A new deployment refuses a layer that no longer matches its record
-    # (``materialize``/``inspect``). A restart of one already deployed does not:
-    # a bot that will not come back up is the larger risk, so the difference is
-    # reported loudly and carried to the process, and the run goes ahead. Which
-    # release it is stays strict -- that is not drift, it is the wrong program.
-    capsule = _load_capsule(release, expected_digest, verify_payload=False, warn_kernel=False)
+    capsule = _load_capsule(release, expected_digest, verify_payload=False)
     root = _managed_release(release, capsule)
-    warning = None
-    try:
-        inspect_release(release, expected_digest=expected_digest)
-    except Exception as exc:  # Any failure to confirm the record is drift here.
-        warning = str(exc) if isinstance(exc, ValueError) else f"{type(exc).__name__}: {exc}"
-        print(f"ohlryn runtime: ERROR release integrity check failed: {warning}", file=sys.stderr)
     venv, wheel, _ = _paths(root, capsule)
     sys.prefix = sys.exec_prefix = str(venv)
     sys.path.extend([str(_dependency_site(venv)), str(wheel / "site"), str(release / "payload")])
@@ -815,18 +783,15 @@ def _launch(release: Path, expected_digest: str, kind: str, arguments: list[str]
         sys.path.append(str(root / "wheels" / capsule["source"]["wheel"]["sha256"] / "site"))
     sys.dont_write_bytecode = True
     for name in list(os.environ):
-        if name.startswith("PYTHON") or name == INTEGRITY_WARNING_ENV:
+        if name.startswith("PYTHON"):
             os.environ.pop(name)
     os.environ.update(
         {
-            # ``-B`` is not inherited; children started without it would
-            # otherwise write caches into the shared layers.
             "PYTHONDONTWRITEBYTECODE": "1",
             "OHLRYN_RUNTIME_CAPSULE_DIGEST": capsule["digest"],
             "OHLRYN_RUNTIME_GIT_REF": capsule["engine"]["git_ref"],
             "OHLRYN_RUNTIME_WHEEL_SHA256": capsule["engine"]["wheel"]["sha256"],
         }
-        | ({INTEGRITY_WARNING_ENV: warning} if warning else {})
     )
     if kind == "ohlryn":
         from ohlryn.cli import main as cli

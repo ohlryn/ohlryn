@@ -20,6 +20,13 @@ This file records user-facing changes to Ohlryn. It follows
 
 ### Changed
 
+- `deploy apply` finishes sooner. New candidates compile their dependencies once,
+  when the environment is installed, and starting a release no longer compares
+  every installed file with its record; installing still does. The candidate is
+  registered and activated in one step after the assembly check, and a bot whose
+  safety latch is already recorded skips the arming step. The first deploy of a
+  new candidate installs its dependency environment once more. A changed file is
+  no longer reported at startup.
 - `build-candidate` in an `ohlryn.toml` project uses the package versions in the
   project's `uv.lock` for both the local check and the server. It stops when the
   lock is stale or lacks a package the candidate needs, and lists what to add.

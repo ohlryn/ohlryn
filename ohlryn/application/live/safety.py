@@ -38,6 +38,7 @@ SAFETY_LOCK_FILE = "safety.lock"
 #: The ``control_state`` row the latch is stored under, beside the operator
 #: pause flag that already moved into the same table.
 SAFETY_STATE_KEY = "safety"
+RECORDED_LATCH_PREFIX = SAFETY_STATE_KEY + '{"incident_id": '
 #: How long a transition waits for the ledger's write lock. See `_connect`.
 _TRANSITION_TIMEOUT_SECONDS = 30.0
 UNINITIALIZED_INCIDENT_ID = "uninitialized"

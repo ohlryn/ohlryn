@@ -77,11 +77,15 @@ class _SharedServer:
         if "materialize" in words:
             _install(self.root, self.shipping["capsule"])
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
-        if "import prepare" in argv[2]:
-            prepare(self.root, words[-1], self.shipping)
+        if "import activate,prepare" in argv[2]:
+            prepare(self.root, words[-3], self.shipping)
+            activate(self.root, words[-3], words[-1])
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
-        if words[0] == "python3" or words[0].endswith("/bin/python"):
-            local = (sys.executable, *words[1:])
+        if words[0] in {"python3", "sh"} or words[0].endswith("/bin/python"):
+            local = tuple(
+                sys.executable if word == "python3" or word.endswith("/bin/python") else word
+                for word in words
+            )
         else:
             local = ("sh", "-c", argv[2])
         return self._run(local, **kwargs)
