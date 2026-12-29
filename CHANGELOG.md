@@ -19,6 +19,14 @@ This file records user-facing changes to Ohlryn. It follows
   history reads postponed by the request budget on their account audit. Closed
   trace files rotate at 16 MiB, are compressed, and are kept for 30 days within
   512 MiB. Dated trace files from earlier versions are no longer removed.
+- `capital_weight` caps a portfolio rebalance only when its quantities are sized.
+  A price rise while orders go out no longer stops or cuts the round as long as
+  the free balance pays for the rest, and no instrument is bought past its sized
+  quantity. A market round short of funds stops with the amounts needed and
+  available, and retries on the balance at that time. Before upgrading, check
+  portfolio targets left `INCOMPLETE`: the new engine can resume their remaining
+  orders. Backtest rounds that finish within one candle are unchanged; a round
+  short of funds now sends no opening or increase instead of some of them.
 
 ### Fixed
 

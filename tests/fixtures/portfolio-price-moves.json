@@ -1,0 +1,30 @@
+{
+  "_comment": "One target filled while the price moves, for the live engine and both backtests. The second slot can only be sent once the first is filled; each price in prices_after_first_fill is where the target is tried next. Orders are [slot, quantity, price].",
+  "capital": 10000.0,
+  "capital_weight": 0.95,
+  "price": 100.0,
+  "quantity_step": 0.01,
+  "slots": [["AAA/USDT:USDT", "long", 0.5], ["BBB/USDT:USDT", "short", 0.5]],
+  "cases": [
+    {
+      "name": "opens_after_a_rise_the_balance_covers",
+      "held": 0.0, "prices_after_first_fill": [101.0],
+      "orders": [[0, 47.5, 100.0], [1, 47.5, 101.0]], "complete": true
+    },
+    {
+      "name": "increases_after_a_rise_the_balance_covers",
+      "held": 19.0, "prices_after_first_fill": [101.0],
+      "orders": [[0, 28.5, 100.0], [1, 28.5, 101.0]], "complete": true
+    },
+    {
+      "name": "stops_while_the_balance_is_short",
+      "held": 0.0, "prices_after_first_fill": [112.0, 112.0],
+      "orders": [[0, 47.5, 100.0]], "complete": false
+    },
+    {
+      "name": "finishes_at_the_sized_quantity_once_the_balance_covers_it",
+      "held": 0.0, "prices_after_first_fill": [112.0, 112.0, 105.0],
+      "orders": [[0, 47.5, 100.0], [1, 47.5, 105.0]], "complete": true
+    }
+  ]
+}

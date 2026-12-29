@@ -8,8 +8,10 @@
 
 use std::hash::Hash;
 
-use crate::quantity::{slot_quantity, QuantityError, QuantityRule};
+use crate::quantity::{quantity_delta, slot_quantity, QuantityError, QuantityRule};
 use crate::trade::PositionSide;
+
+const ROUNDING: f64 = 1e-12;
 
 /// One slot of an admitted target.
 #[derive(Debug, Clone)]
@@ -191,7 +193,65 @@ pub fn size_target<K: Clone + Eq + Hash>(
             amounts.push((holding.instrument.clone(), holding.amount));
         }
     }
-    Ok(Some(SizedTarget { spendable, amounts, skipped }))
+    within_budget(budget, SizedTarget { spendable, amounts, skipped }, slots, holdings).map(Some)
+}
+
+/// Canonical `_within_budget`: what stays held after the reductions, and every
+/// opening and increase in the order they are sent, together inside `budget`.
+fn within_budget<K: Clone + Eq>(
+    budget: f64,
+    mut sized: SizedTarget<K>,
+    slots: &[TargetSlot<K>],
+    holdings: &[Holding<K>],
+) -> Result<SizedTarget<K>, QuantityError> {
+    let amount_of = |sized: &SizedTarget<K>, instrument: &K| {
+        sized.amounts.iter().find(|(name, _)| name == instrument).map(|(_, amount)| *amount)
+    };
+    let is_skipped = |sized: &SizedTarget<K>, instrument: &K| sized.skipped.iter().any(|(name, _)| name == instrument);
+    let resized: Vec<&TargetSlot<K>> = slots
+        .iter()
+        .filter(|slot| amount_of(&sized, &slot.instrument).is_some() && !is_skipped(&sized, &slot.instrument))
+        .collect();
+    let growing = |slot: &TargetSlot<K>| {
+        holdings.iter().find(|holding| holding.instrument == slot.instrument && holding.side == slot.side)
+    };
+    let mut committed = 0.0;
+    for holding in holdings {
+        let mut kept = if is_skipped(&sized, &holding.instrument) { holding.amount } else { 0.0 };
+        if let Some(slot) =
+            resized.iter().find(|slot| slot.instrument == holding.instrument && slot.side == holding.side)
+        {
+            let wanted = amount_of(&sized, &holding.instrument).unwrap();
+            let excess = quantity_delta(holding.amount, wanted).max(0.0);
+            kept = quantity_delta(
+                holding.amount,
+                slot.rule.normalize(excess, holding.price * holding.multiplier, true)?,
+            );
+        }
+        committed += kept * holding.price * holding.multiplier / holding.leverage;
+    }
+    let (increases, openings): (Vec<_>, Vec<_>) = resized.into_iter().partition(|slot| growing(slot).is_some());
+    for slot in openings.into_iter().chain(increases) {
+        let held = growing(slot);
+        let current = held.map_or(0.0, |holding| holding.amount);
+        let leverage = held.map_or(slot.leverage, |holding| holding.leverage);
+        let missing = quantity_delta(amount_of(&sized, &slot.instrument).unwrap(), current).max(0.0);
+        let wanted = slot.rule.normalize(missing, slot.notional_price, true)?;
+        let room = budget - committed;
+        let mut given = wanted;
+        if wanted != 0.0 && wanted * slot.sizing_price / leverage > room + budget * ROUNDING {
+            given = headroom_quantity(wanted, room, leverage, slot.sizing_price, slot.notional_price, &slot.rule)?;
+            if given != 0.0 || held.is_some() {
+                let resized = quantity_delta(current, -given);
+                sized.amounts.iter_mut().find(|(name, _)| *name == slot.instrument).unwrap().1 = resized;
+            } else {
+                sized.amounts.retain(|(name, _)| *name != slot.instrument);
+                sized.skipped.push((slot.instrument.clone(), None));
+            }
+        }
+        committed += given * slot.notional_price / leverage;
+    }
+    Ok(sized)
 }
 
 /// Canonical `headroom_quantity`: what an opening or increase sends out of the

@@ -620,11 +620,18 @@ impl PositionManager {
         self.positions[slot_idx].as_ref()
     }
 
+    /// Canonical `quantity_cost`: the margin and the fees that adding exactly
+    /// `quantity` takes from free funds.
+    pub fn quantity_cost(&self, side: PositionSide, quantity: f64, price: f64, leverage: f64) -> (f64, f64) {
+        let slippage = price.abs() * self.slippage();
+        let slipped_price = if side == PositionSide::Long { price + slippage } else { price - slippage };
+        let value = quantity * slipped_price;
+        (value / leverage, value * self.commission())
+    }
+
     /// Add or take off exactly `quantity` -- the canonical
-    /// `adjust_position(quantity=..., target_budget=...)` a portfolio transaction
-    /// places. An addition is refused when the account cannot afford it or when
-    /// it would carry this strategy's slots, marked at `marks`, past
-    /// `target_budget`. A reduction of the whole position closes it, the close
+    /// `adjust_position(quantity=...)` a portfolio transaction places. An
+    /// addition is refused when the account cannot afford it. A reduction of the whole position closes it, the close
     /// order carrying `tag` while the trade records no exit reason. The held
     /// quantity moves in decimal, so a lot step held stays whole.
     #[allow(clippy::too_many_arguments)]
@@ -636,8 +643,6 @@ impl PositionManager {
         price: f64,
         timestamp: i64,
         tag: Option<&str>,
-        target_budget: Option<f64>,
-        marks: &[f64],
     ) -> AdjustResult {
         let (commission_rate, slippage_rate) = (self.commission(), self.slippage());
         let Some(trade) = self.get_position(pair_idx) else {
@@ -651,29 +656,6 @@ impl PositionManager {
 
         if increase {
             if stake > self.current_capital - self.get_used_margin() {
-                return AdjustResult::Failed;
-            }
-            let weight = self.strategy_weights.get(self.current_strategy_idx).copied().unwrap_or(1.0);
-            let strategy_available = match target_budget {
-                // The transaction fixed its equity budget; retained slots are
-                // marked rather than capped by realized capital a second time.
-                Some(budget) => {
-                    let marked: f64 = self
-                        .book_positions(self.current_strategy_idx)
-                        .into_iter()
-                        .map(|held| {
-                            let position = self.positions[held * self.n_strategies + self.current_strategy_idx]
-                                .as_ref()
-                                .unwrap();
-                            let mark = marks.get(held).copied().filter(|mark| *mark > 0.0).unwrap_or(position.entry_price);
-                            position.current_amount * mark / position.leverage as f64
-                        })
-                        .sum();
-                    budget - marked
-                }
-                None => self.current_capital * weight - self.strategy_used_margin(self.current_strategy_idx),
-            };
-            if stake > strategy_available + 1e-10 {
                 return AdjustResult::Failed;
             }
             let commission = slipped_price * quantity * commission_rate;

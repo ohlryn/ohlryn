@@ -240,7 +240,8 @@ canonical `ohlryn.models.trade` 모듈은 콜백 주석과 반환에 쓰이는 �
 
 - 전략은 `self.get_capital()`로 자본을 묻습니다. 계정의 실현 자본(백테스트는
   장부 현금, 라이브는 지갑 잔고)에 그 전략의 `capital_weight`를 곱한 몫이며,
-  두 엔진에서 같습니다. `self.get_capital(include_unrealized=True)`는 **전체 계좌
+  두 엔진에서 같습니다. 비중은 수량을 정할 때의 상한이며, 그 뒤 보유분의 평가액을
+  제한하지 않습니다. `self.get_capital(include_unrealized=True)`는 **전체 계좌
   평가자산 × 해당 weight**를 반환합니다. 잔고에 모든 전략·수동 보유의 미실현
   손익을 더하고 weight를 한 번 곱합니다. 배정 기준이며 사용 가능한 증거금은
   아닙니다. 라이브는 최근 잔고·계좌 손익 관측을, 백테스트는 모든 보유의 현재

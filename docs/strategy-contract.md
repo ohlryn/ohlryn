@@ -249,7 +249,8 @@ top of this page.
 
 - A strategy asks for capital with `self.get_capital()`: its share of the
   account's realized capital (ledger cash in a backtest, the wallet balance
-  live) times its `capital_weight`, the same in both engines.
+  live) times its `capital_weight`, the same in both engines. The weight caps
+  the capital a quantity is sized from, not what a holding may later be worth.
   `self.get_capital(include_unrealized=True)` returns **whole-account equity
   times that weight**: wallet plus every strategy's and manual holding's
   unrealized profit or loss, then weighted once. This is an allocation basis,

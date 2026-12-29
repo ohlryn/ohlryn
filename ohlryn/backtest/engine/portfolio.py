@@ -40,7 +40,6 @@ from ohlryn.strategy.rebalance import (
     Funding,
     Holding,
     TargetSlot,
-    headroom_quantity,
     size_target,
 )
 from ohlryn.strategy.target import PortfolioStrategy, holding_inputs
@@ -54,6 +53,7 @@ logger = logging.getLogger(__name__)
 
 _RULE_FIELDS = ("quantity_step", "min_quantity", "min_notional")
 PORTFOLIO_ORDER_TAG = "portfolio_rebalance"
+_FUNDING_ROUNDING = 1e-9
 
 
 async def rebalance_portfolios(
@@ -288,29 +288,28 @@ async def rebalance_portfolios(
                     strategy_id=sid,
                     tag="portfolio_rebalance",
                 )
-        # Amounts are snapshotted before the first close. Every phase consumes
-        # that one budget, including opens after realized capital has changed.
         for adding in (False, True):
             if adding:
+                required = _remaining_cost(engine, sid, state, weights, prices, now)
+                free = executor.current_capital - executor.get_used_margin()
+                if required > free * (1 + _FUNDING_ROUNDING):
+                    logger.warning(
+                        "portfolio %s INCOMPLETE: available balance cannot fund the remaining "
+                        "orders: %.2f needed, %.2f available",
+                        sid,
+                        required,
+                        free,
+                    )
+                    break
                 for pair, w in weights.items():
                     if pair in skipped or not can_order(pair):
                         continue
                     if executor.get_position(pair, strategy_id=sid) is None:
                         leaf = engine.strategy_map[(pair, sid)]
-                        marked = sum(
-                            p.current_amount * prices[pair_id] * p.multiplier / p.leverage
-                            for pair_id, owner, p in executor.get_all_positions()
-                            if owner == sid
-                        )
-                        opening = headroom_quantity(
+                        opening = _quantity_rule(engine, pair, now).normalize(
                             amounts[pair],
-                            state["budget"] - marked,
-                            leaf.custom_leverage,
-                            prices[pair]
-                            * executor.instrument(pair).contract_size
-                            * (1 + executor.slippage_rate),
                             prices[pair] * executor.instrument(pair).contract_size,
-                            _quantity_rule(engine, pair, now),
+                            allow_dust=True,
                         )
                         if not opening:
                             continue
@@ -350,22 +349,6 @@ async def rebalance_portfolios(
                 if not tradable:
                     continue
                 delta = tradable if adding else -tradable
-                if adding:
-                    marked = sum(
-                        p.current_amount * prices[pair_id] * p.multiplier / p.leverage
-                        for pair_id, owner, p in executor.get_all_positions()
-                        if owner == sid
-                    )
-                    delta = headroom_quantity(
-                        delta,
-                        state["budget"] - marked,
-                        position.leverage,
-                        prices[pair] * position.multiplier * (1 + executor.slippage_rate),
-                        prices[pair] * position.multiplier,
-                        rule,
-                    )
-                    if not delta:
-                        continue
                 stake = delta * prices[pair] * position.multiplier / position.leverage
                 order = await executor.adjust_position(
                     pair=pair,
@@ -374,7 +357,6 @@ async def rebalance_portfolios(
                     timestamp=now,
                     strategy_id=sid,
                     tag="portfolio_rebalance",
-                    target_budget=state["budget"],
                     quantity=abs(delta),
                 )
                 if order is not None and position.is_open:
@@ -402,15 +384,39 @@ async def rebalance_portfolios(
         positions = {p: t for p, owner, t in executor.get_all_positions() if owner == sid}
         complete, dust = _matches(engine, target, state, positions, prices, now)
         state["dust"] = dust
-        marked = sum(
-            p.current_amount * prices[pair] * p.multiplier / p.leverage
-            for pair, p in positions.items()
-        )
-        if marked > state["budget"] + 1e-10:
-            complete = False
         state["status"] = "COMPLETE" if complete else "INCOMPLETE"
         await engine.repository.set_kv(key, state)
     return owned
+
+
+def _remaining_cost(engine, sid, state, weights, prices, now):
+    """Free funds that admit every opening, then every increase, still missing."""
+    executor = engine.executor
+    openings, increases = [], []
+    for pair, slot in weights.items():
+        if pair in state.get("skipped_minimum", {}):
+            continue
+        position = executor.get_position(pair, strategy_id=sid)
+        if position is None:
+            leverage = engine.strategy_map[(pair, sid)].custom_leverage
+            openings.append((pair, slot.side, 0.0, leverage))
+        elif position.side == slot.side:
+            increases.append((pair, slot.side, position.current_amount, position.leverage))
+    required = spent = 0.0
+    for pair, side, held, leverage in (*openings, *increases):
+        quantity = _quantity_rule(engine, pair, now).normalize(
+            max(0.0, quantity_delta(state["amounts"][pair], held)),
+            prices[pair] * executor.instrument(pair).contract_size,
+            allow_dust=True,
+        )
+        if not quantity:
+            continue
+        margin, fees = executor.quantity_cost(
+            pair, side, quantity, prices[pair], now, leverage, sid
+        )
+        required = max(required, spent + margin)
+        spent += margin + fees
+    return required
 
 
 def _matches(engine, target, state, positions, prices, now):

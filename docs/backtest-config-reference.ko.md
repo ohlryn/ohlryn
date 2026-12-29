@@ -255,7 +255,7 @@ JSON Schema는 조합 호환성을 위해 strategy payload를 열어 둡니다. 
 | `timeframe` | 예 | 양의 정수와 `m`, `h`, `d` 중 하나의 조합, 최대 `7d` | **실행 반영.** 배정된 각 instrument에서 요청할 candle frame |
 | `strategy_params` | 아니요 | object 또는 `null`; 생략/`null`이면 class default 사용 | **전략 소유.** 이름은 callable이 아닌 public class attribute여야 하고 값은 default의 넓은 타입과 맞아야 합니다 |
 | `pair_params` | 아니요 | 이 strategy의 instrument ID를 key로 하고 각 값이 object인 object 또는 `null` | **전략 소유.** `strategy_params`와 같은 규칙으로 검사하는 instrument별 override이며 생략/`null`이면 없습니다 |
-| `capital_weight` | 아니요 | 유한한 수 `> 0`; 기본값 `1.0` | **실행 반영.** Shared account capital 중 이 strategy가 쓸 수 있는 몫. Weight는 normalize하지 않습니다 |
+| `capital_weight` | 아니요 | 유한한 수 `> 0`; 기본값 `1.0` | **실행 반영.** 수량을 정할 때 이 strategy가 쓸 수 있는 shared account capital의 상한. 나머지는 주문하는 동안의 가격 변동과 수수료를 받는 여유입니다. Weight는 normalize하지 않습니다 |
 | `parameter_schedule` | 아니요 | 정확한 window object의 array 또는 `null` | **실행 반영.** 정렬되고 겹치지 않는 interval에 선언된 parameter 변경을 적용하며 생략/`null`이면 없습니다 |
 | `parameter_schedule[].start` | window마다 예 | ISO-8601 instant | Start-inclusive bound |
 | `parameter_schedule[].end` | window마다 예 | `start`보다 뒤인 ISO-8601 instant | End-exclusive bound |

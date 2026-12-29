@@ -267,7 +267,7 @@ unknown field rather than silently ignoring it.
 | `timeframe` | yes | positive integer plus `m`, `h`, or `d`, at most `7d` | **Executed.** Candle frame requested for every assigned instrument |
 | `strategy_params` | no | object or `null`; omitted/`null` uses the class defaults | **Strategy-owned.** A name must be a non-callable public class attribute and the value must match the default's broad type |
 | `pair_params` | no | object keyed by this strategy's instrument IDs, or `null`; each keyed value is an object | **Strategy-owned.** Per-instrument overrides checked by the same rules as `strategy_params`; omitted/`null` means none |
-| `capital_weight` | no | finite number `> 0`; default `1.0` | **Executed.** Share of shared account capital available to this strategy. Weights are not normalized |
+| `capital_weight` | no | finite number `> 0`; default `1.0` | **Executed.** Cap on the shared account capital this strategy can use when it sizes a quantity. The rest is room for price moves and fees while orders are sent. Weights are not normalized |
 | `parameter_schedule` | no | array of exact window objects, or `null` | **Executed.** Applies declared parameter changes over ordered, non-overlapping intervals; omitted/`null` means none |
 | `parameter_schedule[].start` | yes per window | ISO-8601 instant | Start-inclusive bound |
 | `parameter_schedule[].end` | yes per window | ISO-8601 instant later than `start` | End-exclusive bound |

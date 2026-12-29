@@ -381,8 +381,7 @@ async def test_retained_over_dust_cannot_make_a_new_slot_exceed_portfolio_budget
         if t.pair != PAIRS[1]
     )
     assert actual <= state["budget"]
-    # C's remaining delta is tradable, so margin exhaustion cannot be called dust.
-    assert state["status"] == "INCOMPLETE"
+    assert state["status"] == "COMPLETE"
 
 
 @pytest.mark.parametrize("mark", [300, 10])

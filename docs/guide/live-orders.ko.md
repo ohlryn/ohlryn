@@ -70,7 +70,7 @@ purpose: "주문 방식과 수량을 결정하는 설정, 실거래에서 지원
 | `macro` | 전략이 읽는 발표 매크로 시리즈. `SOURCE:CODE:CADENCE`(`FRED:UNRATE:1mo`)로 적고 `self.dp.load_macro_series(...)`로 읽는다. `ohlryn download --config`와 봇의 레퍼런스 갱신이 최신으로 유지하며, 배포에는 봇 환경 파일에 그 원천의 키(`FRED_API_KEY`)가 있어야 한다 |
 | `signal_inputs` | 다른 시장의 저장소에서 읽어 판단에 쓰는 데이터. 예: 펀드를 추종하는 선물의 판단에 쓰는 그 펀드의 일봉 종가. 데이터 디렉터리에서 읽고, 선언한 캘린더의 세션에 정렬하며, 거래하지 않습니다. 기대 세션이 없으면 판단을 보류합니다([신호 입력](data.md#신호-입력-거래소가-시세를-주지-않는-데이터로-판단하기)) |
 | `required_history_bars` | 전략이 판단 전에 읽는 마감 캔들 수. live 실행은 시작할 때 이만큼 받아오고, 데이터 시작보다 늦게 시작하는 백테스트는 적어도 이만큼 먼저 읽는다(timeframe 중 가장 깊은 시작점 기준). 0을 포함해 선언값 그대로 쓰며, 설정이 없으면 모든 timeframe이 기본 1000개를 받는다. scalar는 모든 선언 timeframe에 적용되고 map은 primary와 각 informative timeframe을 정확히 한 번 서술한다 |
-| `capital_weight` | 진입 금액 계산에 사용할 전략별 지갑 잔고 비율. 미실현 손익을 제외하며 잔고를 읽을 때마다 갱신합니다. 스트림이 정상일 때 잔고 조회 주기(`stream_safety_net_seconds`)의 기본값은 5분입니다. |
+| `capital_weight` | 진입 금액 계산에 사용할 전략별 지갑 잔고 비율. 수량을 정하는 순간의 상한입니다([남겨 둔 몫의 쓰임](configuration.md)). 미실현 손익을 제외하며 잔고를 읽을 때마다 갱신합니다. 스트림이 정상일 때 잔고 조회 주기(`stream_safety_net_seconds`)의 기본값은 5분입니다. |
 | `live.safety_limits.max_notional` | 노출을 늘리는 주문 한 건의 최대 금액 |
 | `live.safety_limits.max_open_positions` | 전략별 최대 보유 종목 수 |
 | `live.stop_loss` | [손절 실행 위치](live-protection.md)의 기본값은 `local`입니다. 거래소에 맡기려면 `venue`를 지정하세요. `both`는 지원하지 않습니다. |

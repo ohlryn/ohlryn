@@ -88,14 +88,32 @@ wallet/PnL observation used for margin preflight. Budget and basis freeze for
 the cycle; a new account reading does not cause a refill. A basis change on
 the same frozen target is refused.
 
-Target quantities have one downward adjustment: before limit increases, after
+`capital_weight` caps the budget the quantities are sized from, and nothing after
+that. While orders go out, two things are checked: that an instrument's holding,
+its orders still in flight and the order about to be sent stay within the sized
+quantity, and that the free balance pays for what is left. The current value of
+the holdings is not compared with the budget again, so a price that rises
+mid-round neither cuts an order nor keeps a filled target from completing.
+
+Before each increase, saved orders that would carry a holding past its sized
+quantity are released, for example after the same instrument was adopted to the
+strategy. If a quantity is still missing, it is planned again from the holding.
+
+When the free balance cannot pay for the remaining market orders, the round stops
+as `INCOMPLETE` without cutting any quantity. `reason` states the amount needed
+and the amount available, and one alert reports the shortage. Each retry compares
+the remaining orders with the balance at that time. Between retries, orders of one
+phase also stay within the balance the phase started from less what it has
+already sent, so a venue balance that trails its own fills funds nothing twice.
+
+Limit orders have one downward adjustment: before increases, after
 pending orders settle, if fresh free funds cannot cover the remaining target
 at the ladder ceiling, scale the remaining buys uniformly and round down to
-venue lots. Preserve already filled holdings and the captured budget; never
+venue lots. Preserve already filled holdings; never
 sell holdings for this adjustment or grow the target again when funds recover.
 
 If a scaled opening falls below its minimum, omit that opening. If fresh funds
-cover none of the remaining orders, keep the plan `INCOMPLETE` for a retry. Market orders and opposing-owner net-margin plans
+cover none of the remaining orders, keep the plan `INCOMPLETE` for a retry. Market orders are never cut, and opposing-owner net-margin plans
 retain their existing funding rules.
 
 For example, with USD 672.36 free and RWM at 14.255, a saved 47-share target
@@ -190,10 +208,18 @@ or the ladder's ceiling limit.
 
 A held slot counts toward its target at its
 current mark, and a reduction releases its share of the holding's margin net of
-costs. Openings and increases go out in target slot order. When the money runs
-short while they are sent, the earlier slot is filled first and a later one is
-cut to what is left, or skipped under its minimum
+costs. Openings and increases go out in target slot order. The budget covers
+everything the round leaves held, a reduction too small to send included. Where
+that leaves too little for every slot, sizing fills the earlier slot first and
+cuts a later one to what is left, or skips it under its minimum
 (`headroom_quantity`); no slot is sent more than its own target.
+
+A backtest round that spans several candles, because an instrument has no candle
+yet, follows the same rule as live: the sized quantities stand, and a candle at
+which the free balance cannot admit every remaining opening and increase sends
+none of them and leaves the round `INCOMPLETE` for the next candle. Backtest free
+funds do not include unrealized PnL, as in the rest of the engine, and include the
+modelled fees, so the two can stop at slightly different prices.
 
 Slot arithmetic and resize differences use decimal quantities before normalization;
 normalized slot costs and their total must fit the captured allocation and budget.

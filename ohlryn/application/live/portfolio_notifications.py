@@ -9,6 +9,7 @@ import math
 from datetime import datetime
 from html import escape
 
+from ohlryn.application.live.portfolio import FUNDING_SHORTFALL
 from ohlryn.application.live.trade_notifications import number, protection_state
 from ohlryn.models.trade import PositionEffect
 
@@ -198,6 +199,13 @@ def _render_skip(state, name):
     )
 
 
+def _result_id(state) -> str:
+    reason = state.get("reason") or ""
+    if reason.startswith(FUNDING_SHORTFALL):
+        reason = FUNDING_SHORTFALL
+    return f"{state['status']}:{reason}"
+
+
 async def process_results(
     store,
     journal,
@@ -228,7 +236,7 @@ async def process_results(
                 message = _render_skip(state, names.get(strategy_id, strategy_id))
                 await _dispatch(journal, key, key + ":skipped", message, record, send)
             continue
-        result_id = state["status"] + ":" + (state.get("reason") or "")
+        result_id = _result_id(state)
         # A round that sent all it could but kept a holding it could not close
         # is over too, without being COMPLETE.
         ended = state["status"] == "COMPLETE" or bool(state.get("completed_at"))

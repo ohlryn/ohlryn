@@ -20,12 +20,17 @@ Rules:
   plus the released margin can pay, after fees and slippage on what is traded.
   Skipped slots' weights stay in that projection.
 - Fees are an input. A path that does not model them passes ``0``.
+- What stays held after the reductions, one too small to send included, and
+  every opening and increase together cost at most the budget. Where they would
+  not, the earlier slot is filled first and a later one gets only what is left
+  (:func:`headroom_quantity`).
 
-Orders then go out closes and reductions first, then openings and increases in
-target slot order. Where the money runs short while they are sent, the earlier
-slot is filled first and a later one gets only what is left
-(:func:`headroom_quantity`). No slot is sent more than its own target, so what
-a short or skipped slot leaves is never handed to another.
+The budget caps the quantities here, once. Orders then go out closes and
+reductions first, then openings and increases in target slot order, and a price
+that moves meanwhile changes neither the quantities nor whether they are done:
+what is left to buy only has to be payable from the free balance. No slot is
+sent more than its own target, so what a short or skipped slot leaves is never
+handed to another.
 """
 
 from __future__ import annotations
@@ -36,7 +41,9 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from ohlryn.models.trade import PositionSide
-from ohlryn.strategy.quantity import slot_quantity
+from ohlryn.strategy.quantity import quantity_delta, slot_quantity
+
+_ROUNDING = 1e-12
 
 
 class QuantityNormalizer(Protocol):
@@ -212,7 +219,53 @@ def size_target(
     for holding in holdings:
         if holding.instrument in retained:
             amounts[holding.instrument] = holding.amount
-    return SizedTarget(spendable, amounts, skipped)
+    return _within_budget(budget, SizedTarget(spendable, amounts, skipped), slots, holdings)
+
+
+def _within_budget(
+    budget: float, sized: SizedTarget, slots: Sequence[TargetSlot], holdings: Sequence[Holding]
+) -> SizedTarget:
+    amounts, skipped = dict(sized.amounts), dict(sized.skipped)
+    resized = {s.instrument: s for s in slots if s.instrument in amounts}
+    for instrument in skipped:
+        resized.pop(instrument, None)
+    committed = 0.0
+    growing: dict[str, Holding] = {}
+    for holding in holdings:
+        kept = holding.amount if holding.instrument in skipped else 0.0
+        slot = resized.get(holding.instrument)
+        if slot is not None and slot.side == holding.side:
+            growing[holding.instrument] = holding
+            excess = max(0.0, quantity_delta(holding.amount, amounts[holding.instrument]))
+            reduced = slot.rule.normalize(
+                excess, holding.price * holding.multiplier, allow_dust=True
+            )
+            kept = quantity_delta(holding.amount, reduced)
+        committed += kept * holding.price * holding.multiplier / holding.leverage
+    openings = [slot for name, slot in resized.items() if name not in growing]
+    increases = [slot for name, slot in resized.items() if name in growing]
+    for slot in (*openings, *increases):
+        held = growing.get(slot.instrument)
+        current = held.amount if held is not None else 0.0
+        leverage = held.leverage if held is not None else slot.leverage
+        wanted = slot.rule.normalize(
+            max(0.0, quantity_delta(amounts[slot.instrument], current)),
+            slot.notional_price,
+            allow_dust=True,
+        )
+        room = budget - committed
+        given = wanted
+        if wanted and wanted * slot.sizing_price / leverage > room + budget * _ROUNDING:
+            given = headroom_quantity(
+                wanted, room, leverage, slot.sizing_price, slot.notional_price, slot.rule
+            )
+            if given or held is not None:
+                amounts[slot.instrument] = quantity_delta(current, -given)
+            else:
+                del amounts[slot.instrument]
+                skipped[slot.instrument] = None
+        committed += given * slot.notional_price / leverage
+    return SizedTarget(sized.spendable, amounts, skipped)
 
 
 def headroom_quantity(
