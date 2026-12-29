@@ -16,6 +16,8 @@ from uuid import uuid4
 
 from ohlryn.application.live.deploy import DeployManifest, ServerSettings
 from ohlryn.application.live.operator_summary import (
+    NO_BACKTEST_CELL,
+    NO_BACKTEST_LINE,
     count,
     data_needs_a_look,
     data_relation_line,
@@ -27,7 +29,8 @@ from ohlryn.application.live.operator_summary import (
 )
 from ohlryn.application.live.rollout import DeployPlan
 from ohlryn.config import parse_jsonc
-from ohlryn.deployment import local_store
+from ohlryn.deployment import digest as source_digest
+from ohlryn.deployment import is_capsule_only, local_store
 
 
 def _verified_runs(
@@ -44,6 +47,8 @@ def _verified_runs(
         except (OSError, UnicodeError, ValueError):
             # A rollback is intentionally driven by the remote registry and may
             # name a retained candidate no longer present on this workstation.
+            return {}
+        if is_capsule_only(candidate):
             return {}
         capsule_digest = candidate["capsule"]["digest"]
         source = (
@@ -75,6 +80,9 @@ def _verified_runs(
             managed_root = manifest.server(bot.server).managed_root
             runs[entry["id"]] = verified_run_directory(managed_root, candidate_digest).as_posix()
     return runs
+
+
+_BACKTEST_RECORD = {True: "ran", False: "none; sealed without a backtest", None: None}
 
 
 def create_deploy_receipt(
@@ -115,6 +123,7 @@ def create_deploy_receipt(
             entry.target.as_posix(): entry.sha256 for entry in plan.environment_files
         },
         "verified_runs": _verified_runs(manifest, plan.bot, plan.candidate_digest),
+        "verification_backtest": _BACKTEST_RECORD[plan.backtested],
         "reapply": plan.reapply,
         "rollback_unit": f"/etc/systemd/system/{plan.unit_name}.before",
         "planned_steps": [step.label for step in plan.steps],
@@ -270,8 +279,11 @@ def _render_review(
 ) -> list[str]:
     summary = local_store.read_run_summary(root, digest)
     if previous is None:
-        lines = ["Verification backtest (a check of this candidate, not a forecast):"]
-        lines.extend(performance_table([(None, summary)]))
+        if is_capsule_only(current):
+            lines = [NO_BACKTEST_LINE]
+        else:
+            lines = ["Verification backtest (a check of this candidate, not a forecast):"]
+            lines.extend(performance_table([(None, summary)]))
         lines.extend(_verification_lines(current))
         if verbose:
             lines.append("Details:")
@@ -281,14 +293,26 @@ def _render_review(
     previous_digest, previous_candidate = previous
     previous_summary = local_store.read_run_summary(root, previous_digest)
     old_period, new_period = period_bounds(previous_summary), period_bounds(summary)
-    if old_period is not None and new_period is not None and old_period != new_period:
+    if is_capsule_only(current) and is_capsule_only(previous_candidate):
+        title = "Verification backtests: none; both candidates were sealed without one"
+    elif is_capsule_only(current) or is_capsule_only(previous_candidate):
+        title = "Verification backtests -- only one candidate ran one, nothing to compare:"
+    elif old_period is not None and new_period is not None and old_period != new_period:
         title = (
             "Verification backtests -- periods differ, NOT like-for-like (a check, not a forecast):"
         )
     else:
         title = "Verification backtests over the same period (a check, not a forecast):"
     lines = [title]
-    lines.extend(performance_table([("Active", previous_summary), ("New", summary)]))
+    if not (is_capsule_only(current) and is_capsule_only(previous_candidate)):
+        lines.extend(
+            performance_table(
+                [
+                    ("Active", _shown_summary(previous_candidate, previous_summary)),
+                    ("New", _shown_summary(current, summary)),
+                ]
+            )
+        )
     lines.append(f"Changes from active {previous_digest[:12]} to new {digest[:12]}:")
     old, new = previous_candidate["capsule"], current["capsule"]
     lines.extend(_engine_change(old["engine"]["git_ref"], new["engine"]["git_ref"], verbose))
@@ -307,6 +331,12 @@ def _render_review(
         )
         lines.extend(_candidate_details(root, digest, current, "New", summary))
     return lines
+
+
+def _shown_summary(
+    candidate: dict[str, Any], summary: dict[str, Any] | None
+) -> dict[str, Any] | str | None:
+    return NO_BACKTEST_CELL if is_capsule_only(candidate) else summary
 
 
 #: How many of a change's items the default view names before "and N more".
@@ -487,6 +517,8 @@ def _verification_lines(candidate: dict[str, Any]) -> list[str]:
     evidence = candidate.get("verification")
     if evidence is None:
         return ["Verification: local backtest of this capsule; no server check recorded"]
+    if is_capsule_only(candidate):
+        return _capsule_only_lines(evidence)
     if "server_data" in evidence:
         return [
             "Verification: local backtest; no server backtest",
@@ -501,6 +533,17 @@ def _verification_lines(candidate: dict[str, Any]) -> list[str]:
     if data_needs_a_look(local, server):
         lines.append(data_relation_line(local, server, indent="  "))
     return lines
+
+
+def _capsule_only_lines(evidence: dict[str, Any]) -> list[str]:
+    lines = ["Verification: no backtest; strategies assembled on local data when built"]
+    if "server_data" in evidence:
+        lines.append(f"  When built, {server_data_sentence(evidence['server_data'])}")
+    return [
+        *lines,
+        "  Orders open only while the installed release matches this sealed candidate",
+        "  apply installs and assembles this release on the server before the old bot stops",
+    ]
 
 
 def _changed_fields(previous: object, current: object, prefix: str = "") -> list[str]:
@@ -541,20 +584,22 @@ def _candidate_details(
         target = candidate["capsule"]
         server_data = evidence.get("server_data")
         check = evidence.get("target_check")
-        checked = (
-            f"server market data checked {moment(server_data['checked_at'])}"
-            if check is None
-            else f"{check['check']} checked {moment(check['checked_at'])}"
-        )
+        if check is not None:
+            checked = f"{check['check']} checked {moment(check['checked_at'])}"
+        elif server_data is not None:
+            checked = f"server market data checked {moment(server_data['checked_at'])}"
+        else:
+            checked = "no server data"
+        ran = "strategy assembly" if is_capsule_only(candidate) else "performance execution"
         lines.extend(
             [
                 f"    verification: {evidence['mode']}",
-                "    performance execution: local "
+                f"    {ran}: local "
                 f"{execution['dependencies']['target']['sys_platform']} "
                 f"capsule {execution['digest'][:12]}",
                 f"    target capsule: {target['digest'][:12]}; {checked}",
                 f"    common engine wheel: {target['engine']['wheel']['sha256'][:12]}; "
-                f"strategy source: {candidate['attestation']['source_fingerprint'][:12]}",
+                f"strategy source: {source_digest(target['source'])[:12]}",
             ]
         )
         prepared_inputs = [("local", evidence["local_inputs"])]
@@ -565,9 +610,9 @@ def _candidate_details(
                 f"    {place} market data: {prepared['data_digest'][:12]} "
                 f"(prepared {moment(prepared['as_of'])})"
             )
-        if check is None:
+        if server_data is not None:
             lines.append(f"    {server_data_sentence(server_data)}")
-        else:
+        elif check is not None:
             lines.append(
                 data_relation_line(evidence["local_inputs"], check["inputs"], indent="    ")
             )
@@ -576,7 +621,9 @@ def _candidate_details(
         if inputs is not None and isinstance(inputs.get("data_digest"), str):
             prepared = moment(str(inputs.get("as_of", "?")))
             lines.append(f"    market data: {inputs['data_digest'][:12]} (prepared {prepared})")
-    if summary is None:
+    if is_capsule_only(candidate):
+        lines.append("    no backtest ran; no performance figures")
+    elif summary is None:
         lines.append("    (no run summary published)")
     else:
         lines.extend(full_performance_lines(summary, indent="    "))

@@ -450,3 +450,39 @@ def test_a_review_that_cannot_be_rendered_drops_one_step_at_a_time(
     assert len(lines) == 2
     assert lines[0].startswith("comparison unavailable: ")
     assert lines[1].startswith("review unavailable: ")
+
+
+def test_a_candidate_without_a_backtest_says_so_beside_one_that_has_figures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_capsule_only_candidate import capsule_only_candidate
+
+    store = tmp_path / "store"
+    backtested = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
+    local_store.publish_run_summary(
+        store,
+        backtested["digest"],
+        _summary("2026-05-15", "2026-10-12", roi=27.19, cagr=79.6309, mdd=-27.4026, trades=518),
+    )
+    second = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
+    unmeasured = capsule_only_candidate(second["capsule"])
+    local_store.publish_candidate(store, unmeasured)
+    none_ran = "Verification backtest: none; this candidate was sealed without one"
+
+    manifest, plan = _plan(tmp_path, store, unmeasured)
+    _fake_active(monkeypatch, None)
+    assert candidate_review_lines(manifest, plan)[0] == none_ran
+
+    _fake_active(monkeypatch, backtested["digest"])
+    after_figures = candidate_review_lines(manifest, plan, verbose=True)
+    assert "only one candidate ran one, nothing to compare" in after_figures[0]
+    assert "27.19%" in after_figures[2]
+    assert after_figures[3].split(maxsplit=1) == ["New", "(none; sealed without a backtest)"]
+    assert "    no backtest ran; no performance figures" in after_figures
+    assert "(no run summary published)" not in "\n".join(after_figures)
+
+    manifest, plan = _plan(tmp_path, store, backtested)
+    _fake_active(monkeypatch, unmeasured["digest"])
+    before_figures = candidate_review_lines(manifest, plan)
+    assert before_figures[2].split(maxsplit=1) == ["Active", "(none; sealed without a backtest)"]
+    assert "27.19%" in before_figures[3]

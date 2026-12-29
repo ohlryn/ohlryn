@@ -4,7 +4,8 @@ The deploy manifest owns placement only. Strategy documents are assembled into
 one generated bot document. An ohlryn.toml project's candidate seals the installed
 engine with the package versions of the project's uv.lock; without that lock they
 are resolved afresh. A project without ohlryn.toml seals its own lock. A
-matching local capsule and data reuse their verified performance run; the server's
+matching local capsule and data reuse their verified performance run, and a
+project that turns the backtest off has its strategies assembled instead; the server's
 market data is checked, and completed when it lacks some, before a candidate is
 sealed. Nothing here activates a candidate; ``deploy apply`` selects a verified
 digest explicitly.
@@ -57,6 +58,7 @@ from ohlryn.deployment import (
     materialize_capsule,
     read_artifact,
     seal_candidate,
+    seal_capsule_only_candidate,
 )
 from ohlryn.deployment.contract import require_same_code, verify_market_inputs
 from ohlryn.deployment.target import runtime_target
@@ -71,7 +73,7 @@ class BuiltCandidate:
 
     capsule_digest: str
     candidate_digest: str
-    summary: dict[str, Any]
+    summary: dict[str, Any] | None
     local_inputs: dict[str, Any] | None = None
     server_data: dict[str, Any] | None = None
 
@@ -82,9 +84,14 @@ def build_candidate_for_bot(
     server: ServerSettings | None,
     backend: str = "python",
     engine_source: str | None = None,
+    backtest: bool = True,
     progress: CandidateProgress | None = None,
 ) -> BuiltCandidate:
     """Build, verify and seal one candidate for this bot's own declarations.
+
+    ``backtest=False`` seals without a performance run: the local capsule only
+    assembles its strategies on the local data snapshot, and the live order gate
+    then holds the installed release to the sealed capsule.
 
     ``server`` selects the deployment target only. Performance always runs in
     a local capsule on a local data snapshot. Nothing is installed on the server;
@@ -114,6 +121,11 @@ def build_candidate_for_bot(
         raise LiveConfigError(f"bots.{bot.name} names no repository to build")
     if backend not in {"python", "rust"}:
         raise LiveConfigError(f"build-candidate --engine must be python or rust, not {backend!r}")
+    if not backtest and backend != "python":
+        raise LiveConfigError(
+            f"build-candidate --engine {backend} names a backtest backend, and the deploy "
+            "manifest turns the backtest off (candidate.backtest = false)"
+        )
     provider = None if backend == "python" else _installed_provider(backend)
     if engine_source is not None:
         from ohlryn.project_init import _valid_engine
@@ -125,7 +137,9 @@ def build_candidate_for_bot(
 
     try:
         with progress.watch() if progress else nullcontext():
-            return _build_candidate_for_bot(bot, server, provider, engine_source, progress)
+            return _build_candidate_for_bot(
+                bot, server, provider, engine_source, progress, backtest=backtest
+            )
     except (OSError, ValueError, subprocess.SubprocessError, StopIteration) as exc:
         reason = (
             exc.stderr
@@ -141,10 +155,14 @@ def _build_candidate_for_bot(
     provider: _Provider | None,
     engine_source: str | None,
     progress: CandidateProgress | None,
+    *,
+    backtest: bool = True,
 ) -> BuiltCandidate:
     assert bot.candidate_root is not None  # noqa: S101 - checked by the caller
     candidate_root = bot.candidate_root
 
+    if progress and not backtest:
+        progress.runs_no_backtest()
     if progress:
         progress.start(1, "Checking target environment")
     else:
@@ -329,8 +347,13 @@ def _build_candidate_for_bot(
                 files=files,
                 downloaded=0,
             )
-            progress.start(3, "Checking local performance run")
-        if provider is not None:
+            progress.start(
+                3, "Checking local performance run" if backtest else "Assembling strategies"
+            )
+        existing = run_directory = None
+        if not backtest:
+            _check_setup(release, document_name, frozen_data, progress)
+        elif provider is not None:
             # A native build is not part of the capsule identity, so an earlier
             # run cannot stand for this provider's; it is seconds to repeat.
             existing = None
@@ -352,7 +375,7 @@ def _build_candidate_for_bot(
             existing = local_store.find_local_performance_run(
                 candidate_root, execution["digest"], inputs["data_digest"]
             )
-        if existing is None:
+        if backtest and existing is None:
             run_output = scratch / "runs"
             if progress:
                 progress.event({"activity": "Running local backtest", "status": "step"})
@@ -389,7 +412,7 @@ def _build_candidate_for_bot(
                 subprocess.run(backtest_command, check=True)
             run_directory = _only_run_directory(run_output)
             _require_backend(run_directory, provider)
-        else:
+        elif existing is not None:
             if not progress:
                 print(
                     "candidate: identical local capsule and data; reusing local run",
@@ -399,7 +422,9 @@ def _build_candidate_for_bot(
             inputs = existing["verification"]["local_inputs"]
 
         if progress:
-            if existing is not None:
+            if not backtest:
+                local_run = "none"
+            elif existing is not None:
                 local_run = "reused"
             elif provider is not None:
                 local_run = "ran-native"
@@ -437,16 +462,26 @@ def _build_candidate_for_bot(
                     sent=len(server_data["sent"]),
                 )
             progress.start(5, "Sealing local candidate")
-        candidate = seal_candidate(capsule, run_directory, verification=verification)
+        if run_directory is None:
+            candidate = seal_capsule_only_candidate(
+                capsule,
+                execution_capsule=execution,
+                local_inputs=inputs,
+                server_data=server_data,
+            )
+        else:
+            candidate = seal_candidate(capsule, run_directory, verification=verification)
         if engine_source is not None:
             _require_engine_reads(release, candidate, scratch)
-        summary = summarize_run(run_directory)
-        if provider is not None:
-            summary = {**summary, "backend": provider.identity}
-        local_store.publish_run_summary(bot.candidate_root, candidate["digest"], summary)
-        local_store.publish_run_artifact(bot.candidate_root, candidate["digest"], run_directory)
-        local_store.publish_run_inputs(bot.candidate_root, candidate["digest"], inputs)
-        local_store.publish_candidate(bot.candidate_root, candidate)
+        summary = None
+        if run_directory is not None:
+            summary = summarize_run(run_directory)
+            if provider is not None:
+                summary = {**summary, "backend": provider.identity}
+            local_store.publish_run_summary(candidate_root, candidate["digest"], summary)
+            local_store.publish_run_artifact(candidate_root, candidate["digest"], run_directory)
+            local_store.publish_run_inputs(candidate_root, candidate["digest"], inputs)
+        local_store.publish_candidate(candidate_root, candidate)
         if progress:
             progress.done(5, "Candidate sealed locally", sealed=True)
 
@@ -457,6 +492,41 @@ def _build_candidate_for_bot(
         local_inputs=inputs,
         server_data=server_data,
     )
+
+
+def _check_setup(
+    release: Path, document_name: str, data: Path, progress: CandidateProgress | None
+) -> None:
+    command = [
+        str(release / "bin" / "ohlryn"),
+        _SETUP_CHECK,
+        "--config",
+        str(release / "payload" / document_name),
+        "--data",
+        str(data),
+    ]
+    try:
+        if progress:
+            run_streamed(
+                command,
+                progress.event,
+                heartbeat=progress.tick,
+                log=progress.log,
+                verbose=progress.verbose,
+            )
+        else:
+            print("candidate: assembling strategies; no backtest", file=sys.stderr, flush=True)
+            subprocess.run(command, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as exc:
+        if f"invalid choice: '{_SETUP_CHECK}'" in (exc.stderr or ""):
+            raise LiveConfigError(
+                "the candidate's engine predates candidates sealed without a backtest; "
+                "choose a newer engine commit or set candidate.backtest = true"
+            ) from exc
+        raise
+
+
+_SETUP_CHECK = "candidate-setup-check"
 
 
 def _require_engine_reads(release: Path, candidate: dict[str, Any], scratch: Path) -> None:
@@ -497,6 +567,7 @@ _PACKAGE_VERSIONS = {
 _LOCAL_RUN = {
     "reused": "reused the verified local run (same capsule and data)",
     "ran": "local backtest ran (no earlier run of this capsule on this data)",
+    "none": "strategies assembled; no backtest ran (candidate.backtest = false)",
     "ran-native": "local backtest ran (a native provider's run is never reused)",
 }
 

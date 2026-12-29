@@ -197,6 +197,7 @@ class DeployPlan:
     #: The candidate is the one already active on the host: nothing is shipped
     #: or registered, only its environment and units are reinstalled.
     reapply: bool = False
+    backtested: bool | None = None
 
     def stdin_for(self, step: Step) -> str | None:
         """The text a staging step writes on the host, fed to it on stdin.
@@ -383,7 +384,7 @@ def _build_candidate_deploy_plan(
         release_python,
         verified_run_directory,
     )
-    from ohlryn.deployment import local_store
+    from ohlryn.deployment import is_capsule_only, local_store
 
     bot = manifest.bot(bot_name)
     assert bot.candidate_root is not None  # noqa: S101 - derived for every v2 bot
@@ -412,7 +413,7 @@ def _build_candidate_deploy_plan(
     except ValueError as exc:
         raise LiveConfigError(f"bots.{bot_name}'s candidate is invalid: {exc}") from exc
     config_document, live_document = _candidate_capsule_documents(capsule, bot)
-    verified_manifest, verified_sha256 = _verified_run_manifest(bot, candidate)
+    evidence = _order_gate_evidence(bot, candidate, candidate_path)
     verified_run = verified_run_directory(server.managed_root, candidate["digest"])
     # Reading the documents means this CLI's loader, whose rules may be newer
     # than the engine sealed with them. A reapplied release is not moved, and
@@ -462,13 +463,7 @@ def _build_candidate_deploy_plan(
         ),
         _prepare_server_root(server),
         *shipment_steps,
-        *_ship_verified_run(
-            server,
-            verified_manifest,
-            verified_sha256,
-            verified_run,
-            candidate_path=candidate_path if "verification" in candidate else None,
-        ),
+        _ship_order_gate_evidence(server, evidence, verified_run),
         *_ship_environment(server, bot, managed_environment),
         _candidate_doctor(
             server,
@@ -531,6 +526,7 @@ def _build_candidate_deploy_plan(
         reference_unit_text=reference_unit_text,
         reference_timer_text=reference_timer_text,
         reapply=reapply,
+        backtested=not is_capsule_only(candidate),
     )
 
 
@@ -562,6 +558,7 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
         release_python,
         verified_run_directory,
     )
+    from ohlryn.deployment import is_capsule_only
 
     bot = manifest.bot(bot_name)
     if bot.candidate_root is None:
@@ -601,8 +598,6 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
     digest = capsule["digest"]
     release = server.managed_root / "releases" / digest
     unit_name = bot.unit_name
-    # Retained candidates were deployed through this same plan, so the run
-    # that verified them is already under the server's verified/ directory.
     verified_run = verified_run_directory(server.managed_root, retained_digest)
     unit_text = render_candidate_unit(
         server,
@@ -667,6 +662,7 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
         candidate_digest=retained_digest,
         reference_unit_text=reference_unit_text,
         reference_timer_text=reference_timer_text,
+        backtested=not is_capsule_only(candidate),
     )
 
 
@@ -1179,33 +1175,44 @@ def _verified_run_manifest(bot: BotDeployment, candidate: dict) -> tuple[Path, s
     return path, attested
 
 
-def _ship_verified_run(
-    server: ServerSettings,
-    source: Path,
-    sha256: str,
-    directory: PurePosixPath,
-    *,
-    candidate_path: Path | None = None,
-) -> Iterator[Step]:
-    """Ship the original run and, for local performance, its sealed evidence.
+@dataclass(frozen=True, slots=True)
+class _OrderGateEvidence:
+    """The files the live order gate reads for one candidate, and what they are."""
 
-    One shipment: each file is checked against its digest on the target and
-    only then replaces what that directory held.
-    """
+    label: str
+    files: dict[str, tuple[Path, str]]
+
+
+def _order_gate_evidence(
+    bot: BotDeployment, candidate: dict, candidate_path: Path
+) -> _OrderGateEvidence:
+    from ohlryn.deployment import is_capsule_only
+
+    sealed = (candidate_path, hashlib.sha256(candidate_path.read_bytes()).hexdigest())
+    if is_capsule_only(candidate):
+        return _OrderGateEvidence(
+            "ship the sealed candidate evidence, no backtest run", {"candidate.json": sealed}
+        )
+    manifest = {"manifest.json": _verified_run_manifest(bot, candidate)}
+    if "verification" not in candidate:
+        return _OrderGateEvidence("ship the verified run manifest", manifest)
+    return _OrderGateEvidence(
+        "ship the verified run manifest and local performance evidence",
+        {**manifest, "candidate.json": sealed},
+    )
+
+
+def _ship_order_gate_evidence(
+    server: ServerSettings, evidence: _OrderGateEvidence, directory: PurePosixPath
+) -> Step:
+    """One shipment: each file is checked against its digest on the target before it is placed."""
+
     from ohlryn.application.live.remote_materialize import ship_files_step
 
-    files = {"manifest.json": (source, sha256)}
-    label = "ship the verified run manifest"
-    if candidate_path is not None:
-        files["candidate.json"] = (
-            candidate_path,
-            hashlib.sha256(candidate_path.read_bytes()).hexdigest(),
-        )
-        label += " and local performance evidence"
-    yield ship_files_step(
-        f"{label} (verified by bytes)",
+    return ship_files_step(
+        f"{evidence.label} (verified by bytes)",
         server,
-        files,
+        evidence.files,
         directory,
         what="verified run",
         replace=False,

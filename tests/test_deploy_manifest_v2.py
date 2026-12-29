@@ -1245,3 +1245,25 @@ def test_keep_rollbacks_is_off_unless_the_server_states_a_number(tmp_path: Path)
         )
         with pytest.raises(LiveConfigError, match="keep_rollbacks must be a whole number"):
             load_deploy_manifest(path)
+
+
+@pytest.mark.parametrize(
+    ("table", "backtest"),
+    [("", True), ("[candidate]\n", True), ("[candidate]\nbacktest = false\n", False)],
+)
+def test_a_project_chooses_whether_a_candidate_is_backtested(
+    tmp_path: Path, table: str, backtest: bool
+) -> None:
+    path = _deployment(tmp_path)
+    path.write_text(path.read_text(encoding="utf-8") + table, encoding="utf-8")
+
+    assert load_deploy_manifest(path).candidate_backtest is backtest
+
+
+@pytest.mark.parametrize("line", ['backtest = "no"', "backtest = 0", "backtests = false"])
+def test_a_backtest_choice_that_is_not_one_is_refused(tmp_path: Path, line: str) -> None:
+    path = _deployment(tmp_path)
+    path.write_text(path.read_text(encoding="utf-8") + f"[candidate]\n{line}\n", encoding="utf-8")
+
+    with pytest.raises(LiveConfigError, match="candidate"):
+        load_deploy_manifest(path)

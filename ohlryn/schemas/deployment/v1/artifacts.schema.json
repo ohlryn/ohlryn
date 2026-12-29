@@ -448,6 +448,30 @@
       ],
       "additionalProperties": false
     },
+    "capsule-only-candidate": {
+      "type": "object",
+      "properties": {
+        "digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "kind": {
+          "const": "deployment-candidate"
+        },
+        "capsule": {
+          "$ref": "#/$defs/runtime-capsule"
+        },
+        "verification": {
+          "$ref": "#/$defs/capsule-only-verification"
+        }
+      },
+      "required": [
+        "digest",
+        "kind",
+        "capsule",
+        "verification"
+      ],
+      "additionalProperties": false
+    },
     "market-inputs": {
       "type": "object",
       "properties": {
@@ -572,6 +596,29 @@
       ],
       "additionalProperties": false
     },
+    "capsule-only-verification": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "const": "capsule-only"
+        },
+        "execution_capsule": {
+          "$ref": "#/$defs/runtime-capsule"
+        },
+        "local_inputs": {
+          "$ref": "#/$defs/market-inputs"
+        },
+        "server_data": {
+          "$ref": "#/$defs/server-data"
+        }
+      },
+      "required": [
+        "mode",
+        "execution_capsule",
+        "local_inputs"
+      ],
+      "additionalProperties": false
+    },
     "target-smoke-verification": {
       "type": "object",
       "properties": {
@@ -606,6 +653,9 @@
     },
     {
       "$ref": "#/$defs/deployment-candidate"
+    },
+    {
+      "$ref": "#/$defs/capsule-only-candidate"
     },
     {
       "$ref": "#/$defs/materialization-receipt"

@@ -15,6 +15,10 @@ identical engine/source/documents/lock and a target installation/import receipt.
 It does not claim a full performance run on the target dependency combination.
 Strategy source and resolved settings are compared on both paths.
 
+A candidate sealed without a backtest has no manifest to compare. Its
+candidate.json stands alone, and ``sealed_release`` requires this process, its
+documents, strategy source, engine and packages to be the sealed capsule's.
+
 A matching run is not an investment approval. The operator reviews research
 quality and live-only account and execution settings separately. See
 ``docs/guide/live-trading.md`` for the checks and their limits.
@@ -42,6 +46,11 @@ from ohlryn import __version__
 from ohlryn.application.live.bot_config import LiveOrderPolicy
 from ohlryn.application.live.errors import LiveConfigError, LiveVerificationError
 from ohlryn.application.live.fingerprints import resolve_fingerprints
+from ohlryn.application.live.sealed_release import (
+    read_capsule_only_candidate,
+    require_capsule_process,
+    require_sealed_release,
+)
 from ohlryn.application.live.shared_config import (
     InstrumentUniverse,
     SharedStrategyConfig,
@@ -83,10 +92,14 @@ def require_verified(
 ) -> None:
     """Refuse to open orders unless every strategy still matches its verified run.
 
+    A candidate sealed without a backtest has no run: the installed release is
+    held to the sealed capsule instead.
+
     Every strategy, not any: a process that traded three strategies on the
     strength of one being verified would be trading two that were not.
     """
 
+    sealed: dict[tuple[Path, Path], dict[str, Any]] = {}
     for shared in strategies:
         if shared.verified_run is None:
             raise LiveVerificationError(
@@ -94,8 +107,17 @@ def require_verified(
                 "nothing to hold it against; point it at the backtest that verified it, or "
                 "run with orders disabled"
             )
+        candidate = read_capsule_only_candidate(shared.verified_run)
+        if candidate is not None:
+            sealed[shared.verified_run, shared.path] = candidate
+            continue
         _require_match(
             shared, workspace, shared.execution_policy or execution_policy, workspace_layout
+        )
+    for (_evidence, config_path), candidate in sealed.items():
+        require_sealed_release(candidate, config_path, workspace)
+        logger.info(
+            "running release is the candidate %s, sealed without a backtest", candidate["digest"]
         )
 
 
@@ -178,14 +200,7 @@ def _require_local_candidate(evidence: Path, manifest: dict[str, Any]) -> None:
         if json.loads(raw) != manifest:
             raise ValueError("run manifest changed during verification")
         require_local_run_binding(candidate, raw)
-        current = current_build_attestation()
-        target = candidate["capsule"]
-        if current is None or (
-            current.capsule_digest != target["digest"]
-            or current.git_ref != target["engine"]["git_ref"]
-            or current.wheel_sha256 != target["engine"]["wheel"]["sha256"]
-        ):
-            raise ValueError("current process differs from the candidate target capsule")
+        require_capsule_process(candidate["capsule"])
     except (OSError, UnicodeError, ValueError) as exc:
         raise LiveVerificationError(f"invalid local performance candidate evidence: {exc}") from exc
 

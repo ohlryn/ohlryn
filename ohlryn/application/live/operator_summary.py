@@ -25,6 +25,10 @@ MULTIPLE_FROM_PERCENT = 1_000.0
 MULTIPLE_NOTE = "Return Nx: ending equity is N times the starting equity (at 1,000% or more)"
 
 
+NO_BACKTEST_LINE = "Verification backtest: none; this candidate was sealed without one"
+NO_BACKTEST_CELL = "(none; sealed without a backtest)"
+
+
 def count(value: int) -> str:
     """A whole number with thousands separated."""
 
@@ -90,9 +94,11 @@ def _metric(summary: Mapping[str, Any], definition: str, name: str) -> object:
     return None
 
 
-def _cells(summary: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
+def _cells(summary: Mapping[str, Any] | str | None) -> tuple[list[str], list[str]]:
     """One row of the table, and why any metric in it is missing."""
 
+    if isinstance(summary, str):
+        return [summary, "", "", "", "", ""], []
     if summary is None or not isinstance(summary.get("reports"), list):
         return ["(no saved run summary)", "", "", "", "", ""], []
     bounds = period_bounds(summary)
@@ -123,13 +129,14 @@ _HEADER = ("Period", "Days", "Trades", "Return", "CAGR", "MDD")
 
 
 def performance_table(
-    rows: Sequence[tuple[str | None, Mapping[str, Any] | None]], *, indent: str = "  "
+    rows: Sequence[tuple[str | None, Mapping[str, Any] | str | None]], *, indent: str = "  "
 ) -> list[str]:
     """Saved runs side by side: period, days, trades, return, CAGR and MDD.
 
-    Each row is ``(label, summary)``; a single unlabelled row drops the label
-    column. Only values the backtest stored are read -- they say what each
-    run produced over its own period, not what the strategy will earn.
+    Each row is ``(label, summary)``, with words in place of a summary that does
+    not exist; a single unlabelled row drops the label column. Only values the
+    backtest stored are read -- they say what each run produced over its own
+    period, not what the strategy will earn.
     """
 
     labelled = any(label is not None for label, _summary in rows)
@@ -201,7 +208,7 @@ def server_data_sentence(server_data: Mapping[str, Any]) -> str:
     if sent:
         parts.append(f"{count(sent)} sent from local")
     if window_only:
-        parts.append(f"{count(window_only)} known to cover only what the local backtest read")
+        parts.append(f"{count(window_only)} known to cover only what the build read locally")
     if excluded:
         parts.append(f"{count(excluded)} excluded")
     return "; ".join(parts)

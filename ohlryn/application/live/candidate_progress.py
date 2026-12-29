@@ -73,6 +73,7 @@ class CandidateProgress:
         self.stream = stream if stream is not None else sys.stderr
         self.tty = self.stream.isatty() if tty is None else tty
         self.verbose = verbose
+        self.names = list(STAGES)
         self.stage = 0
         self.started = 0.0
         self.last_print = 0.0
@@ -89,6 +90,9 @@ class CandidateProgress:
         self.stages: list[dict[str, Any]] = []
         self.failure: dict[str, Any] | None = None
         print(f"Building candidate: {bot}", file=self.stream, flush=True)
+
+    def runs_no_backtest(self) -> None:
+        self.names[2] = "Check strategy setup"
 
     def total_elapsed(self) -> str:
         return duration(time.monotonic() - self.begun)
@@ -138,7 +142,7 @@ class CandidateProgress:
 
     def _line(self, number: int, detail: str) -> str:
         elapsed = int(time.monotonic() - self.started) if self.started else 0
-        return f"[{number}/5] {STAGES[number - 1]:<21} {detail} · elapsed {elapsed}s"
+        return f"[{number}/5] {self.names[number - 1]:<21} {detail} · elapsed {elapsed}s"
 
     def start(self, number: int, detail: str) -> None:
         with self._lock:
@@ -223,12 +227,12 @@ class CandidateProgress:
         with self._lock:
             seconds = time.monotonic() - self.started if self.started else 0.0
             self._write(
-                f"[{number}/5] {STAGES[number - 1]:<21} Done in {duration(seconds)} · {detail}"
+                f"[{number}/5] {self.names[number - 1]:<21} Done in {duration(seconds)} · {detail}"
             )
             self.stages.append(
                 {
                     "stage": number,
-                    "name": STAGES[number - 1],
+                    "name": self.names[number - 1],
                     "seconds": round(seconds, 2),
                     "detail": detail,
                     "outcome": outcome,
@@ -256,13 +260,13 @@ class CandidateProgress:
         with self._lock:
             self.failure = {
                 "stage": number,
-                "name": STAGES[number - 1],
+                "name": self.names[number - 1],
                 "location": location,
                 "seconds": round(time.monotonic() - self.started, 2) if self.started else 0.0,
                 "reason": reason,
             }
             lines = failure_lines(
-                f"Failed at [{number}/5] {STAGES[number - 1]} ({location})",
+                f"Failed at [{number}/5] {self.names[number - 1]} ({location})",
                 reason,
                 impact="unchanged; no candidate was sealed and nothing was deployed",
                 next_steps=(

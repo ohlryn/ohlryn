@@ -48,7 +48,7 @@ steps. These commands do not start a live bot, contact an exchange, or deploy.
 | --- | --- |
 | 1. Prepare capsule | Reuses the engine commit’s wheel in `engine-builds/`. Changed bytes and editable installs trigger a rebuild. |
 | 2. Check local inputs | Checks existing files without downloading. |
-| 3. Backtest locally | Reuses `verify-runtime/` when the engine and dependencies match. |
+| 3. Backtest locally | Reuses `verify-runtime/` when the engine and dependencies match. A project that [turns the backtest off](#seal-without-a-backtest) only assembles its strategies here. |
 | 4. Prepare server data | Checks that the server holds the market data the candidate reads and adds only what is missing. Installs nothing, imports no strategy and changes no bot. |
 | 5. Seal | Check elapsed time, candidate digest, dates, days, trades, return, CAGR and MDD. These are historical results. |
 
@@ -367,7 +367,7 @@ ohlryn build-candidate --deploy deploy.toml --bot bot_a
 ```
 
 Ohlryn assembles one bot document and snapshots the declared strategy source
-and installed CLI's exact engine wheel. **The full backtest always runs locally**,
+and installed CLI's exact engine wheel. **The full backtest runs locally**, never on the server,
 inside a local capsule, on a snapshot of the local data root resolved from
 `ohlryn.toml` (or `OHLRYN_ROOT` when set). Missing local candles or funding fail
 the build; this step does not download or copy market data from the server.
@@ -449,6 +449,38 @@ a new run. Both the CLI and the selected engine wheel must support this evidence
 contract; a candidate that an older `--engine-source` engine cannot read is not stored.
 Local-only bots retain the existing same-capsule verification path.
 
+### Seal without a backtest
+
+A backtest is the default. A project that already compares trades elsewhere, such
+as in a pull request check, can turn it off for every bot in the manifest:
+
+```toml
+[candidate]
+backtest = false
+```
+
+Stage 3 then assembles the strategies on the local data and runs no candle. The
+candidate records mode `capsule-only`, and `deploy plan`, `live doctor` and the
+deploy receipt (`verification_backtest`) say that no backtest ran. There are no
+performance figures to show.
+
+**Orders still open only for what was sealed.** At every start the bot compares its
+installed settings, strategy source, engine and package files with the candidate and
+refuses to start with orders if one differs. This reads the whole installed release,
+so a start takes a little longer. `live run` without a deployed candidate still
+needs a backtest named by `verified_run`; that includes bots with `server = "local"`.
+
+| Still refused at build | No longer noticed at build |
+| --- | --- |
+| Source that does not load, unknown or invalid settings and schedules, unsupported strategy features, leverage above the account's ceiling | Errors inside indicator, entry, exit, sizing and other per-candle callbacks |
+| Missing candles, funding, informative candles or signal inputs | A strategy that never trades, or a period without usable candles |
+| Errors in `bot_start()` | Changed trades or performance |
+
+Check the right-hand column in your own project before turning the backtest off.
+Candidates with and without a backtest can replace and roll back to each other. The
+sealed engine must support this; an older `--engine-source` commit is refused at
+stage 3. `build-candidate --engine rust` selects a backtest backend, so it is refused.
+
 `deploy plan` is an **optional, read-only preview** of the manifest, local candidates and remote registry. `deploy apply` shows the same review and rechecks the server before asking for confirmation.
 
 | Display | Meaning |
@@ -519,7 +551,7 @@ Before activation the old candidate keeps running. Between activation and restar
 
 **Verification and records**
 
-- `OHLRYN_VERIFIED_RUN` points all strategies to `<OHLRYN_ROOT>/runtime/verified/<candidate-digest>/`. Only the verified `manifest.json` and, for local performance candidates, `candidate.json` are transferred. Datasets stay local. A separate `verified_run`, missing or inconsistent evidence, or mismatched source or settings blocks verification.
+- `OHLRYN_VERIFIED_RUN` points all strategies to `<OHLRYN_ROOT>/runtime/verified/<candidate-digest>/`. Only the verified `manifest.json` and, for local performance candidates, `candidate.json` are transferred. A candidate without a backtest sends only `candidate.json`. Datasets stay local. A separate `verified_run`, missing or inconsistent evidence, or mismatched source or settings blocks verification.
 - The unit passes `monitor_port` and `[monitor]` settings to `live run` through `--serve-id`, `--serve-host`, `--serve-port` and `--allow-origin`.
 - Stage durations and failure codes appear in `<root>/.ohlryn/deploy-records` (legacy settings use `<OHLRYN_ROOT>/deploy-records`) and on the server in `<OHLRYN_ROOT>/runtime/receipts/<receipt-id>.json`. Use `--verbose` for timing.
 - Read the append-only JSONL history of `prepare`, `activate`, `rollback` and `retire` events across all bots or by bot.

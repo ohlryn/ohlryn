@@ -67,7 +67,9 @@ def payload_files(document: dict[str, Any]) -> dict[str, str]:
     elif kind == "verified-run-attestation":
         groups.append(document["run_files"])
     elif kind == "deployment-candidate":
-        groups.extend([payload_files(document["capsule"]), payload_files(document["attestation"])])
+        groups.append(payload_files(document["capsule"]))
+        if "attestation" in document:
+            groups.append(payload_files(document["attestation"]))
     result: dict[str, str] = {}
     for group in groups:
         if result.keys() & group.keys():

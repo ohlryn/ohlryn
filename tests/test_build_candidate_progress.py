@@ -81,6 +81,7 @@ def _stand_ins(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, kept: bool) -
         "_only_run_directory": lambda _output: tmp_path / "run",
         "_require_backend": lambda *_args: None,
         "prepare_server_market_data": server_data,
+        "seal_capsule_only_candidate": lambda *_args, **_kwargs: {"digest": "8" * 64},
         "seal_candidate": lambda *_args, **_kwargs: {"digest": "8" * 64},
         "summarize_run": lambda _directory: {"reports": []},
     }.items():
@@ -88,7 +89,7 @@ def _stand_ins(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, kept: bool) -
     (tmp_path / "ohlryn.toml").write_text("")
 
 
-def _stages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kept: bool):
+def _stages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kept: bool, backtest: bool = True):
     _stand_ins(monkeypatch, tmp_path, kept=kept)
     output = io.StringIO()
     progress = CandidateProgress("demo", stream=output, tty=False)
@@ -96,7 +97,7 @@ def _stages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, kept: bool):
         name="demo", candidate_root=tmp_path, repository=tmp_path, config=tmp_path / "bot.json"
     )
     server = SimpleNamespace(host="ops@example")
-    build_candidate._build_candidate_for_bot(bot, server, None, None, progress)
+    build_candidate._build_candidate_for_bot(bot, server, None, None, progress, backtest=backtest)
     done = [
         re.sub(r"Done in \d+s", "Done in Ns", line)
         for line in output.getvalue().splitlines()
@@ -144,3 +145,27 @@ def test_a_second_build_says_what_it_reused(
     assert done[3].endswith("server market data checked: 2 files; nothing added")
     assert "seeded" not in done[3]
     assert record["stages"][2]["outcome"] == {"local_run": "reused"}
+
+
+def test_a_build_without_a_backtest_says_none_ran(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    done, record = _stages(tmp_path, monkeypatch, kept=True, backtest=False)
+
+    assert done[2] == (
+        "[3/5] Check strategy setup  Done in Ns · strategies assembled; no backtest ran "
+        "(candidate.backtest = false)"
+    )
+    assert record["stages"][2]["outcome"] == {"local_run": "none"}
+
+
+def test_a_backtest_backend_is_refused_where_no_backtest_runs() -> None:
+    from ohlryn.application.live.errors import LiveConfigError
+
+    with pytest.raises(LiveConfigError, match="turns the backtest off"):
+        build_candidate.build_candidate_for_bot(
+            SimpleNamespace(name="demo", candidate_root=Path("store"), repository=Path("project")),
+            server=None,
+            backend="rust",
+            backtest=False,
+        )

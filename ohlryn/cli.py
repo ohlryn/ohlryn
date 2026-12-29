@@ -553,7 +553,9 @@ def build_parser() -> argparse.ArgumentParser:
             "revision, and verifies the resulting capsule "
             "with a real backtest before sealing it. Reuses an already verified "
             "candidate for identical capsule bytes. Prints the digests and "
-            "backtest summary but never activates anything."
+            "backtest summary but never activates anything. With backtest = false "
+            "under [candidate] in the deploy manifest, no backtest runs: the strategies "
+            "are only assembled on the local data before sealing."
         ),
     )
     build_candidate.add_argument("--deploy", dest="manifest", type=Path, help=_DEPLOY_HELP)
@@ -601,6 +603,14 @@ def build_parser() -> argparse.ArgumentParser:
     candidate_resume.add_argument("--config", type=Path, required=True)
     candidate_resume.add_argument("--data", type=Path, required=True)
     candidate_resume.set_defaults(func=run_candidate_resume_check_command)
+
+    candidate_setup = subcommands.add_parser(
+        "candidate-setup-check",
+        help="Check that a candidate's strategies assemble on its data, without a backtest.",
+    )
+    candidate_setup.add_argument("--config", type=Path, required=True)
+    candidate_setup.add_argument("--data", type=Path, required=True)
+    candidate_setup.set_defaults(func=run_candidate_setup_check_command)
 
     prune_candidates = subcommands.add_parser(
         "prune-candidates",
@@ -3040,6 +3050,7 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
     from ohlryn.application.live.candidate_progress import CandidateProgress
     from ohlryn.application.live.deploy import load_deploy_manifest
     from ohlryn.application.live.operator_summary import (
+        NO_BACKTEST_LINE,
         full_performance_lines,
         performance_table,
         server_data_sentence,
@@ -3062,6 +3073,7 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
             server=server,
             backend=args.engine,
             engine_source=args.engine_source,
+            backtest=manifest.candidate_backtest,
             progress=progress,
         )
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
@@ -3086,8 +3098,11 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
         f"\nCandidate ready (not deployed) · built in {progress.total_elapsed()} · "
         f"{short_digest(built.candidate_digest, verbose=args.verbose)}"
     )
-    backend = built.summary.get("backend")
-    if backend is None:
+    summary = built.summary
+    backend = None if summary is None else summary.get("backend")
+    if summary is None:
+        print(f"{NO_BACKTEST_LINE} (backtest = false in {args.manifest})")
+    elif backend is None:
         print("Verification backtest (local; a check, not a forecast):")
     else:
         # A provider's local build tag is in --verbose; the release is what
@@ -3096,8 +3111,9 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
         print(
             f"Verification backtest (local, {backend['name']} {version}; a check, not a forecast):"
         )
-    for line in performance_table([(None, built.summary)]):
-        print(line)
+    if summary is not None:
+        for line in performance_table([(None, summary)]):
+            print(line)
     if args.verbose:
         print(f"Candidate: {built.candidate_digest}")
         print(f"Capsule: {built.capsule_digest}")
@@ -3107,9 +3123,10 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
             print(f"  Local: {len(local['files'])} files · {local['data_digest']}")
         if built.server_data is not None:
             print(f"  {server_data_sentence(built.server_data)}")
-        print("Full report metrics:")
-        for line in full_performance_lines(built.summary):
-            print(line)
+        if summary is not None:
+            print("Full report metrics:")
+            for line in full_performance_lines(summary):
+                print(line)
         print(f"Candidate store: {manifest.bot(args.bot).candidate_root}")
     deploy_command = f"ohlryn deploy apply --deploy {args.manifest} --bot {args.bot}"
     print(f"Next: {deploy_command} --candidate {built.candidate_digest}")
@@ -3180,6 +3197,25 @@ def run_candidate_resume_check_command(args: argparse.Namespace) -> int:
         print(f"candidate-resume-check error: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(outcomes, sort_keys=True))
+    return 0
+
+
+def run_candidate_setup_check_command(args: argparse.Namespace) -> int:
+    """The assembled strategies as JSON on stdout; one that does not assemble fails."""
+
+    import json
+    from contextlib import redirect_stdout
+
+    from ohlryn.application.live.candidate_setup import check_candidate_setup
+
+    _route_diagnostics_to_stderr()
+    try:
+        with redirect_stdout(sys.stderr):
+            assembled = check_candidate_setup(args.config, data_dir=args.data)
+    except _boundary_errors() + (ValueError, KeyError, TypeError) as exc:
+        print(f"candidate-setup-check error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(assembled))
     return 0
 
 

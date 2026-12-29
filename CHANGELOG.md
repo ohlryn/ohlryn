@@ -18,6 +18,13 @@ This file records user-facing changes to Ohlryn. It follows
   the setting nothing is removed. `ohlryn deploy cleanup-preview` shows what the
   next deploy would remove, and its size.
 
+- `[candidate] backtest = false` in `deploy.toml` seals candidates without a
+  verification backtest. The build only assembles the strategies on local data. A bot
+  deployed from such a candidate opens orders while its installed settings, strategy
+  source, engine and packages match the sealed candidate, checked at every start.
+  `deploy plan`, `live doctor` and the deploy receipt say that no backtest ran. The
+  default is unchanged, and `live run` without a candidate still needs a backtest.
+
 - `ohlryn deploy remove-check-runtime` shows, and with `--yes` removes, the runtimes
   earlier builds left under `verify-runtime/` on the server.
 

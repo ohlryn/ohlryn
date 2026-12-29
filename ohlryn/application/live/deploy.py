@@ -28,7 +28,10 @@ from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.root import SERVER_DEFAULT_ROOT, OhlrynRootError, resolve_ohlryn_root
 from ohlryn.application.root import runtime_id as runtime_id_for
 
-_TOP_LEVEL_FIELDS = frozenset({"schema_version", "repository", "monitor", "servers", "bots"})
+_TOP_LEVEL_FIELDS = frozenset(
+    {"schema_version", "repository", "candidate", "monitor", "servers", "bots"}
+)
+_CANDIDATE_FIELDS = frozenset({"backtest"})
 _MONITOR_FIELDS = frozenset({"host", "allow_origin"})
 _SERVER_FIELDS = frozenset({"host", "release_root", "ohlryn", "root", "keep_rollbacks"})
 _BOT_FIELDS = frozenset(
@@ -273,6 +276,7 @@ class DeployManifest:
     monitor: MonitorSettings
     servers: dict[str, ServerSettings]
     bots: dict[str, BotDeployment]
+    candidate_backtest: bool = True
 
     def bot(self, name: str) -> BotDeployment:
         """The named deployment, or a refusal that says which names exist.
@@ -338,9 +342,19 @@ def load_deploy_manifest(path: Path) -> DeployManifest:
         monitor=monitor,
         servers=servers,
         bots=bots,
+        candidate_backtest=_read_candidate_backtest(document.get("candidate", {})),
     )
     _refuse_serving_collisions(manifest)
     return manifest
+
+
+def _read_candidate_backtest(value: object) -> bool:
+    candidate = _object(value, "deploy manifest candidate")
+    _closed(candidate, _CANDIDATE_FIELDS, "deploy manifest candidate")
+    backtest = candidate.get("backtest", True)
+    if type(backtest) is not bool:
+        raise LiveConfigError("deploy manifest candidate.backtest must be true or false")
+    return backtest
 
 
 def check_deployments(manifest: DeployManifest) -> list[str]:

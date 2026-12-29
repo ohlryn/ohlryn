@@ -86,6 +86,9 @@ def inspect_materialization(release: str | Path, *, python: str = sys.executable
         python=python,
         arguments=["inspect", "--release", str(release), "--digest", capsule["digest"]],
     )
-    result = json.loads(subprocess.check_output(command, text=True, env=uv_environment()))
+    inspected = subprocess.run(
+        command, check=True, capture_output=True, text=True, env=uv_environment()
+    )
+    result = json.loads(inspected.stdout)
     verify(result["receipt"])
     return result

@@ -839,6 +839,33 @@ def test_candidate_receipt_records_the_shipped_verified_run(tmp_path: Path) -> N
     }
 
 
+def test_a_plan_without_a_backtest_ships_only_the_sealed_candidate_and_records_none(
+    tmp_path: Path,
+) -> None:
+    from test_capsule_only_candidate import capsule_only_candidate
+
+    store, backtested = _candidate(tmp_path)
+    candidate = capsule_only_candidate(backtested["capsule"])
+    local_store.publish_candidate(store, candidate)
+    manifest = _manifest(tmp_path, store)
+    plan = build_deploy_plan(manifest, "bot_a", candidate_digest=candidate["digest"])
+    directory = f"/srv/ohlryn/runtime/verified/{candidate['digest']}"
+    labels = [step.label for step in plan.steps]
+    shipping = "ship the sealed candidate evidence, no backtest run (verified by bytes)"
+
+    sources, _host, remote_directory, _mode, _expected = _shipment(
+        plan.steps[labels.index(shipping)]
+    )
+    assert labels.index(shipping) < labels.index("assemble the new release without running it")
+    assert remote_directory == directory
+    assert set(sources) == {"candidate.json"}
+    assert f'Environment="OHLRYN_VERIFIED_RUN={directory}"' in plan.unit_text
+
+    _path, receipt = create_deploy_receipt(tmp_path / "records", manifest, plan)
+    assert receipt["verification_backtest"] == "none; sealed without a backtest"
+    assert receipt["verified_runs"] == {}
+
+
 def test_candidate_plan_refuses_a_locally_readable_environment(tmp_path: Path) -> None:
     store, candidate = _candidate(tmp_path)
     manifest = _manifest(tmp_path, store)
