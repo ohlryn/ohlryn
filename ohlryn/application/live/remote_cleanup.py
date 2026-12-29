@@ -6,10 +6,12 @@ import base64
 import json
 import shlex
 import subprocess
+from pathlib import Path
 from typing import Any
 
 from ohlryn.application.live.deploy import ServerSettings
 from ohlryn.application.live.rollout import DeployPlan
+from ohlryn.deployment import check_runtime
 from ohlryn.deployment.bootstrap import cleanup_archive_bytes
 
 CLEANUP_TIMEOUT_SECONDS = 600
@@ -50,9 +52,33 @@ def _run_on_server(server: ServerSettings, action: str, bot: str, keep: int) -> 
             str(keep),
         )
     )
+    return _answer(server, command, base64.b64encode(cleanup_archive_bytes()).decode("ascii"))
+
+
+def clean_check_runtime(server: ServerSettings, *, remove: bool) -> dict[str, Any]:
+    source = Path(check_runtime.__file__).read_text(encoding="utf-8")
+    action = "remove" if remove else "report"
+    argv = ("python3", "-I", "-c", source, action, "--root", server.root.as_posix())
+    return _answer(server, shlex.join(argv))
+
+
+def check_runtime_lines(report: dict[str, Any]) -> list[str]:
+    if not report["paths"]:
+        return ["No check runtime is left on this server."]
+    paths = [f"  {path}" for path in report["paths"]]
+    if report["removed"]:
+        return [f"Removed, freed {_size(report['bytes'])}:", *paths]
+    return [
+        f"Would remove {_size(report['bytes'])} that builds no longer use:",
+        *paths,
+        "Nothing was changed; add --yes to remove. Deployed runtimes are not touched.",
+    ]
+
+
+def _answer(server: ServerSettings, command: str, stdin: str = "") -> dict[str, Any]:
     completed = subprocess.run(
         ("ssh", server.host, command),
-        input=base64.b64encode(cleanup_archive_bytes()).decode("ascii"),
+        input=stdin,
         text=True,
         capture_output=True,
         check=False,

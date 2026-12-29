@@ -4,9 +4,10 @@ The deploy manifest owns placement only. Strategy documents are assembled into
 one generated bot document. An ohlryn.toml project's candidate seals the installed
 engine with the package versions of the project's uv.lock; without that lock they
 are resolved afresh. A project without ohlryn.toml seals its own lock. A
-matching local capsule and data reuse their verified performance run; remote
-evidence is refreshed separately before a candidate is sealed. Nothing here activates a
-candidate; ``deploy apply`` selects a verified digest explicitly.
+matching local capsule and data reuse their verified performance run; the server's
+market data is checked, and completed when it lacks some, before a candidate is
+sealed. Nothing here activates a candidate; ``deploy apply`` selects a verified
+digest explicitly.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import tempfile
 import tomllib
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime
 from importlib import metadata
 from pathlib import Path
 from typing import Any
@@ -39,10 +41,11 @@ from ohlryn.application.live.candidate_lock import (
 from ohlryn.application.live.candidate_progress import CandidateProgress, run_streamed
 from ohlryn.application.live.deploy import BotDeployment, ServerSettings
 from ohlryn.application.live.errors import LiveConfigError
-from ohlryn.application.live.operator_summary import count
-from ohlryn.application.live.remote_materialize import (
-    probe_target_over_ssh,
-    verify_capsule_over_ssh,
+from ohlryn.application.live.operator_summary import count, server_data_sentence
+from ohlryn.application.live.remote_materialize import probe_target_over_ssh
+from ohlryn.application.live.server_market_data import (
+    CandidateMarketData,
+    prepare_server_market_data,
 )
 from ohlryn.application.root import resolve_ohlryn_root
 from ohlryn.backtest.report_summary import summarize_run
@@ -70,7 +73,7 @@ class BuiltCandidate:
     candidate_digest: str
     summary: dict[str, Any]
     local_inputs: dict[str, Any] | None = None
-    server_inputs: dict[str, Any] | None = None
+    server_data: dict[str, Any] | None = None
 
 
 def build_candidate_for_bot(
@@ -84,8 +87,8 @@ def build_candidate_for_bot(
     """Build, verify and seal one candidate for this bot's own declarations.
 
     ``server`` selects the deployment target only. Performance always runs in
-    a local capsule on a local data snapshot. Remote candidates also carry a
-    fresh installation/import check and a separate server data fingerprint.
+    a local capsule on a local data snapshot. Nothing is installed on the server;
+    ``deploy apply`` installs and assembles the release before the old bot stops.
 
     ``backend`` names the backtest backend that verifies performance, as
     ``ohlryn backtest --engine`` does. ``rust`` uses the provider installed
@@ -341,7 +344,7 @@ def _build_candidate_for_bot(
                 if progress:
                     progress.done(3, _LOCAL_RUN["reused"], local_run="reused")
                     progress.start(4, "Local target")
-                    progress.done(4, "Local target; no server verification")
+                    progress.done(4, "Local target; no server data needed")
                     progress.start(5, "Using sealed candidate")
                     progress.done(5, "Existing candidate reused; nothing new sealed", sealed=False)
                 return BuiltCandidate(capsule["digest"], existing["digest"], summary, inputs)
@@ -403,51 +406,40 @@ def _build_candidate_for_bot(
             else:
                 local_run = "ran"
             progress.done(3, _LOCAL_RUN[local_run], local_run=local_run)
-            progress.start(4, "Verify target (no live change)" if server else "Local target")
+            progress.start(4, "Checking server market data" if server else "Local target")
 
-        verification = None
+        verification = server_data = None
         if server is not None:
-            verify_kwargs = {
-                "capsule_digest": capsule["digest"],
-                "config_document": document_name,
-                # What the server does not acquire, from the frozen files the
-                # local backtest read: a host that holds none yet is seeded.
-                "seeds": {name: (frozen_data / name, inputs["files"][name]) for name in seedable},
-            }
-            if membership:
-                verify_kwargs["universe_membership"] = UNIVERSE_MEMBERSHIP_DOCUMENT
-            if progress:
-                verify_kwargs["progress"] = progress
-            server_outcome: dict[str, Any] = {}
-            check = verify_capsule_over_ssh(
-                server, capsule_directory, outcome=server_outcome, **verify_kwargs
+            data = CandidateMarketData(
+                config=release / "payload" / document_name,
+                frozen=frozen_data,
+                files=inputs["files"],
+                seedable=seedable,
+                membership=membership,
+                as_of=datetime.fromisoformat(inputs["as_of"]),
             )
+            server_data = prepare_server_market_data(server, bot.name, data, progress=progress)
             verification = {
-                "mode": "local-performance-target-smoke",
+                "mode": "local-performance-server-data",
                 "execution_capsule": execution,
                 "local_inputs": inputs,
-                "target_check": check,
+                "server_data": server_data,
             }
         if progress:
-            if server is None:
-                progress.done(4, "Local target; no server verification")
+            if server_data is None:
+                progress.done(4, "Local target; no server data needed")
             else:
-                environment = server_outcome.get("environment", "checked")
-                server_files = ", ".join(
-                    f"{count(number)} {name}" for name, number in progress.counts.items()
-                )
-                seeded = server_outcome.get("seeded", 0)
                 progress.done(
                     4,
-                    f"server check environment {environment}; imports checked"
-                    + (f"; server files: {server_files}" if server_files else "")
-                    + (f"; {count(seeded)} seeded from local" if seeded else ""),
-                    server_environment=environment,
-                    server_files=dict(progress.counts),
-                    seeded=seeded,
+                    server_data_sentence(server_data),
+                    checked=len(server_data["files"]),
+                    downloaded=len(server_data["downloaded"]),
+                    sent=len(server_data["sent"]),
                 )
             progress.start(5, "Sealing local candidate")
         candidate = seal_candidate(capsule, run_directory, verification=verification)
+        if engine_source is not None:
+            _require_engine_reads(release, candidate, scratch)
         summary = summarize_run(run_directory)
         if provider is not None:
             summary = {**summary, "backend": provider.identity}
@@ -463,8 +455,29 @@ def _build_candidate_for_bot(
         candidate_digest=candidate["digest"],
         summary=summary,
         local_inputs=inputs,
-        server_inputs=check["inputs"] if server is not None else None,
+        server_data=server_data,
     )
+
+
+def _require_engine_reads(release: Path, candidate: dict[str, Any], scratch: Path) -> None:
+    document = scratch / "sealed-candidate.json"
+    document.write_text(json.dumps(candidate), encoding="utf-8")
+    read = subprocess.run(
+        [release / "bin" / "python", "-c", _READ_CANDIDATE, document],
+        capture_output=True,
+        text=True,
+    )
+    if read.returncode != 0:
+        raise LiveConfigError(
+            "--engine-source names an engine that cannot read this candidate's evidence; "
+            "choose a newer commit"
+        )
+
+
+_READ_CANDIDATE = (
+    "import sys; from pathlib import Path; from ohlryn.deployment import read_artifact; "
+    "read_artifact(Path(sys.argv[1]))"
+)
 
 
 #: How stage 1 says the engine wheel was had.

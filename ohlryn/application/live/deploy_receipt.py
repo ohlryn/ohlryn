@@ -23,6 +23,7 @@ from ohlryn.application.live.operator_summary import (
     moment,
     performance_table,
     period_bounds,
+    server_data_sentence,
 )
 from ohlryn.application.live.rollout import DeployPlan
 from ohlryn.config import parse_jsonc
@@ -129,7 +130,11 @@ def create_deploy_receipt(
 
 
 def upload_deploy_receipt(server: ServerSettings, receipt: dict[str, Any]) -> PurePosixPath:
-    """Atomically publish a terminal receipt on the server that owns the registry."""
+    """Atomically publish a terminal receipt on the server that owns the registry.
+
+    A runtime root no release was installed into stays empty: a receipt there would make
+    the next first deploy refuse the root as unmanaged. The local receipt is kept.
+    """
 
     receipt_id = receipt.get("receipt_id")
     if not isinstance(receipt_id, str) or re.fullmatch(r"[0-9a-f]{32}", receipt_id) is None:
@@ -140,8 +145,9 @@ def upload_deploy_receipt(server: ServerSettings, receipt: dict[str, Any]) -> Pu
     quoted_directory = shlex.quote(directory.as_posix())
     quoted_target = shlex.quote(target.as_posix())
     quoted_temporary = shlex.quote(temporary.as_posix())
+    adopted = shlex.quote((server.managed_root / ".owner.json").as_posix())
     script = (
-        f"umask 077; mkdir -p -- {quoted_directory}; "
+        f"test -e {adopted} || exit 0; umask 077; mkdir -p -- {quoted_directory}; "
         f"trap 'rm -f -- {quoted_temporary}' EXIT; "
         f"cat > {quoted_temporary}; mv -f -- {quoted_temporary} {quoted_target}; trap - EXIT"
     )
@@ -481,6 +487,12 @@ def _verification_lines(candidate: dict[str, Any]) -> list[str]:
     evidence = candidate.get("verification")
     if evidence is None:
         return ["Verification: local backtest of this capsule; no server check recorded"]
+    if "server_data" in evidence:
+        return [
+            "Verification: local backtest; no server backtest",
+            f"  When built, {server_data_sentence(evidence['server_data'])}",
+            "  apply installs and assembles this release on the server before the old bot stops",
+        ]
     local, server = evidence["local_inputs"], evidence["target_check"]["inputs"]
     lines = [
         "Verification: local backtest; server install and imports checked; no server backtest",
@@ -527,25 +539,38 @@ def _candidate_details(
     if evidence is not None:
         execution = evidence["execution_capsule"]
         target = candidate["capsule"]
-        check = evidence["target_check"]
+        server_data = evidence.get("server_data")
+        check = evidence.get("target_check")
+        checked = (
+            f"server market data checked {moment(server_data['checked_at'])}"
+            if check is None
+            else f"{check['check']} checked {moment(check['checked_at'])}"
+        )
         lines.extend(
             [
                 f"    verification: {evidence['mode']}",
                 "    performance execution: local "
                 f"{execution['dependencies']['target']['sys_platform']} "
                 f"capsule {execution['digest'][:12]}",
-                f"    target capsule: {target['digest'][:12]}; "
-                f"{check['check']} checked {moment(check['checked_at'])}",
+                f"    target capsule: {target['digest'][:12]}; {checked}",
                 f"    common engine wheel: {target['engine']['wheel']['sha256'][:12]}; "
                 f"strategy source: {candidate['attestation']['source_fingerprint'][:12]}",
             ]
         )
-        for place, prepared in (("local", evidence["local_inputs"]), ("server", check["inputs"])):
+        prepared_inputs = [("local", evidence["local_inputs"])]
+        if check is not None:
+            prepared_inputs.append(("server", check["inputs"]))
+        for place, prepared in prepared_inputs:
             lines.append(
                 f"    {place} market data: {prepared['data_digest'][:12]} "
                 f"(prepared {moment(prepared['as_of'])})"
             )
-        lines.append(data_relation_line(evidence["local_inputs"], check["inputs"], indent="    "))
+        if check is None:
+            lines.append(f"    {server_data_sentence(server_data)}")
+        else:
+            lines.append(
+                data_relation_line(evidence["local_inputs"], check["inputs"], indent="    ")
+            )
     else:
         inputs = local_store.read_run_inputs(root, digest)
         if inputs is not None and isinstance(inputs.get("data_digest"), str):

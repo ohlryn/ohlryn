@@ -8,6 +8,7 @@ import logging
 import os
 import shlex
 import subprocess
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
@@ -903,6 +904,29 @@ def test_completed_receipt_is_uploaded_atomically_under_the_server_managed_root(
     assert "/srv/ohlryn/runtime/receipts" in argv[2]
     assert json.loads(kwargs["input"]) == receipt
     assert kwargs["check"] is True
+
+
+def test_a_failed_first_deploy_leaves_the_runtime_root_adoptable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = tmp_path / "srv" / "runtime"
+    runtime.mkdir(parents=True)
+    server = replace(
+        _manifest(tmp_path, tmp_path / "store").server("prod"),
+        managed_root=PurePosixPath(runtime.as_posix()),
+    )
+    real_run = subprocess.run
+    monkeypatch.setattr(
+        subprocess, "run", lambda argv, **options: real_run(["sh", "-c", argv[2]], **options)
+    )
+    receipt = {"receipt_id": "a" * 32, "status": "failed"}
+
+    upload_deploy_receipt(server, receipt)
+    assert list(runtime.iterdir()) == []
+
+    (runtime / ".owner.json").touch()
+    target = upload_deploy_receipt(server, receipt)
+    assert json.loads(Path(target).read_text()) == receipt
 
 
 def test_activate_step_receives_candidate_digest_not_capsule_digest(tmp_path: Path) -> None:

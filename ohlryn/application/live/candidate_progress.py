@@ -9,19 +9,20 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from threading import Event, RLock, Thread
-from typing import Any, TextIO
+from typing import IO, Any, TextIO
 
 STAGES = (
     "Prepare capsules",
     "Check local inputs",
     "Run local backtest",
-    "Verify target",
+    "Prepare server data",
     "Seal candidate",
 )
 EVENT_PREFIX = "ohlryn-progress:"
@@ -273,6 +274,17 @@ class CandidateProgress:
             self.stage = 0
 
 
+@contextmanager
+def _input_file(text: str | None) -> Iterator[IO[str] | None]:
+    if text is None:
+        yield None
+        return
+    with tempfile.TemporaryFile("w+", encoding="utf-8") as stream:
+        stream.write(text)
+        stream.seek(0)
+        yield stream
+
+
 def run_streamed(
     argv: Sequence[str],
     progress: Callable[[dict[str, Any]], None],
@@ -282,11 +294,19 @@ def run_streamed(
     env: Mapping[str, str] | None = None,
     verbose: bool = False,
     timeout: float | None = None,
+    stdin: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Drain both pipes concurrently; keep stdout's one JSON result intact."""
-    process = subprocess.Popen(
-        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", env=env
-    )
+    with _input_file(stdin) as source:
+        process = subprocess.Popen(
+            argv,
+            stdin=source,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            env=env,
+        )
     assert process.stdout is not None and process.stderr is not None
     child_stdout = process.stdout
     child_stderr = process.stderr

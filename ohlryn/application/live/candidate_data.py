@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -332,7 +333,7 @@ def _prepare_candidate_data(
     market_type = spec.data["market_type"]
     # Whether a host acquires this candidate's candles and funding itself,
     # whatever this run was asked to do: the local check never downloads.
-    host_acquires = market_type == "crypto" and venue in {"binance", "bybit"}
+    host_acquires = _host_acquires(spec.data)
     acquire_signals = acquire
     acquire = acquire and host_acquires
     sources = None
@@ -349,13 +350,7 @@ def _prepare_candidate_data(
         candle_downloads = {"download": batch.download}
         funding_downloads = {"download": batch.download_funding}
     moment = (as_of or datetime.now(UTC) - timedelta(minutes=5)).astimezone(UTC)
-    end = min(moment, _moment(spec.data["end"])) if "end" in spec.data else moment
-    # A server's already stored prefix is incidental state. Use the same
-    # source-aware lower bound as reference refresh so a fresh host and an old
-    # host do not silently verify different historical windows.
-    start = (
-        _moment(spec.data["start"]) if "start" in spec.data else datetime(2017, 1, 1, tzinfo=UTC)
-    )
+    start, end = _window(spec.data, moment)
     candles, funded, universes, fixed = _requirements(
         document, spec.universe_membership if selector_only else {}
     )
@@ -599,13 +594,7 @@ def _prepare_candidate_data(
     # keeps, and a host the bot has never run on has none of it yet.
     acquired = set(paths) if host_acquires else set()
     # Public market signals have their own venue, even for a stock bot.
-    histories: dict[tuple[str, str, str], int] = {}
-    for entry in document["strategies"]:
-        for signal in strategy_data_requirements(entry).candle_inputs:
-            if signal.market_type:
-                key = signal.exchange, signal.symbols[0], signal.timeframe
-                histories[key] = max(histories.get(key, 0), signal.required_history_bars)
-    for (exchange, pair, timeframe), bars in sorted(histories.items()):
+    for (exchange, pair, timeframe), bars in _market_signal_histories(document):
         path = resolve_data_file(
             pair, timeframe, data_dir=data_dir, exchange=exchange, market_type="crypto"
         )
@@ -616,7 +605,7 @@ def _prepare_candidate_data(
                 data_dir=data_dir,
                 venue=exchange,
                 as_of=end,
-                start=start - _timeframe_step(timeframe) * bars if "start" in spec.data else start,
+                start=_signal_start(spec.data, start, timeframe, bars),
             )
             if not result.complete or len(result.frame) < bars:
                 raise ValueError(
@@ -709,6 +698,99 @@ def _stored_derivative_series(
         for wanted in series
     }
     return {path for path in paths if path.is_file()}
+
+
+def _host_acquires(data: Mapping[str, Any]) -> bool:
+    return data["market_type"] == "crypto" and data["exchange"] in {"binance", "bybit"}
+
+
+def _window(data: Mapping[str, Any], moment: datetime) -> tuple[datetime, datetime]:
+    start = _moment(data["start"]) if "start" in data else datetime(2017, 1, 1, tzinfo=UTC)
+    return start, min(moment, _moment(data["end"])) if "end" in data else moment
+
+
+def _market_signal_histories(document: dict) -> list[tuple[tuple[str, str, str], int]]:
+    histories: dict[tuple[str, str, str], int] = {}
+    for entry in document["strategies"]:
+        for signal in strategy_data_requirements(entry).candle_inputs:
+            if signal.market_type:
+                key = signal.exchange, signal.symbols[0], signal.timeframe
+                histories[key] = max(histories.get(key, 0), signal.required_history_bars)
+    return sorted(histories.items())
+
+
+def _signal_start(data: Mapping[str, Any], start: datetime, timeframe: str, bars: int) -> datetime:
+    return start - _timeframe_step(timeframe) * bars if "start" in data else start
+
+
+@dataclass(frozen=True, slots=True)
+class AcquiredSeries:
+    """One public series a host downloads itself, and the window a candidate reads of it."""
+
+    name: str
+    instrument: str
+    kind: str
+    step: timedelta
+    start: datetime
+    last: datetime
+    optional: bool
+
+
+def acquired_series(
+    config: Path,
+    *,
+    data_dir: Path,
+    universe_membership: Mapping[str, Sequence[str]],
+    as_of: datetime,
+) -> list[AcquiredSeries]:
+    document = parse_jsonc(config.read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError("candidate document must be an object")
+    data = (
+        load_backtest_spec_file(config, data_dir=data_dir, universe_membership=universe_membership)
+        if _selector_only(document)
+        else load_backtest_spec_file(config)
+    ).data
+    start, end = _window(data, as_of.astimezone(UTC))
+    found: dict[str, AcquiredSeries] = {}
+
+    def add(path: Path, instrument: str, kind: str, step: timedelta, **window: Any) -> None:
+        name = path.relative_to(data_dir).as_posix()
+        series = AcquiredSeries(name, instrument, kind, step, **window)
+        earlier = found.get(name)
+        if earlier is not None:
+            series = replace(
+                series,
+                start=min(series.start, earlier.start),
+                optional=series.optional and earlier.optional,
+            )
+        found[name] = series
+
+    if _host_acquires(data):
+        candles, funded, universes, fixed = _requirements(document, universe_membership)
+        skippable = set().union(*universes) - fixed
+        venue = data["exchange"]
+        for pair, timeframe in candles:
+            step = _timeframe_step(timeframe)
+            path = resolve_data_file(
+                pair, timeframe, data_dir=data_dir, exchange=venue, market_type="crypto"
+            )
+            window = {"start": start, "last": end - step, "optional": pair in skippable}
+            add(path, pair, "candles", step, **window)
+        for pair in sorted(funded):
+            path = resolve_series_file(
+                pair, "8h", "funding_rate", data_dir=data_dir, exchange=venue
+            )
+            window = {"start": start, "last": end, "optional": pair in skippable}
+            add(path, pair, "funding", timedelta(hours=8), **window)
+    for (exchange, pair, timeframe), bars in _market_signal_histories(document):
+        step = _timeframe_step(timeframe)
+        path = resolve_data_file(
+            pair, timeframe, data_dir=data_dir, exchange=exchange, market_type="crypto"
+        )
+        signal_start = _signal_start(data, start, timeframe, bars)
+        add(path, pair, "candles", step, start=signal_start, last=end - step, optional=False)
+    return list(found.values())
 
 
 def _layered_inputs(
