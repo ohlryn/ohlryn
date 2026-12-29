@@ -470,6 +470,21 @@ refuses to start with orders if one differs. This reads the whole installed rele
 so a start takes a little longer. `live run` without a deployed candidate still
 needs a backtest named by `verified_run`; that includes bots with `server = "local"`.
 
+**An open position does not get the bot past this check.** It does not start, so it
+sends no closing order either. A bot already running is unaffected until its next
+start. A candidate sealed with a backtest differs: it still starts when only installed
+package files have changed.
+
+Roll back to an earlier candidate or deploy a new one. Candidates on a server share
+package and engine directories, so what works depends on the error:
+
+- `payload digest mismatch` (settings or strategy source): another candidate has its own
+  copy.
+- A `dependencies/` directory (packages): use a candidate with different package versions, or
+  roll back to one sealed with a backtest. A capsule-only candidate with the same
+  packages is refused too.
+- A `wheels/` directory (engine): use a candidate with a different engine commit.
+
 | Still refused at build | No longer noticed at build |
 | --- | --- |
 | Source that does not load, unknown or invalid settings and schedules, unsupported strategy features, leverage above the account's ceiling | Errors inside indicator, entry, exit, sizing and other per-candle callbacks |
