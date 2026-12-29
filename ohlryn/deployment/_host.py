@@ -188,19 +188,39 @@ def _dependency_key(capsule: dict) -> str:
     return digest(identity)
 
 
+def _is_owned_root(root: Path) -> bool:
+    owner = root / ".owner.json"
+    if not owner.is_symlink() and not owner.exists():
+        return False
+    if owner.is_symlink() or not owner.is_file() or not _is_owner_marker(read_json(owner)):
+        raise ValueError(f"immutable artifact differs: {owner}")
+    return True
+
+
+@contextmanager
+def _directory_lock(directory: Path):
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _adopt_empty_root(root: Path) -> None:
+    with _directory_lock(root):
+        if _is_owned_root(root):
+            return
+        if any(root.iterdir()):
+            raise ValueError("refuse unmanaged runtime root")
+        _publish(root / ".owner.json", canonical_bytes(OWNER))
+
+
 @contextmanager
 def _root_lock(root: Path):
     _canonical(root, create=True)
-    owner = root / ".owner.json"
-    if owner.is_symlink() or owner.exists():
-        # Recognised, never rewritten: a root adopted by an earlier release
-        # keeps the marker it was given, versioned or not.
-        if owner.is_symlink() or not owner.is_file() or not _is_owner_marker(read_json(owner)):
-            raise ValueError(f"immutable artifact differs: {owner}")
-    elif any(root.iterdir()):
-        raise ValueError("refuse unmanaged runtime root")
-    else:
-        _publish(owner, canonical_bytes(OWNER))
+    if not _is_owned_root(root):
+        _adopt_empty_root(root)
     descriptor = os.open(root / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "w") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
