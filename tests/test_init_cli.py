@@ -53,7 +53,7 @@ def test_init_creates_committed_demo_project(
     pyproject = tomllib.loads((project / "pyproject.toml").read_text())
     checkout = Path(__file__).resolve().parents[1]
     assert "build-system" not in pyproject
-    assert pyproject["project"]["dependencies"] == ["ohlryn", "sample-strategies"]
+    assert pyproject["project"]["dependencies"] == ["ohlryn[deploy]", "sample-strategies"]
     assert pyproject["tool"]["uv"]["workspace"] == {"members": ["crates/strategies"]}
     sources = pyproject["tool"]["uv"]["sources"]
     assert sources == {
@@ -137,7 +137,7 @@ def test_init_pins_a_git_installed_ohlryn_to_its_commit_in_both_languages(
     project = tmp_path / "my strategies"
     pyproject = tomllib.loads((project / "pyproject.toml").read_text())
     assert pyproject["project"]["name"] == "my-strategies"
-    assert pyproject["project"]["dependencies"] == ["ohlryn", "my-strategies-strategies"]
+    assert pyproject["project"]["dependencies"] == ["ohlryn[deploy]", "my-strategies-strategies"]
     assert pyproject["tool"]["uv"]["sources"]["ohlryn"] == {
         "git": "ssh://git@github.com/ohlryn/ohlryn.git",
         "rev": "a" * 40,

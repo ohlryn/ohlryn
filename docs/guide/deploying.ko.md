@@ -32,7 +32,7 @@ ohlryn deploy plan --deploy deploy.toml --bot demo
 
 복제하거나 이동한 뒤 `[paths].root`를 새 절대 경로로 바꾼다. `.gitignore`는 자격 증명·새 시세·후보 상태·출력·가상환경을 제외한다. 합성 데이터는 예제 재현을 위해 커밋한다. CLI가 `PATH`에 없으면 `uv tool update-shell`을 실행한다.
 
-후보는 CLI의 Git 커밋·wheel과 수집·실거래·운영 서버를 포함한 `ohlryn[deploy]`의 의존성 lock을 봉인한다. 브랜치를 확인한다. Editable CLI는 깨끗한 로컬 커밋을 쓰므로 원격 URL이 필요 없다. Wheel 설치는 `build-candidate --engine-source git+URL@FULL_40_CHARACTER_COMMIT`을 지정한다. 설치 로그는 `build-candidate --verbose`로 본다.
+후보는 CLI의 Git 커밋·wheel과 수집·실거래·운영 서버를 포함한 `ohlryn[deploy]`의 의존성 lock을 봉인한다. 프로젝트에 `uv.lock`이 있으면 [거기 적힌 패키지 버전](project-layout.md#후보의-패키지-버전)을 쓴다. 없으면 새로 고르고 1단계 출력에 표시한다. 버전을 고정하려면 `uv lock`을 실행하고 `uv.lock`을 커밋한다. 브랜치를 확인한다. Editable CLI는 깨끗한 로컬 커밋을 쓰므로 원격 URL이 필요 없다. Wheel 설치는 `build-candidate --engine-source git+URL@FULL_40_CHARACTER_COMMIT`을 지정한다. 설치 로그는 `build-candidate --verbose`로 본다.
 
 `--engine`은 `backtest`·`wfa`와 같이 검증 엔진을 고른다. `--engine rust`는 프로젝트에서 `ohlryn provider build`로 CLI에 빌드한 provider를 사용한다. `uv tool` CLI는 프로젝트를 설치하지 않는다.
 

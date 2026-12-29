@@ -15,6 +15,12 @@ This file records user-facing changes to Ohlryn. It follows
 
 ### Changed
 
+- `build-candidate` in an `ohlryn.toml` project uses the package versions in the
+  project's `uv.lock` for both the local check and the server. It stops when the
+  lock is stale or lacks a package the candidate needs, and lists what to add.
+  Projects that list plain `ohlryn` need `uv add "ohlryn[deploy]"`; `ohlryn init`
+  now writes it. Without a `uv.lock`, versions are still chosen afresh and the
+  output says so.
 - Live traces combine routine successful work into per-minute rows and count
   history reads postponed by the request budget on their account audit. Closed
   trace files rotate at 16 MiB, are compressed, and are kept for 30 days within

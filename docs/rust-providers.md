@@ -43,7 +43,7 @@ member:
 [project]
 name = "my-strategies"
 version = "0.1.0"
-dependencies = ["ohlryn", "my-strategies-strategies"]
+dependencies = ["ohlryn[deploy]", "my-strategies-strategies"]
 
 [tool.uv.workspace]
 members = ["crates/strategies"]

@@ -46,6 +46,7 @@ my-project/
 | 설정 | 적는 곳 | 되풀이되는 곳(`ohlryn doctor`가 확인) |
 | --- | --- | --- |
 | 프로젝트 폴더: 저장 루트, 전략, 데이터, Rust crate | `ohlryn.toml` `[paths]` | Rust crate를 `pyproject.toml` `[tool.uv.workspace] members`와 `Cargo.toml` `[workspace] members`에 |
+| 후보에 들어갈 패키지 버전 | `uv.lock` | -- |
 | 전략이 import하는 Python 패키지 | `ohlryn.toml` `[runtime] dependencies` | `pyproject.toml`이 만드는 환경에 설치 |
 | 봇과 서버 | `ohlryn.toml` 옆의 `deploy.toml` | -- |
 | 프로젝트가 쓰는 Ohlryn | `pyproject.toml` `[tool.uv.sources] ohlryn` | Rust crate의 `ohlryn-provider` 의존성 |
@@ -105,10 +106,34 @@ workspace 동작은 유지된다. 후보를 빌드할 때는 Git snapshot을 만
 선택한 코드 디렉터리가 전략 프로젝트 안에 있어야 한다.
 
 전략이 추가 Python 패키지를 import하면 `[runtime] dependencies`에 적는다.
-새 후보는 설치된 Ohlryn CLI의 엔진을 사용한다. `build-candidate`가 엔진과
-패키지 의존성을 해석하고 정확한 Git commit·wheel 해시·의존성 lock을 후보에
-봉인한다. 후보 빌드는 프로젝트의 `pyproject.toml`이나 `uv.lock`을 읽지 않고
-자기 실행 환경을 따로 lock한다.
+새 후보의 엔진은 설치된 Ohlryn CLI가 정하고, 나머지 패키지 버전은 프로젝트의
+`uv.lock`이 정한다. `build-candidate`가 정확한 Git commit·wheel 해시·의존성
+lock을 후보에 봉인한다.
+
+### 후보의 패키지 버전
+
+프로젝트에 `uv.lock`이 있으면 로컬 확인용과 서버용 후보 모두 거기 적힌 버전만
+쓴다. 같은 `uv.lock`이면 언제 만들어도 버전이 같다. 배포할 봇에는 거래소 통신과
+운영 서버 패키지도 필요하므로 `pyproject.toml`에 `ohlryn[deploy]`를 넣는다.
+`ohlryn init`으로 만든 프로젝트에는 이미 들어 있다. `ohlryn`만 적은 기존
+프로젝트에서는 다음을 실행하고 시험한 뒤 두 파일을 커밋한다.
+
+```bash
+uv add "ohlryn[deploy]"
+git add pyproject.toml uv.lock
+```
+
+`uv add`는 `[tool.uv.sources]`의 Ohlryn 고정을 그대로 둔다.
+
+| 프로젝트 상태 | `build-candidate`가 하는 일 |
+| --- | --- |
+| `uv.lock`이 `pyproject.toml`과 맞음 | 적힌 버전으로 만든다. |
+| 필요한 패키지가 `uv.lock`에 없음 | 멈추고 빠진 패키지 전부와 넣는 명령을 알려 준다. |
+| `uv.lock`이 `pyproject.toml`과 맞지 않음 | 멈춘다. `uv lock`을 실행하고 다시 시험한다. |
+| 적힌 버전이 후보 엔진의 요구 범위를 벗어남 | 멈춘다. 프로젝트의 Ohlryn을 CLI와 같은 커밋으로 맞추고 `uv lock`을 실행한다. |
+| 패키지를 Git이나 로컬 경로에서 가져옴 | 후보에 필요한 패키지면 멈춘다. 공개된 버전으로 바꾼다. |
+| 서버나 로컬 Python이 `requires-python` 밖 | 멈춘다. 범위를 넓히고 `uv lock`을 실행한다. |
+| `uv.lock`이 없음 | 만들 때마다 버전을 새로 고르고, 1단계 출력에 `package versions newly chosen`으로 표시한다. |
 
 백테스트하는 환경은 `pyproject.toml`로 설치하므로
 같은 패키지를 거기에도 적는다. 그 환경에 빠진 패키지는 `ohlryn doctor`가 경고한다. `deploy apply --candidate DIGEST`는 이미 검증한 후보만 배포하며 새

@@ -46,6 +46,7 @@ the places another tool has to repeat it.
 | Setting | Stated in | Repeated, and checked by `ohlryn doctor` |
 | --- | --- | --- |
 | Project folders: storage root, strategies, data, Rust crate | `ohlryn.toml` `[paths]` | the Rust crate in `pyproject.toml` `[tool.uv.workspace] members` and `Cargo.toml` `[workspace] members` |
+| Package versions a candidate carries | `uv.lock` | -- |
 | Python packages strategies import | `ohlryn.toml` `[runtime] dependencies` | installed in the environment `pyproject.toml` sets up |
 | Bots and servers | `deploy.toml` beside `ohlryn.toml` | -- |
 | The Ohlryn the project runs | `pyproject.toml` `[tool.uv.sources] ohlryn` | the Rust crate's `ohlryn-provider` dependency |
@@ -109,10 +110,35 @@ strategy project so its source can be snapshotted. Projects without
 
 Declare any third-party Python packages imported by the strategies under
 `[runtime] dependencies`. The installed Ohlryn CLI supplies the engine for a
-new candidate. `build-candidate` resolves the engine and package dependencies,
-then seals the exact Git commit, wheel hash and dependency lock into that
-candidate. Candidate building does not read the project's `pyproject.toml` or
-`uv.lock`; it locks its own runtime.
+new candidate, and the project's `uv.lock` supplies every other package
+version. `build-candidate` seals the exact Git commit, wheel hash and
+dependency lock into that candidate.
+
+### Package versions in a candidate
+
+With a `uv.lock` in the project, the local check and the server both use only
+the versions it names. The same `uv.lock` gives the same versions whenever you
+build. A deployed bot also needs the exchange connectors and the operator
+server, so list `ohlryn[deploy]` in `pyproject.toml`. Projects made by
+`ohlryn init` already do. In an older project that lists plain `ohlryn`, run
+this, test the project, then commit both files.
+
+```bash
+uv add "ohlryn[deploy]"
+git add pyproject.toml uv.lock
+```
+
+`uv add` keeps the Ohlryn pin in `[tool.uv.sources]`.
+
+| Project state | What `build-candidate` does |
+| --- | --- |
+| `uv.lock` matches `pyproject.toml` | Builds with the locked versions. |
+| `uv.lock` lacks a package the candidate needs | Stops, listing every missing package and the commands that add them. |
+| `uv.lock` does not match `pyproject.toml` | Stops. Run `uv lock` and test again. |
+| A locked version is outside the engine's supported range | Stops. Pin the project's Ohlryn to the CLI's commit and run `uv lock`. |
+| A package comes from Git or a local path | Stops if the candidate needs it. Use a published version. |
+| The server's or local Python is outside `requires-python` | Stops. Widen the range and run `uv lock`. |
+| No `uv.lock` | Chooses versions afresh on every build and says `package versions newly chosen` in stage 1. |
 
 The environment you backtest in installs
 from `pyproject.toml`, so list the same packages there too; `ohlryn doctor`

@@ -1,8 +1,9 @@
 """Build, verify and seal the candidate described by current project inputs.
 
 The deploy manifest owns placement only. Strategy documents are assembled into
-one generated bot document. A project may use its existing lock or seal the
-installed engine and a freshly resolved dependency closure into the candidate. A
+one generated bot document. An ohlryn.toml project's candidate seals the installed
+engine with the package versions of the project's uv.lock; without that lock they
+are resolved afresh. A project without ohlryn.toml seals its own lock. A
 matching local capsule and data reuse their verified performance run; remote
 evidence is refreshed separately before a candidate is sealed. Nothing here activates a
 candidate; ``deploy apply`` selects a verified digest explicitly.
@@ -29,6 +30,11 @@ from ohlryn.application.live.candidate_data import (
     UNIVERSE_MEMBERSHIP_DOCUMENT,
     read_seedable,
     universe_membership,
+)
+from ohlryn.application.live.candidate_lock import (
+    lock_candidate_runtime,
+    read_project_lock,
+    require_project_versions,
 )
 from ohlryn.application.live.candidate_progress import CandidateProgress, run_streamed
 from ohlryn.application.live.deploy import BotDeployment, ServerSettings
@@ -147,6 +153,7 @@ def _build_candidate_for_bot(
     else:
         target = probe_target_over_ssh(server.host)
     assert bot.repository is not None  # noqa: S101 - checked by the caller
+    repository = bot.repository
     document_name = bot.config.name
     document = assemble_bot_document(bot, server=server)
     workspace = document["workspace"]["path"]
@@ -183,6 +190,8 @@ def _build_candidate_for_bot(
         # when build_capsule reads them below -- a temporary directory scoped
         # to a helper of its own would be deleted before that read happens.
         project = find_project(bot.repository)
+        project_lock = None if project is None else read_project_lock(project.root)
+        packages = "resolved" if project and project_lock is None else "locked"
         if project is None:
             engine, engine_wheel = _resolve_project_engine(
                 bot.repository, scratch / "engine", candidate_root
@@ -205,10 +214,11 @@ def _build_candidate_for_bot(
                 source = engine_source
             if source.startswith("file:"):
                 source = local_store.publish_engine_wheel(candidate_root, engine).as_uri()
-            dependency_project = _lock_candidate_runtime(
+            dependency_project = lock_candidate_runtime(
                 scratch / "dependencies",
                 source,
                 project.dependencies,
+                project_lock=project_lock,
                 progress=progress,
             )
             # Keep the project declaration as evidence without making a release
@@ -218,32 +228,13 @@ def _build_candidate_for_bot(
             progress.event({"activity": "Building capsules", "status": "step"})
         else:
             print(f"candidate: building capsule for {bot.name}", file=sys.stderr, flush=True)
-        staged_capsule = scratch / "capsule"
-        build_capsule(
-            bot.repository,
-            staged_capsule,
-            engine=engine,
-            target=target,
-            source_roots=[workspace],
-            documents=[],
-            document_bytes={
-                document_name: bot_document_bytes(document),
-                **membership_documents,
-                **extra_documents,
-            },
-            dependency_project=dependency_project,
-        )
-        capsule = read_artifact(staged_capsule / "capsule.json")
-        capsule_directory = local_store.publish_capsule(bot.candidate_root, staged_capsule)
-        execution = capsule
-        execution_directory = capsule_directory
-        if server is not None:
-            staged_local = scratch / "local-capsule"
+
+        def stage_capsule(name: str, capsule_target: dict[str, str]) -> Path:
             build_capsule(
-                bot.repository,
-                staged_local,
+                repository,
+                scratch / name,
                 engine=engine,
-                target=runtime_target(),
+                target=capsule_target,
                 source_roots=[workspace],
                 documents=[],
                 document_bytes={
@@ -253,9 +244,28 @@ def _build_candidate_for_bot(
                 },
                 dependency_project=dependency_project,
             )
-            execution = read_artifact(staged_local / "capsule.json")
-            require_same_code(capsule, execution)
-            execution_directory = local_store.publish_capsule(candidate_root, staged_local)
+            return scratch / name
+
+        staged_capsule = stage_capsule("capsule", target)
+        staged_execution = (
+            staged_capsule if server is None else stage_capsule("local-capsule", runtime_target())
+        )
+        capsule = read_artifact(staged_capsule / "capsule.json")
+        execution = capsule if server is None else read_artifact(staged_execution / "capsule.json")
+        require_same_code(capsule, execution)
+        if project is not None and project_lock is not None:
+            require_project_versions(
+                project_lock,
+                (capsule, execution),
+                runtime=dependency_project,
+                dependencies=project.dependencies,
+            )
+        capsule_directory = local_store.publish_capsule(candidate_root, staged_capsule)
+        execution_directory = (
+            capsule_directory
+            if server is None
+            else local_store.publish_capsule(candidate_root, staged_execution)
+        )
 
         materialized = materialize_capsule(
             execution_directory,
@@ -270,8 +280,10 @@ def _build_candidate_for_bot(
             progress.done(
                 1,
                 f"engine {engine.git_ref[:12]} {_ENGINE_WHEEL[engine_wheel]}; "
+                f"{_PACKAGE_VERSIONS[packages]}; "
                 f"local check environment {local_environment}",
                 engine_wheel=engine_wheel,
+                packages=packages,
                 local_environment=local_environment,
             )
             progress.start(2, "Checking existing local inputs (no download)")
@@ -460,6 +472,12 @@ _ENGINE_WHEEL = {
     "reused": "wheel reused from the store",
     "built": "wheel built (a commit new to the store)",
     "built-editable": "wheel built from the editable checkout (rebuilt every build)",
+}
+
+#: How stage 1 says the package versions were chosen.
+_PACKAGE_VERSIONS = {
+    "locked": "package versions from the project's uv.lock",
+    "resolved": "package versions newly chosen (project has no uv.lock)",
 }
 
 #: How stage 3 says the local verification run was had.
@@ -660,46 +678,6 @@ def _build_engine_from_git(
     )
     engine = build_engine_wheel(checkout, revision, output)
     return local_store.publish_engine_build(cache, source, engine), "built"
-
-
-def _lock_candidate_runtime(
-    directory: Path,
-    source: str,
-    dependencies: tuple[str, ...],
-    *,
-    progress: CandidateProgress | None = None,
-) -> Path:
-    """Resolve an immutable dependency closure without changing the strategy project."""
-
-    if progress:
-        progress.event({"activity": "Locking target dependencies", "status": "step"})
-    else:
-        print("candidate: locking target dependencies", file=sys.stderr, flush=True)
-    if shutil.which("uv") is None:
-        raise LiveConfigError("candidate build needs uv to lock runtime dependencies")
-    directory.mkdir()
-    # The package owns the complete deployment dependency contract. A new
-    # required runtime capability must be added there, not remembered here.
-    requirements = [f"ohlryn[deploy] @ {source}", *dependencies]
-    entries = ",\n".join(f"  {json.dumps(item, ensure_ascii=False)}" for item in requirements)
-    (directory / "pyproject.toml").write_text(
-        '[project]\nname = "ohlryn-candidate-runtime"\nversion = "0.0.0"\n'
-        'requires-python = ">=3.12"\n'
-        f"dependencies = [\n{entries}\n]\n",
-        encoding="utf-8",
-    )
-    command = ["uv", "--no-config", "lock", "--directory", str(directory)]
-    if progress:
-        run_streamed(
-            command,
-            progress.event,
-            heartbeat=progress.tick,
-            log=progress.log,
-            verbose=progress.verbose,
-        )
-    else:
-        subprocess.run(command, check=True, capture_output=True, text=True)
-    return directory
 
 
 def _only_run_directory(run_output: Path) -> Path:
