@@ -85,7 +85,7 @@ def test_build_candidate_engine_rust_without_a_provider_is_refused_not_replaced(
     bot = SimpleNamespace(name="demo", is_local=True, candidate_root=store, repository=tmp_path)
     monkeypatch.setattr(
         "ohlryn.application.live.deploy.load_deploy_manifest",
-        lambda _path: SimpleNamespace(bot=lambda _name: bot),
+        lambda _path: SimpleNamespace(bot=lambda _name: bot, candidate_backtest=True),
     )
 
     argv = ["build-candidate", "--deploy", str(tmp_path / "deploy.toml"), "--bot", "demo"]
@@ -108,7 +108,7 @@ def test_build_candidate_names_an_external_backend_and_offers_its_deploy(
     bot = SimpleNamespace(is_local=True, candidate_root=tmp_path)
     monkeypatch.setattr(
         "ohlryn.application.live.deploy.load_deploy_manifest",
-        lambda _path: SimpleNamespace(bot=lambda _name: bot),
+        lambda _path: SimpleNamespace(bot=lambda _name: bot, candidate_backtest=True),
     )
     requested = {}
 

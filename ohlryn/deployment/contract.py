@@ -58,6 +58,9 @@ def verify(document: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("run digest mismatch")
     elif kind == "deployment-candidate":
         capsule = verify(document["capsule"])
+        if "attestation" not in document:
+            _verify_capsule_only(capsule, document["verification"])
+            return _with_portable_paths(document)
         attestation = verify(document["attestation"])
         if "verification" in document:
             if attestation.get("scope") != "local-performance":
@@ -83,9 +86,20 @@ def verify(document: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("attestation does not describe this capsule")
     elif kind == "materialization-receipt":
         _ordered_packages(document["installed"])
+    return _with_portable_paths(document)
+
+
+def _with_portable_paths(document: dict[str, Any]) -> dict[str, Any]:
     for name in payload_files(document):
         relative_path(name)
     return document
+
+
+def _verify_capsule_only(capsule: dict[str, Any], evidence: dict[str, Any]) -> None:
+    require_same_code(capsule, verify(evidence["execution_capsule"]))
+    verify_market_inputs(evidence["local_inputs"])
+    if "server_data" in evidence:
+        _verify_server_data(evidence["server_data"])
 
 
 def _utc_timestamp(value: str) -> None:

@@ -412,3 +412,13 @@ def test_a_window_that_changes_the_analyzed_set_publishes_each_change(monkeypatc
 
     # Once when the run analyzes, then once per installed set: 5, 6 and 5 again.
     assert published[before_run:] == [(_PAIR, "1h")] * 4
+
+
+def test_a_setup_check_refuses_what_a_run_would_without_reading_a_candle():
+    accepted = _scheduled([_window(0, 4, exit_on=5)])
+    _build(accepted, [100.0] * 8).check_setup()
+    assert accepted.seen == []
+
+    overlapping = _scheduled([_window(0, 4, exit_on=5), _window(2, 6, exit_on=6)])
+    with pytest.raises(ValueError, match="overlap"):
+        _build(overlapping, [100.0] * 8).check_setup()

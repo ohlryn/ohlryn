@@ -16,7 +16,9 @@ import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
+from ohlryn.application.live import sealed_release
 from ohlryn.application.live.composition import LiveComposition, compose_live_run
 from ohlryn.application.live.config import LiveRunConfig
 from ohlryn.application.live.driven_capabilities import (
@@ -24,6 +26,7 @@ from ohlryn.application.live.driven_capabilities import (
     UNDRIVEN_DECLARATIONS,
 )
 from ohlryn.application.live.handler import LiveHandler
+from ohlryn.application.live.sealed_release import read_capsule_only_candidate
 from ohlryn.application.live.shared_config import SharedStrategyConfig, StrategyDataRequirements
 from ohlryn.application.live.streams import (
     PRICE_STALE_AFTER,
@@ -328,11 +331,32 @@ def _verified(composition: LiveComposition) -> Iterator[str]:
         if shared.verified_run is None:
             yield f"strategy {shared.strategy_id!r}: no verified run named; cannot open orders"
             continue
+        candidate = read_capsule_only_candidate(shared.verified_run)
+        if candidate is not None:
+            yield from _sealed(shared, candidate, compared=composition.config.orders_requested)
+            continue
         yield f"strategy {shared.strategy_id!r} verified on {_display(shared.verified_run)}"
         for check in PERFORMED_CHECKS:
             yield f"  checked: {check}"
         for check in DEFERRED_CHECKS:
             yield f"  not checked: {check}"
+
+
+def _sealed(
+    shared: SharedStrategyConfig, candidate: dict[str, Any], *, compared: bool
+) -> Iterator[str]:
+    yield (
+        f"strategy {shared.strategy_id!r} sealed without a backtest in candidate "
+        f"{candidate['digest'][:12]}"
+    )
+    for check in sealed_release.PERFORMED_CHECKS:
+        yield (
+            f"  checked: {check}"
+            if compared
+            else f"  not checked while orders are disabled: {check}"
+        )
+    for check in sealed_release.DEFERRED_CHECKS:
+        yield f"  not checked: {check}"
 
 
 def _placements(shared: SharedStrategyConfig, handler: LiveHandler) -> str:

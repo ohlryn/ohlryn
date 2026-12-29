@@ -399,3 +399,36 @@ def test_a_build_record_sits_beside_the_candidate_and_never_changes_it(tmp_path:
     assert {path: after[path] for path in before} == before
     assert set(after) - set(before) == {first, second}
     assert local_store.read_candidate(root, candidate["digest"]) == candidate
+
+
+def test_a_candidate_without_a_backtest_offers_no_run_to_reuse(tmp_path: Path) -> None:
+    from test_capsule_only_candidate import capsule_only_candidate
+    from test_deployment_contract import capsule_fixture
+
+    capsule = capsule_fixture()
+    candidate = capsule_only_candidate(capsule)
+    inputs = candidate["verification"]["local_inputs"]
+    local_store.publish_candidate(tmp_path, candidate)
+
+    assert local_store.read_candidate(tmp_path, candidate["digest"]) == candidate
+    assert local_store.find_candidate_for_capsule(tmp_path, capsule["digest"]) is None
+    assert (
+        local_store.find_local_performance_run(tmp_path, capsule["digest"], inputs["data_digest"])
+        is None
+    )
+
+
+def test_prune_verify_runtime_keeps_what_a_candidate_without_a_backtest_was_checked_in(
+    tmp_path: Path,
+) -> None:
+    from test_capsule_only_candidate import capsule_only_candidate
+    from test_deployment_contract import capsule_fixture
+
+    capsule = capsule_fixture()
+    candidate = capsule_only_candidate(capsule)
+    local_store.publish_candidate(tmp_path, candidate)
+    release = _verify_release(tmp_path, capsule, age_seconds=7200)
+
+    local_store.prune_verify_runtime(tmp_path, keep_digests=frozenset({candidate["digest"]}))
+
+    assert release.exists()

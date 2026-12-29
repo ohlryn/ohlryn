@@ -48,7 +48,7 @@ live bot을 시작하거나 거래소에 접속하거나 배포하지 않는다.
 | --- | --- |
 | 1. 실행 패키지(capsule) 준비 | 같은 엔진 커밋의 `engine-builds/` wheel을 재사용합니다. 파일이 바뀌었거나 editable 설치면 다시 빌드합니다. |
 | 2. 로컬 입력 확인 | 기존 파일만 확인합니다. 다운로드하지 않습니다. |
-| 3. 로컬 백테스트 | 엔진과 의존성이 같으면 `verify-runtime/` 환경을 재사용합니다. |
+| 3. 로컬 백테스트 | 엔진과 의존성이 같으면 `verify-runtime/` 환경을 재사용합니다. [백테스트를 끈 프로젝트](#백테스트-없이-봉인하기)는 여기서 전략을 조립만 합니다. |
 | 4. 서버 시세 준비 | 후보가 읽을 시세가 서버에 있는지 확인하고, 모자랄 때만 채웁니다. 서버에 설치하거나 전략을 불러오지 않으며 봇도 바꾸지 않습니다. |
 | 5. 봉인 | 소요 시간, 후보 식별값, 기간·일수·거래 수·수익률·CAGR·MDD를 확인합니다. 과거 검증 결과입니다. |
 
@@ -339,7 +339,7 @@ ohlryn build-candidate --deploy deploy.toml --bot bot_a
 ```
 
 Ohlryn은 bot 문서, 전략 source와 설치된 CLI의 정확한 엔진 wheel을 고정한다.
-**전체 백테스트는 항상 로컬에서 실행한다.** 로컬용 capsule 안에서 `ohlryn.toml`의
+**전체 백테스트는 서버가 아니라 로컬에서 실행한다.** 로컬용 capsule 안에서 `ohlryn.toml`의
 로컬 데이터 root(설정된 경우 `OHLRYN_ROOT` 우선)를 snapshot해 사용한다.
 필요한 로컬 봉·펀딩 파일이 없으면 실패하며, 서버 데이터를 복사하거나 자동 다운로드하지 않는다.
 
@@ -406,6 +406,50 @@ run이 정리되거나 손상됐으면 다시 실행한다. CLI와 선택한 엔
 지원해야 하며, `--engine-source`로 고른 구형 엔진이 후보 기록을 읽지 못하면 봉인한 후보를 저장하지 않는다.
 로컬 전용 봇은 기존 동일 capsule 검증 경로를 유지한다.
 
+### 백테스트 없이 봉인하기
+
+기본값은 백테스트 실행입니다. PR 검사처럼 다른 곳에서 이미 거래를 비교하는 프로젝트는
+manifest의 모든 봇에 대해 끌 수 있습니다.
+
+```toml
+[candidate]
+backtest = false
+```
+
+그러면 3단계는 로컬 데이터로 전략을 조립만 하고 봉은 돌리지 않습니다. 후보에는
+`capsule-only` 방식으로 기록되며, `deploy plan`, `live doctor`, 배포 기록
+(`verification_backtest`)이 백테스트를 돌리지 않았다고 알립니다. 보여 줄 성적은 없습니다.
+
+**주문은 여전히 봉인된 그대로일 때만 열립니다.** 봇은 시작할 때마다 설치된 설정, 전략 소스,
+엔진, 패키지 파일을 후보와 비교하고, 하나라도 다르면 주문을 켠 채로 시작하지 않습니다.
+설치된 릴리스 전체를 읽으므로 시작이 조금 길어집니다. 배포한 후보 없이 `live run`을 하면
+지금처럼 `verified_run`이 가리키는 백테스트가 필요합니다. `server = "local"`인 봇도 같습니다.
+
+**포지션이 있어도 이 검사는 건너뛰지 않습니다.** 봇이 시작하지 않으므로 닫는 주문도 내지
+못합니다. 이미 도는 봇은 다음에 시작할 때까지 영향이 없습니다. 백테스트를 켠 후보는 다릅니다.
+설치된 패키지 파일만 달라졌을 때는 시작합니다.
+
+앞 후보로 되돌리거나 새 후보를 배포하세요. 서버의 후보들은 패키지와 엔진 폴더를 함께 쓰므로
+오류에 따라 되는 방법이 다릅니다.
+
+- `payload digest mismatch`(설정, 전략 소스): 설치 사본은 capsule(코드, 설정, 패키지 묶음)마다
+  하나이고 같은 capsule의 후보들이 함께 씁니다. capsule이 다른 후보를 쓰세요. 입력을 그대로 두고
+  다시 빌드한 후보도 거부됩니다.
+- `dependencies/` 폴더(패키지): 패키지 버전이 다른 후보를 쓰거나, 백테스트를 켜고 봉인한 후보로
+  되돌립니다. 패키지가 같은 `capsule-only` 후보는 똑같이 거부됩니다.
+- `wheels/` 폴더(엔진): 엔진 커밋이 다른 후보를 씁니다.
+
+| 빌드에서 계속 거부 | 빌드에서 더는 알 수 없음 |
+| --- | --- |
+| 불러올 수 없는 소스, 모르거나 잘못된 설정과 일정, 지원하지 않는 전략 기능, 계좌 상한을 넘는 레버리지 | 지표, 진입, 청산, 수량 등 봉마다 부르는 함수 안의 오류 |
+| 없는 봉, 펀딩, 보조 봉, 신호 입력 | 한 번도 거래하지 않는 전략, 쓸 봉이 없는 기간 |
+| `bot_start()`의 오류 | 달라진 거래와 성적 |
+
+끄기 전에 오른쪽 항목을 프로젝트에서 직접 확인하세요. 백테스트가 있는 후보와 없는 후보는
+서로 바꿔 배포하고 되돌릴 수 있습니다. 봉인하는 엔진이 이 기능을 지원해야 하며,
+`--engine-source`로 고른 이전 커밋은 3단계에서 거부합니다. `build-candidate --engine rust`는
+백테스트 엔진을 고르는 옵션이므로 함께 쓸 수 없습니다.
+
 `deploy plan`은 **선택 사항이며 읽기 전용**입니다. manifest, 로컬 후보, 원격 등록 상태만 조회합니다. `deploy apply`도 같은 요약을 보여 주고 서버 상태를 다시 확인한 뒤 승인을 요청합니다.
 
 | 화면 | 해석 |
@@ -471,7 +515,7 @@ ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest> --yes
 
 **검증 파일과 기록**
 
-- `OHLRYN_VERIFIED_RUN`은 모든 전략에 `<OHLRYN_ROOT>/runtime/verified/<candidate-digest>/`를 지정합니다. 여기에 지문을 검증한 `manifest.json`과 로컬 성과 후보의 `candidate.json`만 보냅니다. 데이터셋은 제외합니다. 별도 `verified_run` 설정, 증거 누락·불일치, 전략 소스·설정 불일치는 거부합니다.
+- `OHLRYN_VERIFIED_RUN`은 모든 전략에 `<OHLRYN_ROOT>/runtime/verified/<candidate-digest>/`를 지정합니다. 여기에 지문을 검증한 `manifest.json`과 로컬 성과 후보의 `candidate.json`만 보냅니다. 백테스트 없는 후보는 `candidate.json`만 보냅니다. 데이터셋은 제외합니다. 별도 `verified_run` 설정, 증거 누락·불일치, 전략 소스·설정 불일치는 거부합니다.
 - 서비스는 `monitor_port`와 `[monitor]` 설정을 `live run`의 `--serve-id`, `--serve-host`, `--serve-port`, `--allow-origin`으로 전달합니다.
 - 단계별 시간과 실패 코드는 프로젝트의 `<root>/.ohlryn/deploy-records`(기존 설정은 `<OHLRYN_ROOT>/deploy-records`)와 서버의 `<OHLRYN_ROOT>/runtime/receipts/<receipt-id>.json`에 남습니다. `--verbose`로 소요 시간을 봅니다.
 - `prepare`, `activate`, `rollback`, `retire` 이력은 봇별 JSONL에 추가되며 전체 또는 봇별로 조회합니다.

@@ -45,6 +45,7 @@ from uuid import uuid4
 
 from . import gc
 from .builder import EngineWheel
+from .candidate import execution_capsule_digest, is_capsule_only
 from .contract import read_artifact, verify
 
 __all__ = [
@@ -402,6 +403,8 @@ def find_candidate_for_capsule(
         capsule = candidate.get("capsule")
         if not isinstance(capsule, dict) or capsule.get("digest") != capsule_digest:
             continue
+        if is_capsule_only(candidate):
+            continue
         if data_digest is not None:
             inputs = read_run_inputs(root, candidate["digest"])
             if inputs is None or inputs.get("data_digest") != data_digest:
@@ -434,8 +437,10 @@ def find_local_performance_run(
         try:
             candidate = read_candidate(root, path.stem)
             evidence = candidate.get("verification")
-            if evidence is None or (
-                evidence["execution_capsule"]["digest"] != execution_digest
+            if (
+                evidence is None
+                or is_capsule_only(candidate)
+                or evidence["execution_capsule"]["digest"] != execution_digest
                 or evidence["local_inputs"]["data_digest"] != data_digest
             ):
                 continue
@@ -651,5 +656,5 @@ def prune_verify_runtime(root: Path, *, keep_digests: frozenset[str]) -> dict[st
                 candidate = read_candidate(root, candidate_digest)
             except (OSError, ValueError):
                 continue
-            protected.add(candidate["attestation"]["capsule_digest"])
+            protected.add(execution_capsule_digest(candidate))
         return gc.collect_garbage(runtime, protected_capsules=frozenset(protected))

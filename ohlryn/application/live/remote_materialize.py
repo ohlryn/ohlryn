@@ -416,11 +416,11 @@ def parse_materialize_result(stdout: str) -> dict:
 
 
 def verified_run_directory(managed_root: PurePosixPath, candidate_digest: str) -> PurePosixPath:
-    """Where a deployed candidate's verification run manifest lives on its host.
+    """Where what the order gate holds a deployed candidate to lives on its host.
 
-    Named by candidate digest, like ``candidates/``: the run belongs to the
-    candidate that sealed it, and a unit rolled back to a retained candidate
-    points at that candidate's own run.
+    The verification run's manifest, or the sealed candidate alone when no backtest
+    ran. Named by candidate digest, like ``candidates/``, so a unit rolled back to a
+    retained candidate points at that candidate's own evidence.
     """
 
     return managed_root / "verified" / candidate_digest

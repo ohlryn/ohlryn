@@ -3,7 +3,9 @@
 Legacy candidates bind one run to one capsule. Local-performance candidates
 retain the execution capsule's identity in the attestation and carry separate
 target checks. The contract verifies the relationship between both capsules;
-this module verifies the original run bytes and build identity.
+this module verifies the original run bytes and build identity. A capsule-only
+candidate had no backtest: it carries no attestation, and the live order gate
+holds the installed release to the capsule instead.
 """
 
 from __future__ import annotations
@@ -18,6 +20,8 @@ from ohlryn._validation import require_utc_datetime
 
 from .contract import seal, verify
 from .integrity import digest, relative_path
+
+CAPSULE_ONLY = "capsule-only"
 
 
 def _sha(data: bytes) -> str:
@@ -124,6 +128,39 @@ def seal_candidate(
     )
 
 
+def seal_capsule_only_candidate(
+    capsule: dict[str, Any],
+    *,
+    execution_capsule: dict[str, Any],
+    local_inputs: dict[str, Any],
+    server_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Seal a capsule no backtest ran on; the document says so by carrying no attestation."""
+
+    return seal(
+        {
+            "kind": "deployment-candidate",
+            "capsule": capsule,
+            "verification": {
+                "mode": CAPSULE_ONLY,
+                "execution_capsule": execution_capsule,
+                "local_inputs": local_inputs,
+                **({} if server_data is None else {"server_data": server_data}),
+            },
+        }
+    )
+
+
+def is_capsule_only(candidate: dict[str, Any]) -> bool:
+    return candidate.get("verification", {}).get("mode") == CAPSULE_ONLY
+
+
+def execution_capsule_digest(candidate: dict[str, Any]) -> str:
+    if is_capsule_only(candidate):
+        return candidate["verification"]["execution_capsule"]["digest"]
+    return candidate["attestation"]["capsule_digest"]
+
+
 def require_run_build(manifest: dict[str, Any], execution: dict[str, Any]) -> None:
     if manifest.get("build_attestation") != {
         "capsule_digest": execution["digest"],
@@ -139,7 +176,11 @@ def require_run_build(manifest: dict[str, Any], execution: dict[str, Any]) -> No
 def require_local_run_binding(candidate: dict[str, Any], manifest_bytes: bytes) -> None:
     """Validate the original manifest against the sealed local-performance evidence."""
     verify(candidate)
-    if candidate["kind"] != "deployment-candidate" or "verification" not in candidate:
+    if (
+        candidate["kind"] != "deployment-candidate"
+        or "verification" not in candidate
+        or is_capsule_only(candidate)
+    ):
         raise ValueError("candidate has no local performance evidence")
     attestation = candidate["attestation"]
     if attestation["run_files"].get("manifest.json") != _sha(manifest_bytes):
@@ -150,4 +191,10 @@ def require_local_run_binding(candidate: dict[str, Any], manifest_bytes: bytes) 
         raise ValueError("run spec differs from the candidate attestation")
 
 
-__all__ = ["seal_candidate"]
+__all__ = [
+    "CAPSULE_ONLY",
+    "execution_capsule_digest",
+    "is_capsule_only",
+    "seal_candidate",
+    "seal_capsule_only_candidate",
+]

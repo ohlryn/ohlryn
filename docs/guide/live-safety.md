@@ -64,6 +64,10 @@ attest a full backtest on the target dependencies, verify the operator's judgeme
 the run to an account. A legacy `verified_run` without those receipts is an operator's
 selection. Read both lists printed by `live doctor` to see what passed.
 
+A deployed candidate [sealed without a backtest](deploying.md#seal-without-a-backtest)
+has no run to compare. Each start compares the whole installed release with the sealed
+candidate instead, and a difference keeps orders closed.
+
 !!! warning "Rehearse on a testnet where the venue has one"
 
     `venue.testnet` is how a run says it wants the rehearsal endpoint:

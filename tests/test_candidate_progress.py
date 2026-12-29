@@ -287,7 +287,9 @@ def test_cli_completion_leads_with_the_verdict_then_the_backtest_then_what_next(
     from ohlryn.cli import main
 
     bot = SimpleNamespace(is_local=False, server="prod", candidate_root=tmp_path)
-    manifest = SimpleNamespace(bot=lambda _name: bot, server=lambda _name: object())
+    manifest = SimpleNamespace(
+        bot=lambda _name: bot, server=lambda _name: object(), candidate_backtest=True
+    )
     monkeypatch.setattr(
         "ohlryn.application.live.deploy.load_deploy_manifest", lambda _path: manifest
     )
@@ -349,7 +351,7 @@ def test_cli_failure_names_stage_and_refuses_seal(tmp_path, monkeypatch, capsys)
     from ohlryn.cli import main
 
     bot = SimpleNamespace(is_local=True, candidate_root=tmp_path)
-    manifest = SimpleNamespace(bot=lambda _name: bot)
+    manifest = SimpleNamespace(bot=lambda _name: bot, candidate_backtest=True)
     monkeypatch.setattr(
         "ohlryn.application.live.deploy.load_deploy_manifest", lambda _path: manifest
     )
@@ -380,7 +382,7 @@ def test_a_build_record_that_cannot_be_written_does_not_fail_the_build(
     from ohlryn.cli import main
 
     bot = SimpleNamespace(is_local=True, candidate_root=tmp_path)
-    manifest = SimpleNamespace(bot=lambda _name: bot)
+    manifest = SimpleNamespace(bot=lambda _name: bot, candidate_backtest=True)
     monkeypatch.setattr(
         "ohlryn.application.live.deploy.load_deploy_manifest", lambda _path: manifest
     )

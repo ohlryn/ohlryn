@@ -243,6 +243,17 @@ def _variant_key(keys: list[str], params: dict) -> tuple:
     return tuple((key, _freeze_param_value(params[key])) for key in keys)
 
 
+def _parameter_schedule(strategy: IStrategy, strategy_id: str) -> ParameterSchedule:
+    schedule = build_parameter_schedule(
+        strategy.param_schedule,
+        strategy_id=strategy_id,
+        indicator_param_keys=getattr(strategy, "indicator_param_keys", ()),
+        parameter_contracts=resolve_parameter_contracts(type(strategy)),
+    )
+    require_one_execution(strategy, (entry.parameters for entry in schedule.entries))
+    return schedule
+
+
 def _declares_own(cls: type, name: str) -> bool:
     """Whether ``cls`` overrides ``name`` rather than inheriting the contract default.
 
@@ -1560,6 +1571,36 @@ class Backtester:
             )
         return history_start
 
+    def check_setup(self) -> None:
+        """Refuse what a run would refuse before its first candle, without walking one."""
+
+        asyncio.run(self._check_setup())
+
+    async def _check_setup(self) -> None:
+        self._has_run = True
+        for strategy in self.strategies:
+            await strategy.bot_start()
+        self.data_provider.start_date = self.history_start()
+        self._require_declared_candles()
+        for (_pair, strategy_id), strategy in self.strategy_map.items():
+            if strategy.portfolio_rebalance_enable:
+                portfolio_execution(strategy)
+            if strategy.param_schedule:
+                _parameter_schedule(strategy, strategy_id)
+
+    def _require_declared_candles(self) -> None:
+        """Load every declared input, so one an indicator never asks for is still observed."""
+
+        for index, run in enumerate(self.strategy_runs):
+            sid = run.strategy_id or f"strategy_{index}"
+            for pair in run.pairs:
+                strategy = self.strategy_map[(pair, sid)]
+                if strategy.dp.load_ohlcv_data(pair, run.timeframe).empty:
+                    continue
+                for timeframe in run.informative_timeframes:
+                    if strategy.dp.load_ohlcv_data(pair, timeframe).empty:
+                        raise ValueError(f"missing informative candles for {pair} {timeframe}")
+
     @elapsed_time
     def run(self, progress_callback=None, status_callback=None) -> tuple[list[Trade], pd.DataFrame]:
         return asyncio.run(self.run_async(progress_callback, status_callback))
@@ -1598,18 +1639,7 @@ class Backtester:
                 session.decline(str(exc))
                 session = None
 
-        # Every declared input belongs to this run, even when an indicator does
-        # not happen to ask the provider for it. Load it before publishing an
-        # attestation so missing/stale informative input cannot go unobserved.
-        for index, run in enumerate(self.strategy_runs):
-            sid = run.strategy_id or f"strategy_{index}"
-            for pair in run.pairs:
-                strategy = self.strategy_map[(pair, sid)]
-                if strategy.dp.load_ohlcv_data(pair, run.timeframe).empty:
-                    continue
-                for timeframe in run.informative_timeframes:
-                    if strategy.dp.load_ohlcv_data(pair, timeframe).empty:
-                        raise ValueError(f"missing informative candles for {pair} {timeframe}")
+        self._require_declared_candles()
 
         if status_callback:
             status_callback("Loading data and calculating indicators...")
@@ -1872,13 +1902,7 @@ class Backtester:
             strat = instances[0][1]
             if not strat.param_schedule:
                 continue
-            schedule = build_parameter_schedule(
-                strat.param_schedule,
-                strategy_id=sid,
-                indicator_param_keys=getattr(strat, "indicator_param_keys", ()),
-                parameter_contracts=resolve_parameter_contracts(type(strat)),
-            )
-            require_one_execution(strat, (entry.parameters for entry in schedule.entries))
+            schedule = _parameter_schedule(strat, sid)
             all_param_keys: set[str] = set(schedule.scheduled_keys)
             _schedule_map[sid] = schedule
             _schedule_cursors[sid] = ParameterScheduleCursor(schedule)

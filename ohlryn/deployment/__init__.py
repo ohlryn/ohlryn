@@ -1,7 +1,7 @@
 """Versioned standalone deployment artifact contracts (no host operations)."""
 
 from .builder import EngineWheel, build_capsule, build_engine_wheel
-from .candidate import seal_candidate
+from .candidate import is_capsule_only, seal_candidate, seal_capsule_only_candidate
 from .contract import canonical_bytes, digest, read_artifact, seal, verify, verify_payload
 from .dependencies import dependency_identity
 from .gc import collect, collect_garbage
@@ -25,6 +25,7 @@ __all__ = [
     "collect",
     "collect_garbage",
     "inspect_materialization",
+    "is_capsule_only",
     "materialize_capsule",
     "build_capsule",
     "build_engine_wheel",
@@ -42,6 +43,7 @@ __all__ = [
     "runtime_target",
     "seal",
     "seal_candidate",
+    "seal_capsule_only_candidate",
     "verify",
     "verify_payload",
 ]
