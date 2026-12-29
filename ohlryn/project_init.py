@@ -163,8 +163,9 @@ version = "0.1.0"
 requires-python = ">=3.12"
 # crates/strategies is the `rust` backtest provider: installing the project
 # (`uv sync`) compiles its Rust strategies, and `uv run` recompiles them after
-# an edit.
-dependencies = ["ohlryn", {_toml_string(package)}]
+# an edit. `ohlryn[deploy]` puts what a deployed bot runs in this project's
+# uv.lock, whose versions `ohlryn build-candidate` seals.
+dependencies = ["ohlryn[deploy]", {_toml_string(package)}]
 
 [tool.uv]
 package = false

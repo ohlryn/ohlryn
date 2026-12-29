@@ -454,14 +454,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inspect a deployment plan, apply it, or read deployment history.",
         description=(
             "Use 'plan' for read-only inspection. Use 'apply --candidate DIGEST' "
-            "to deploy a verified candidate after confirmation."
+            "to deploy a verified candidate after confirmation. Use 'cleanup-preview' to see "
+            "what the bot's next deploy would remove from the server."
         ),
     )
     deploy.add_argument(
         "deploy_action",
         nargs="?",
-        choices=("plan", "apply", "history"),
-        help="Choose read-only planning, deployment, or remote registry history.",
+        choices=("plan", "apply", "history", "cleanup-preview"),
+        help=(
+            "Choose read-only planning, deployment, remote registry history, or a read-only "
+            "look at what the next deploy would remove."
+        ),
     )
     deploy.add_argument("--deploy", dest="manifest", type=Path, help=_DEPLOY_HELP)
     deploy.add_argument("--bot", help="Bot to deploy, or optional history filter.")
@@ -2297,8 +2301,12 @@ def run_deploy_dispatch_command(args: argparse.Namespace) -> int:
         args.deploy_parser.print_help()
         return 0
     if args.bot is None:
-        print("deploy error: --bot is required for plan and apply", file=sys.stderr)
+        print(
+            "deploy error: --bot is required for plan, apply and cleanup-preview", file=sys.stderr
+        )
         return 2
+    if args.deploy_action == "cleanup-preview":
+        return run_deploy_cleanup_preview_command(args)
     if args.deploy_action == "plan":
         return run_deploy_plan_command(args)
     if args.candidate is None:
@@ -2372,6 +2380,7 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
     from ohlryn.application.live.deploy_receipt import candidate_review_lines
     from ohlryn.application.live.errors import LiveConfigError
     from ohlryn.application.live.operator_summary import short_digest
+    from ohlryn.application.live.remote_cleanup import cleanup_plan_line
     from ohlryn.application.live.remote_materialize import read_remote_registry_entry
     from ohlryn.application.live.rollout import build_deploy_plan
     from ohlryn.deployment import local_store
@@ -2463,6 +2472,9 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
                 )
             print(f"Actions: {len(plan.steps)} exact steps")
             print(f"  {_deploy_actions_line(plan)}")
+            cleanup_line = cleanup_plan_line(server, plan)
+            if cleanup_line is not None:
+                print(cleanup_line)
             if args.verbose or args.show_commands:
                 for index, step in enumerate(plan.steps, start=1):
                     print(f"  {index:2}. {step.label}")
@@ -2481,6 +2493,43 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
             f"Next: ohlryn deploy apply --deploy {args.manifest} "
             f"--bot {bot.name} --candidate {plan.candidate_digest}"
         )
+    return 0
+
+
+def run_deploy_cleanup_preview_command(args: argparse.Namespace) -> int:
+    import subprocess
+
+    from ohlryn.application.live.deploy import load_deploy_manifest
+    from ohlryn.application.live.remote_cleanup import cleanup_preview_lines, preview_next_cleanup
+
+    if args.candidate is not None or args.yes:
+        print(
+            "deploy cleanup-preview error: --candidate and --yes do not apply; it changes nothing",
+            file=sys.stderr,
+        )
+        return 2
+    _route_diagnostics_to_stderr()
+    try:
+        manifest = load_deploy_manifest(args.manifest)
+        bot = manifest.bot(args.bot)
+        if bot.is_local:
+            raise ValueError(f"bots.{bot.name} is local and has no server to clean")
+        assert bot.server is not None  # noqa: S101 - non-local bots name a server
+        server = manifest.server(bot.server)
+        if server.keep_rollbacks is None:
+            print(
+                f"servers.{server.name} sets no keep_rollbacks, so deploys remove nothing. "
+                "Set it and run this again; only deploy apply removes anything."
+            )
+            return 0
+        report = preview_next_cleanup(server, bot.name, keep=server.keep_rollbacks)
+    except _live_boundary_errors() as exc:
+        print(f"deploy cleanup-preview error: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        print(f"deploy cleanup-preview error: {exc}", file=sys.stderr)
+        return 2
+    print("\n".join(cleanup_preview_lines(report, keep=server.keep_rollbacks)))
     return 0
 
 
@@ -2550,6 +2599,7 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     )
     from ohlryn.application.live.errors import LiveConfigError
     from ohlryn.application.live.operator_summary import short_digest
+    from ohlryn.application.live.remote_cleanup import cleanup_plan_line, cleanup_result_lines
     from ohlryn.application.live.remote_materialize import read_remote_registry_entry
     from ohlryn.application.live.rollout import (
         VERIFY_STARTED_LABEL,
@@ -2624,6 +2674,9 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     for line in comparison:
         print(line)
     print(f"Actions: {len(plan.steps)} steps; {_deploy_actions_line(plan)}")
+    cleanup_line = cleanup_plan_line(server, plan)
+    if cleanup_line is not None:
+        print(cleanup_line)
     if args.show_commands:
         for index, step in enumerate(plan.steps, start=1):
             print(f"  {index:2}. {step.label}")
@@ -2794,7 +2847,10 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     except (KeyError, TypeError, ValueError) as exc:
         summary = [f"Deployment complete: {plan.bot} -> {new} (summary unavailable: {exc})"]
     print("\n".join(summary))
-    print(f"Receipt: {receipt_path}")
+    print(f"Receipt: {receipt_path}", flush=True)
+    if cleanup_line is not None:
+        for line in cleanup_result_lines(server, plan.bot):
+            print(line)
     if warnings and args.strict:
         print(
             f"deploy apply --strict: the bot logged {len(warnings)} startup warning(s); "

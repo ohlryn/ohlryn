@@ -132,7 +132,7 @@ STAGE_UNIT_LABEL = "stage the unit"
 #: registry names the new candidate" (a reapply confirms instead), and where
 #: the bot itself is restarted. Each label starts with these words, and what a
 #: failure left running is read from them (``deploy_failure_effect``).
-ACTIVATE_LABEL = "activate the candidate"
+ACTIVATE_LABEL = "register and activate the candidate"
 CONFIRM_ACTIVE_LABEL = "confirm the candidate is still active"
 RESTART_LABEL = "restart the bot"
 STAGE_REFERENCE_SERVICE_LABEL = "stage the reference service"
@@ -262,9 +262,9 @@ def build_deploy_plan(
     stopped bot.
 
     A bot naming ``candidate_root``/``candidate_digest`` takes the candidate
-    path instead -- ship the capsule, materialize it on the target, register
-    and activate it in that host's release registry, then check and restart
-    against the release it produced. Everything from "the plan is the
+    path instead -- ship the capsule, materialize it on the target, check the
+    release it produced, register and activate it in that host's release
+    registry, then restart. Everything from "the plan is the
     product" to "check before restart" still holds; only what gets shipped
     and what the unit points at differ.
 
@@ -359,10 +359,10 @@ def _build_candidate_deploy_plan(
 ) -> DeployPlan:
     """The candidate path ``build_deploy_plan`` takes for a capsule/candidate bot.
 
-    Ship, materialize and register (``prepare``) come from ``remote_materialize``
+    Ship and materialize come from ``remote_materialize``
     (imported here, not at module level: that module imports ``Step`` from this
     one, so importing it back at the top would be a cycle) and stop short of
-    activating. Activation happens here, after ``live doctor`` has checked the
+    registering. Registering and activating happen here, after ``live doctor`` has checked the
     materialized release -- the same "ship, check, then restart" order the
     bundle path holds to, since activating is the promise that this release is
     the one that runs. Everything after -- preserve the previous unit, install,
@@ -378,12 +378,10 @@ def _build_candidate_deploy_plan(
 
     from ohlryn.application.live.remote_materialize import (
         build_activate_step,
+        build_candidate_shipment_plan,
         build_confirm_active_step,
         release_python,
         verified_run_directory,
-    )
-    from ohlryn.application.live.remote_materialize import (
-        build_candidate_deploy_plan as build_candidate_shipment_plan,
     )
     from ohlryn.deployment import local_store
 
@@ -406,7 +404,6 @@ def _build_candidate_deploy_plan(
             if reapply
             else build_candidate_shipment_plan(
                 server,
-                bot.name,
                 capsule_directory,
                 candidate_path,
                 managed_root=server.managed_root,
@@ -473,10 +470,6 @@ def _build_candidate_deploy_plan(
             candidate_path=candidate_path if "verification" in candidate else None,
         ),
         *_ship_environment(server, bot, managed_environment),
-        # Check before activating, the same reason the bundle path checks before
-        # restarting: `activate` flips this bot's registry pointer, a promise
-        # that this release runs, so nothing should make that promise until
-        # `live doctor` has already proven the release assembles.
         _candidate_doctor(
             server,
             bot,
@@ -494,9 +487,9 @@ def _build_candidate_deploy_plan(
         if reapply
         else build_activate_step(
             server,
-            release_python(server.managed_root, digest),
             managed_root=server.managed_root,
             bot=bot.name,
+            capsule_digest=digest,
             candidate_digest=candidate["digest"],
         ),
         _preserve_unit(server, unit_name, digest),
@@ -509,9 +502,6 @@ def _build_candidate_deploy_plan(
             _sudo(server, "systemctl", "enable" if bot.enabled else "disable", unit_name),
         ),
         *_start_reference_timer(server, bot),
-        # The operator approved this plan, and a bot the plan starts is meant
-        # to trade: a runtime nobody has armed yet is armed with it. Only that
-        # one. A halt an incident latched still waits for its exact re-arm.
         *(
             (_arm_new_runtime_step(server, bot, release_python(server.managed_root, digest)),)
             if bot.enabled
@@ -1453,12 +1443,11 @@ STARTUP_SETTLE_SECONDS = 10
 VERIFY_STARTED_LABEL = "verify the bot finishes starting"
 ARM_NEW_RUNTIME_LABEL = "arm safety-control if this runtime was never armed"
 
-#: Run by the release about to start, against the latch in the bot's runtime
-#: directory, with only what every release since safety-control has: ``status``
-#: and ``rearm``. A runtime with no latch at all -- a new directory -- is armed
-#: as ``live safety re-arm --incident-id uninitialized`` arms it. Every other
-#: state is left exactly as it is: running, an incident's halt (which only its
-#: own re-arm clears), and a latch it cannot read.
+_ARM_UNLESS_LATCH_RECORDED = (
+    'ledger=$1/trades.db; if grep -qsaF -- "$2" "$ledger" "$ledger-wal"; then '
+    "echo 'safety-control: already recorded; left as it is'; exit 0; fi; "
+    'exec "$3" -c "$4" "$1"'
+)
 _ARM_NEW_RUNTIME_SCRIPT = (
     "import asyncio,sys\n"
     "from pathlib import Path\n"
@@ -1481,19 +1470,22 @@ _ARM_NEW_RUNTIME_SCRIPT = (
 def _arm_new_runtime_step(
     server: ServerSettings, bot: BotDeployment, python: PurePosixPath
 ) -> Step:
-    """Arm the bot's safety latch if its runtime directory has never had one.
-
-    A new directory starts entry-halted under the synthetic ``uninitialized``
-    incident, so that nobody trades from one before deciding to. Applying a
-    plan that starts the bot is that decision, made with the plan in view; a
-    deploy that left the latch alone started a bot that withheld every entry
-    and still reported a clean start.
-    """
+    from ohlryn.application.live.safety import RECORDED_LATCH_PREFIX
 
     runtime = server.root / runtime_id(bot.name)
     return Step(
         ARM_NEW_RUNTIME_LABEL,
-        _remote(server, str(python), "-c", _ARM_NEW_RUNTIME_SCRIPT, runtime.as_posix()),
+        _remote(
+            server,
+            "sh",
+            "-c",
+            _ARM_UNLESS_LATCH_RECORDED,
+            "--",
+            runtime.as_posix(),
+            RECORDED_LATCH_PREFIX,
+            python.as_posix(),
+            _ARM_NEW_RUNTIME_SCRIPT,
+        ),
     )
 
 

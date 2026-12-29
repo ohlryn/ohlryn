@@ -11,7 +11,7 @@ def test_tty_keeps_four_finished_phases_and_erases_active_step():
     steps = (
         Step("prepare the server root", ("true",)),
         Step("assemble the new release without running it", ("true",)),
-        Step("activate the candidate for demo", ("true",)),
+        Step("register and activate the candidate for demo", ("true",)),
         Step("install the unit", ("true",)),
         Step("restart the bot on the new release", ("true",)),
         Step("verify it is running", ("true",)),

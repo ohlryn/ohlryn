@@ -18,7 +18,7 @@ from threading import Event, Lock, Thread
 from typing import Any
 
 from ohlryn.application.live.candidate_progress import emit_event
-from ohlryn.backtest.data_paths import resolve_data_file, resolve_series_file
+from ohlryn.backtest.data_paths import prefer_parquet, resolve_data_file, resolve_series_file
 from ohlryn.config import load_backtest_spec, load_backtest_spec_file, parse_jsonc
 from ohlryn.strategy_data import strategy_data_requirements
 
@@ -639,6 +639,12 @@ def _prepare_candidate_data(
         )
         paths |= signal_files
     seedable = sorted(path.relative_to(data_dir).as_posix() for path in paths - acquired)
+    if market_type == "crypto":
+        paths |= _stored_derivative_series(
+            [series for series in candles if series[0] not in excluded],
+            data_dir=data_dir,
+            venue=venue,
+        )
     if selector_only:
         from ohlryn.instrument_classification import universe_metadata_folder
 
@@ -678,6 +684,31 @@ def _prepare_candidate_data(
         "as_of": moment.isoformat(),
         "files": files,
     }
+
+
+def _stored_derivative_series(
+    candles: Sequence[tuple[str, str]], *, data_dir: Path, venue: str
+) -> set[Path]:
+    """The open interest, taker volume and funding a strategy may load beside its candles.
+
+    Strategies load these without declaring them, so only those already stored
+    are named, and the backtest refuses a read of one that is not.
+    """
+
+    series = {
+        (pair, interval, kind)
+        for pair, timeframe in candles
+        for kind, interval in (
+            ("oi", timeframe),
+            ("taker_volume", timeframe),
+            ("funding_rate", "8h"),
+        )
+    }
+    paths = {
+        prefer_parquet(resolve_series_file(*wanted, data_dir=data_dir, exchange=venue))
+        for wanted in series
+    }
+    return {path for path in paths if path.is_file()}
 
 
 def _layered_inputs(

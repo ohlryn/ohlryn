@@ -209,10 +209,6 @@ logger = logging.getLogger("ohlryn.live")
 #: How many unowned orders one alert names before it only counts the rest.
 EXTERNAL_ORDERS_SHOWN = 20
 
-#: Set by the deployment launcher (``ohlryn.deployment._host``) when it started
-#: a release whose layers no longer match their record.
-_INTEGRITY_WARNING_ENV = "OHLRYN_RUNTIME_INTEGRITY_WARNING"
-
 #: How long the account observation stands down after the venue refuses it for
 #: asking too often. A venue counts request weight in one-minute windows and
 #: resets them on the minute, so a run that was refused has already spent the
@@ -1026,15 +1022,6 @@ class LiveApplication:
                 if isinstance(notifier, EventNotifier):
                     stack.push_async_callback(notifier.close)
                 await notifier.start()
-                if drift := os.environ.get(_INTEGRITY_WARNING_ENV):
-                    # The launcher let a release that no longer matches its record
-                    # start rather than leave the bot down; a person has to know.
-                    logger.error("release integrity check failed: %s", drift)
-                    await announce(
-                        notifier,
-                        "error",
-                        f"started despite a failed release integrity check: {drift}",
-                    )
                 try:
                     summary = await self._opened(
                         stack,

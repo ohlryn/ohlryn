@@ -18,7 +18,8 @@ from _deployment_fixtures import project, reused_capsule, wheel
 from ohlryn.application.live.deploy import ServerSettings
 from ohlryn.application.live.remote_materialize import (
     MATERIALIZE_STEP_LABEL,
-    build_candidate_deploy_plan,
+    build_activate_step,
+    build_candidate_shipment_plan,
     build_materialize_plan,
     build_materialize_step,
     build_shipment_steps,
@@ -425,17 +426,12 @@ def test_release_python_is_computable_from_the_digest_alone() -> None:
     assert path == PurePosixPath(f"/srv/ohlryn/runtime/releases/{'a' * 64}/bin/python")
 
 
-def test_candidate_deploy_plan_ships_materializes_and_registers(tmp_path: Path) -> None:
-    """Stops at ``prepare``: activating is a separate, later step -- rollout.py
-    only takes it once ``live doctor`` has checked the materialized release."""
-
+def test_candidate_shipment_leaves_the_registry_to_a_later_step(tmp_path: Path) -> None:
     capsule_directory = _capsule(tmp_path)
-    digest = _digest(capsule_directory)
     candidate_path = _candidate_for(tmp_path, capsule_directory)
 
-    steps = build_candidate_deploy_plan(
+    steps = build_candidate_shipment_plan(
         _SERVER,
-        "bot-a",
         capsule_directory,
         candidate_path,
         managed_root=PurePosixPath("/srv/ohlryn/runtime"),
@@ -445,12 +441,51 @@ def test_candidate_deploy_plan_ships_materializes_and_registers(tmp_path: Path) 
     assert labels[0] == "ship the capsule and candidate.json (verified by bytes)"
     receiver = steps[0].argv[steps[0].argv.index("ssh") :]
     assert "candidate.json" in dict(json.loads(shlex.split(receiver[2])[-1]))
-    assert labels[-2] == MATERIALIZE_STEP_LABEL
-    assert labels[-1] == "register the candidate for bot-a"
-    assert "activate the candidate for bot-a" not in labels
+    assert labels[1:] == [MATERIALIZE_STEP_LABEL]
 
-    release = f"/srv/ohlryn/runtime/releases/{digest}/bin/python"
-    assert steps[-1].argv[2].startswith(release)
+
+def _activate_here(root: Path, staged: Path, candidate_digest: str, monkeypatch):
+    import subprocess
+    import sys
+
+    from ohlryn.application.live import remote_materialize
+
+    monkeypatch.setattr(remote_materialize, "_staged_candidate", lambda _digest: staged)
+    step = build_activate_step(
+        _SERVER,
+        managed_root=PurePosixPath(root.as_posix()),
+        bot="bot-a",
+        capsule_digest="a" * 64,
+        candidate_digest=candidate_digest,
+    )
+    return subprocess.run(
+        [sys.executable, *shlex.split(step.argv[2])[1:]], capture_output=True, text=True
+    )
+
+
+def test_one_step_registers_and_activates_and_refuses_another_deploys_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_deployment_registry import _candidate, _fake_release, _variant_capsule
+
+    from ohlryn.deployment import read_entry, read_events
+
+    root = tmp_path / "runtime"
+    first, second = _candidate(), _candidate(_variant_capsule())
+    for candidate in (first, second):
+        _fake_release(root, candidate["capsule"])
+    staged = tmp_path / "candidate.json"
+    staged.write_text(json.dumps(first))
+
+    assert _activate_here(root, staged, first["digest"], monkeypatch).returncode == 0
+    entry = read_entry(root, "bot-a")
+    assert entry["active"]["candidate_digest"] == first["digest"]
+    assert entry["pending"] is None
+    assert [event["action"] for event in read_events(root, "bot-a")] == ["prepare", "activate"]
+
+    refused = _activate_here(root, staged, second["digest"], monkeypatch)
+    assert refused.returncode != 0 and "another deploy replaced it" in refused.stderr
+    assert read_entry(root, "bot-a") == entry
 
 
 def test_candidate_deploy_plan_refuses_a_candidate_for_a_different_capsule(
@@ -461,9 +496,8 @@ def test_candidate_deploy_plan_refuses_a_candidate_for_a_different_capsule(
     candidate_path = _candidate_for(tmp_path, other_capsule_directory)
 
     with pytest.raises(ValueError, match="does not describe this capsule"):
-        build_candidate_deploy_plan(
+        build_candidate_shipment_plan(
             _SERVER,
-            "bot-a",
             capsule_directory,
             candidate_path,
             managed_root=PurePosixPath("/srv/ohlryn/runtime"),
@@ -478,9 +512,8 @@ def test_candidate_deploy_plan_refuses_a_document_that_is_not_a_candidate(
     not_a_candidate.write_text((capsule_directory / "capsule.json").read_text())
 
     with pytest.raises(ValueError, match="deployment-candidate"):
-        build_candidate_deploy_plan(
+        build_candidate_shipment_plan(
             _SERVER,
-            "bot-a",
             capsule_directory,
             not_a_candidate,
             managed_root=PurePosixPath("/srv/ohlryn/runtime"),

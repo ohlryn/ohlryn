@@ -60,14 +60,14 @@ def _stand_ins(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, kept: bool) -
         "resolve_ohlryn_root": lambda *_args, **_kwargs: SimpleNamespace(data=tmp_path),
         "universe_membership": lambda *_args, **_kwargs: {},
         "find_project": lambda _root: SimpleNamespace(
-            dependencies=(), manifest=tmp_path / "ohlryn.toml"
+            root=tmp_path, dependencies=(), manifest=tmp_path / "ohlryn.toml"
         ),
         "_resolve_installed_engine": lambda *_args: (
             engine,
             "git+https://example.invalid/ohlryn@" + "f" * 40,
             "reused" if kept else "built",
         ),
-        "_lock_candidate_runtime": lambda directory, *_args, **_kwargs: directory,
+        "lock_candidate_runtime": lambda directory, *_args, **_kwargs: directory,
         "build_capsule": lambda *_args, **_kwargs: None,
         "read_artifact": lambda _path: next(capsules),
         "require_same_code": lambda *_args: None,
@@ -112,7 +112,8 @@ def test_a_first_build_says_what_it_built_and_installed(
 
     assert done == [
         "[1/5] Prepare capsules      Done in Ns · engine ffffffffffff wheel built (a commit "
-        "new to the store); local check environment installed",
+        "new to the store); package versions newly chosen (project has no uv.lock); "
+        "local check environment installed",
         "[2/5] Check local inputs    Done in Ns · 2 local files checked; nothing downloaded",
         "[3/5] Run local backtest    Done in Ns · local backtest ran (no earlier run of this "
         "capsule on this data)",
@@ -121,7 +122,7 @@ def test_a_first_build_says_what_it_built_and_installed(
         "[5/5] Seal candidate        Done in Ns · Candidate sealed locally",
     ]
     assert [stage["outcome"] for stage in record["stages"]] == [
-        {"engine_wheel": "built", "local_environment": "installed"},
+        {"engine_wheel": "built", "packages": "resolved", "local_environment": "installed"},
         {"files": 2, "downloaded": 0},
         {"local_run": "ran"},
         {
@@ -140,7 +141,8 @@ def test_a_second_build_says_what_it_reused(
     done, record = _stages(tmp_path, monkeypatch, kept=True)
 
     assert done[0].endswith(
-        "engine ffffffffffff wheel reused from the store; local check environment reused"
+        "engine ffffffffffff wheel reused from the store; package versions newly chosen "
+        "(project has no uv.lock); local check environment reused"
     )
     assert done[2].endswith("reused the verified local run (same capsule and data)")
     assert "server check environment reused; imports checked" in done[3]

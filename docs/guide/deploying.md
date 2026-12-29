@@ -34,7 +34,7 @@ ohlryn deploy plan --deploy deploy.toml --bot demo
 
 See [Project layout](project-layout.md) for `strategies/`, `configs/`, `data/` and `.ohlryn/`. `ohlryn.toml` sets defaults. A strategy document can override its source directory. After cloning or moving the project, update `[paths].root` to its new absolute path. `.gitignore` excludes credentials, new market data, candidate state, outputs and virtual environments. The committed synthetic data makes the demo reproducible. If the CLI is missing from `PATH`, run `uv tool update-shell`.
 
-The candidate seals the CLI's Git revision, wheel and lock for `ohlryn[deploy]` (downloads, live connectors and operator server). Check the intended branch. An editable CLI uses its clean local commit without a remote URL. A wheel install needs `build-candidate --engine-source git+URL@FULL_40_CHARACTER_COMMIT`. Use `build-candidate --verbose` for installation logs.
+The candidate seals the CLI's Git revision, wheel and lock for `ohlryn[deploy]` (downloads, live connectors and operator server). If the project has a `uv.lock`, the candidate uses [its package versions](project-layout.md#package-versions-in-a-candidate). Without one, versions are chosen afresh and stage 1 says so. To fix them, run `uv lock` and commit `uv.lock`. Check the intended branch. An editable CLI uses its clean local commit without a remote URL. A wheel install needs `build-candidate --engine-source git+URL@FULL_40_CHARACTER_COMMIT`. Use `build-candidate --verbose` for installation logs.
 
 As in `backtest` and `wfa`, `--engine` selects the verifier backend. With `--engine rust`, compile the provider beside the CLI using `ohlryn provider build` from the project. A `uv tool` install does not install it. Keep `pyproject.toml` and `crates/strategies/Cargo.toml` pinned to the CLI commit and rebuild when upgrading. `ohlryn doctor` detects mismatches. The verifier requires a commit-pinned provider. Deployment is the same for both backends.
 
@@ -89,15 +89,18 @@ implementation, ABI, CPU, OS and platform-tag changes still fail.
 Missing,
 unknown or invalid target fields also fail. Capsule, dependency and receipt
 digests retain their original target; these documents are never resealed for a
-kernel update. Materialize/inspect still verify payload, installed dependency,
-wheel and launcher bytes; restart keeps its existing integrity-warning policy.
+kernel update. Materialize/inspect verify payload, installed dependency, wheel and launcher
+bytes. Starting a release checks only the bootstrap, the capsule identity and the
+target; it does not read the installed files again. Releases built by earlier
+versions keep their own launcher, which still compares every file on each start
+and reports a difference without stopping.
 
 This behavior belongs to the bootstrap shipped inside a capsule. Upgrading the
 operator's CLI does not replace an older release's immutable bootstrap. A release
 whose bootstrap still rejects kernel drift needs a newly built and explicitly
 deployed candidate; do not edit its stored capsule, receipt or launcher.
 
-Releases run with `-B` and compile imports at startup. Older capsules marked `"bytecode": "compiled"` retain their precompiled environment on deployment and rollback. Unmarked capsules reuse a matching uncompiled environment.
+Dependencies are compiled once, when their environment is installed, and releases run with `-B`, so starting a bot or a server command reads the compiled files and writes none. New capsules are marked `"bytecode": "compiled"`, and the marker is part of the environment's name: the first deploy of such a capsule installs a new environment, and later ones with the same dependencies reuse it. An uncompiled environment already on the server is never changed; unmarked capsules keep deploying and rolling back with it.
 
 `local` means **where the process executes**, not paper trading or a testnet.
 The assembled bot has orders enabled and a live endpoint by default; a bot
@@ -312,6 +315,7 @@ allow_origin = "http://127.0.0.1:5173,http://localhost:5173"
 host = "ops@10.0.1.20"
 root = "/var/lib/ohlryn"
 ohlryn = "/opt/ohlryn/bin/ohlryn"
+keep_rollbacks = 3
 
 [bots.bot_a]
 server = "trading1"
@@ -488,8 +492,8 @@ with `server = "local"` can be planned and have a candidate built locally, but
 **Remote deployment**
 
 1. Send the capsule and sealed candidate together, then the verified run. Check each file’s digest on the target and verify managed environment files individually.
-2. Install the release and run `live doctor`. Activate the candidate, back up the unit to `.before` and check the needrestart exclusion.
-3. **Starting a bot with apply can authorize its first entry.** Just before restart, apply arms only a new runtime with no previous latch (`uninitialized`). Disabled bots (`enabled = false`) and unreadable latches stay untouched. Existing incidents require `live safety re-arm` with the incident ID. [Safety controls](live-safety.md#runtime-safety-controls)
+2. Install the release and run `live doctor`. Only after it passes, register and activate the candidate in one step, back up the unit to `.before` and check the needrestart exclusion.
+3. **Starting a bot with apply can authorize its first entry.** Just before restart, apply arms only a new runtime with no previous latch (`uninitialized`). A bot whose ledger already records a latch skips this without starting Python. Disabled bots (`enabled = false`) and unreadable latches stay untouched. Existing incidents require `live safety re-arm` with the incident ID. [Safety controls](live-safety.md#runtime-safety-controls)
 
 **Check the result**
 
@@ -538,6 +542,32 @@ The same command removes from `verify-runtime/` every release, engine wheel and
 dependency environment no kept candidate's local run used, once it is an hour
 old. While a build is using that root it is left as it is and the command says
 so.
+
+### Remove old runtimes from the server
+
+Each deploy installs a release under `<OHLRYN_ROOT>/runtime/`. By default none is
+removed. Set `keep_rollbacks` under `[servers.NAME]` to the number of rollback
+versions to keep for each bot, 1 or more.
+
+After a new version has started, `deploy apply` keeps that many of the deployed
+bot's most recent rollback versions, removes the releases, dependency
+environments and wheels no bot on the server uses, and prints how many went and
+the space freed. Dropped versions can no longer be selected by `rollback`.
+
+- Running and pending versions, and everything other bots keep, stay. Other
+  bots' rollback versions are not reduced until those bots are deployed.
+- Releases installed within the last hour stay until a later deploy.
+- Reapplying the active candidate and `rollback` remove nothing.
+- If the cleanup fails, the deploy still succeeds and prints a warning.
+- A version whose start failed also counts as a rollback version. Keep 2 or more
+  so that an earlier working version remains after a failed deploy.
+
+See what the bot's next new version would remove, and its size, without
+changing anything:
+
+```bash
+ohlryn deploy cleanup-preview --deploy deploy.toml --bot bot_a
+```
 
 ## Keep references fresh
 

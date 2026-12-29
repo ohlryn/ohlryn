@@ -1229,3 +1229,19 @@ def test_deploy_check_requires_the_key_of_every_data_source_the_strategies_name(
         {**_ENVIRONMENT, "EODHD_API_KEY": "e", "MASSIVE_API_KEY": "m", "FRED_API_KEY": "f"},
     )
     assert check_deployments(load_deploy_manifest(path)) == []
+
+
+def test_keep_rollbacks_is_off_unless_the_server_states_a_number(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    assert load_deploy_manifest(path).servers["prod"].keep_rollbacks is None
+    text = path.read_text(encoding="utf-8")
+
+    path.write_text(text.replace("[servers.prod]", "[servers.prod]\nkeep_rollbacks = 2"))
+    assert load_deploy_manifest(path).servers["prod"].keep_rollbacks == 2
+
+    for refused in ("0", "-1", "true", "1.5", '"2"'):
+        path.write_text(
+            text.replace("[servers.prod]", f"[servers.prod]\nkeep_rollbacks = {refused}")
+        )
+        with pytest.raises(LiveConfigError, match="keep_rollbacks must be a whole number"):
+            load_deploy_manifest(path)

@@ -21,16 +21,11 @@ marker's own file modification time is the only signal available for "may
 still be about to be claimed," short of making garbage collection itself
 aware of an in-flight build.
 
-That age is time since the release was *first* materialized, not since it
-was last touched: ``materialize()``'s cache-hit path (an already-existing
-release) never refreshes ``.complete.json``. So an old, unprotected release
-being re-materialized right before a ``prepare`` can, in the gap between the
-two, be swept by a collection cycle that started after the cache hit
-returned but before ``prepare`` recorded it as pending. This surfaces loudly,
-not silently: ``prepare`` refuses with "no materialized release" and the
-caller re-materializes and tries again. Closing this fully would mean
-refreshing the marker's mtime on every cache hit in ``_host.py``, which this
-module does not do.
+That age is time since the release was last materialized: ``materialize()``
+refreshes the marker of a release it finds already installed, so one deployed
+again is not swept between that and its ``prepare``. A capsule built before
+the refresh existed carries a bootstrap without it; there ``prepare`` refuses
+with "no materialized release" and running the deploy again installs it.
 
 Every release this keeps -- protected *or* only deferred by the grace period
 above -- also keeps its own engine wheel, optional strategy wheel and
@@ -57,6 +52,8 @@ outright rather than treated as an unresolved release that halts collection.
 
 from __future__ import annotations
 
+import argparse
+import json
 import shutil
 import time
 from pathlib import Path
@@ -70,9 +67,10 @@ from ._host import (
     _unseal,
 )
 from .integrity import read_json
-from .registry import protected_capsule_digests
+from .registry import protected_capsule_digests, read_entry, retire_under_lock
 
 _DEFAULT_MIN_AGE_SECONDS = 3600.0
+_LAYER_KINDS = ("releases", "wheels", "dependencies")
 
 
 def _is_complete(path: Path) -> bool:
@@ -96,10 +94,11 @@ def _plan(
     now: float,
     min_age_seconds: float,
     protected_capsules: frozenset[str] = frozenset(),
+    replacing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Read-only classification; the caller must already hold the root lock."""
 
-    protected_capsules = protected_capsules | protected_capsule_digests(root)
+    protected_capsules = protected_capsules | protected_capsule_digests(root, replacing=replacing)
     protected_wheels: set[str] = set()
     protected_dependency_keys: set[str] = set()
     removable_releases: list[str] = []
@@ -186,6 +185,85 @@ def _clear_orphaned_trash(directory: Path) -> None:
             shutil.rmtree(path)
 
 
+def _clear_every_orphaned_trash(root: Path) -> None:
+    for kind in _LAYER_KINDS:
+        _clear_orphaned_trash(root / kind)
+
+
+def _removable_paths(root: Path, plan: dict[str, Any]) -> list[Path]:
+    return [root / kind / name for kind in _LAYER_KINDS for name in plan[kind]["removable"]]
+
+
+def _disk_bytes(directory: Path) -> int:
+    return sum(path.lstat().st_blocks * 512 for path in (directory, *directory.rglob("*")))
+
+
+def _cleanup_report(root: Path, entry: dict[str, Any], plan: dict[str, Any], keep: int) -> dict:
+    return {
+        "bot": entry["bot"],
+        "kept": [item["candidate_digest"] for item in entry["retained"][:keep]],
+        "retired": [item["candidate_digest"] for item in entry["retained"][keep:]],
+        "removed": {kind: len(plan[kind]["removable"]) for kind in _LAYER_KINDS},
+        "deferred_releases": len(plan["releases"]["deferred"]),
+        "bytes": sum(_disk_bytes(path) for path in _removable_paths(root, plan)),
+    }
+
+
+def _plan_keeping(
+    root: Path, entry: dict[str, Any], keep: int, min_age_seconds: float
+) -> dict[str, Any]:
+    if type(keep) is not int or keep < 1:
+        raise ValueError("at least one rollback version must be kept")
+    return _plan(
+        root,
+        now=time.time(),
+        min_age_seconds=min_age_seconds,
+        replacing={**entry, "retained": entry["retained"][:keep]},
+    )
+
+
+def _entry_after_next_activation(entry: dict[str, Any]) -> dict[str, Any]:
+    leaving = [] if entry["active"] is None else [entry["active"]]
+    return {**entry, "pending": None, "active": None, "retained": [*leaving, *entry["retained"]]}
+
+
+def clean_after_deploy(
+    root: Path, bot: str, *, keep: int, min_age_seconds: float = _DEFAULT_MIN_AGE_SECONDS
+) -> dict[str, Any]:
+    with _root_lock(root):
+        entry = read_entry(root, bot)
+        plan = _plan_keeping(root, entry, keep, min_age_seconds)
+        report = _cleanup_report(root, entry, plan, keep)
+        for candidate_digest in report["retired"]:
+            retire_under_lock(root, bot, candidate_digest)
+        _clear_every_orphaned_trash(root)
+        for path in _removable_paths(root, plan):
+            _remove_layer(path)
+        return report
+
+
+def preview_next_cleanup(
+    root: Path, bot: str, *, keep: int, min_age_seconds: float = _DEFAULT_MIN_AGE_SECONDS
+) -> dict[str, Any]:
+    if not (root / ".owner.json").is_file():
+        raise ValueError(f"no runtime root at {root}; nothing has been deployed there")
+    with _root_lock(root):
+        entry = _entry_after_next_activation(read_entry(root, bot))
+        plan = _plan_keeping(root, entry, keep, min_age_seconds)
+        return _cleanup_report(root, entry, plan, keep)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("clean", "preview"))
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--bot", required=True)
+    parser.add_argument("--keep", type=int, required=True)
+    args = parser.parse_args()
+    act = clean_after_deploy if args.action == "clean" else preview_next_cleanup
+    print(json.dumps(act(args.root, args.bot, keep=args.keep)))
+
+
 def collect(
     root: Path,
     *,
@@ -230,22 +308,16 @@ def collect_garbage(
     """
 
     with _root_lock(root):
-        for subdirectory in ("releases", "wheels", "dependencies"):
-            _clear_orphaned_trash(root / subdirectory)
+        _clear_every_orphaned_trash(root)
         plan = _plan(
             root,
             now=time.time(),
             min_age_seconds=min_age_seconds,
             protected_capsules=protected_capsules,
         )
-        for kind, subdirectory in (
-            ("releases", "releases"),
-            ("wheels", "wheels"),
-            ("dependencies", "dependencies"),
-        ):
-            for name in plan[kind]["removable"]:
-                _remove_layer(root / subdirectory / name)
+        for path in _removable_paths(root, plan):
+            _remove_layer(path)
         return plan
 
 
-__all__ = ["collect", "collect_garbage"]
+__all__ = ["clean_after_deploy", "collect", "collect_garbage", "preview_next_cleanup"]

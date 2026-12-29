@@ -28,7 +28,6 @@ from pathlib import Path
 from typing import Any
 
 from ._host import _canonical, _publish, _root_lock
-from .contract import verify
 from .integrity import canonical_bytes, read_json
 
 _BOT_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
@@ -275,6 +274,8 @@ def prepare(root: Path, bot: str, candidate: dict[str, Any]) -> dict[str, Any]:
     candidate is a no-op past the first time.
     """
 
+    from .contract import verify
+
     candidate = verify(dict(candidate))
     if candidate["kind"] != "deployment-candidate":
         raise ValueError("prepare requires a deployment-candidate")
@@ -408,32 +409,36 @@ def retire(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
     """
 
     with _root_lock(root):
-        previous = _read_entry(root, bot)
-        if (
-            previous["active"] is not None
-            and previous["active"]["candidate_digest"] == candidate_digest
-        ):
-            raise ValueError(
-                f"candidate {candidate_digest} is currently active for {bot!r}; retire never "
-                "touches the active candidate"
-            )
-        remaining = [
-            item for item in previous["retained"] if item["candidate_digest"] != candidate_digest
-        ]
-        if len(remaining) == len(previous["retained"]):
-            raise ValueError(f"candidate {candidate_digest} is not retained for {bot!r}")
-        retired = previous["retired"]
-        if candidate_digest not in retired:
-            retired = [*retired, candidate_digest]
-        entry = {**previous, "retained": remaining, "retired": retired}
-        return _commit_transition(
-            root,
-            bot,
-            previous,
-            entry,
-            action="retire",
-            candidate_digest=candidate_digest,
+        return retire_under_lock(root, bot, candidate_digest)
+
+
+def retire_under_lock(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
+    previous = _read_entry(root, bot)
+    if (
+        previous["active"] is not None
+        and previous["active"]["candidate_digest"] == candidate_digest
+    ):
+        raise ValueError(
+            f"candidate {candidate_digest} is currently active for {bot!r}; retire never "
+            "touches the active candidate"
         )
+    remaining = [
+        item for item in previous["retained"] if item["candidate_digest"] != candidate_digest
+    ]
+    if len(remaining) == len(previous["retained"]):
+        raise ValueError(f"candidate {candidate_digest} is not retained for {bot!r}")
+    retired = previous["retired"]
+    if candidate_digest not in retired:
+        retired = [*retired, candidate_digest]
+    entry = {**previous, "retained": remaining, "retired": retired}
+    return _commit_transition(
+        root,
+        bot,
+        previous,
+        entry,
+        action="retire",
+        candidate_digest=candidate_digest,
+    )
 
 
 def read_entry(root: Path, bot: str) -> dict[str, Any]:
@@ -460,7 +465,9 @@ def read_events(root: Path, bot: str) -> list[dict[str, Any]]:
     return events
 
 
-def protected_candidate_digests(root: Path) -> frozenset[str]:
+def protected_candidate_digests(
+    root: Path, *, replacing: dict[str, Any] | None = None
+) -> frozenset[str]:
     """Every candidate digest still reachable from any bot's registry entry.
 
     Not ``retired``: that state exists precisely to mark a candidate no longer
@@ -479,6 +486,9 @@ def protected_candidate_digests(root: Path) -> frozenset[str]:
     compute this (and delete on the strength of it) while holding the lock for
     the whole operation -- calling this first and locking only for the delete
     would reopen the same race the state transitions above refuse to allow.
+
+    ``replacing`` is one bot's entry as a caller is about to make it, read in
+    place of the one on disk.
     """
 
     registry_dir = root / "registry"
@@ -493,6 +503,8 @@ def protected_candidate_digests(root: Path) -> frozenset[str]:
         if path.is_symlink():
             raise ValueError(f"registry entry cannot be a symlink: {path}")
         entry = _validate_entry_shape(read_json(path), path)
+        if replacing is not None and path == _registry_path(root, replacing["bot"]):
+            entry = replacing
         if entry["pending"]:
             protected.add(entry["pending"]["candidate_digest"])
         if entry["active"]:
@@ -502,7 +514,9 @@ def protected_candidate_digests(root: Path) -> frozenset[str]:
     return frozenset(protected)
 
 
-def protected_capsule_digests(root: Path) -> frozenset[str]:
+def protected_capsule_digests(
+    root: Path, *, replacing: dict[str, Any] | None = None
+) -> frozenset[str]:
     """Every capsule digest a still-protected candidate's release depends on.
 
     A candidate digest a registry entry still names but that has no matching
@@ -512,7 +526,7 @@ def protected_capsule_digests(root: Path) -> frozenset[str]:
     """
 
     protected: set[str] = set()
-    for candidate_digest in protected_candidate_digests(root):
+    for candidate_digest in protected_candidate_digests(root, replacing=replacing):
         path = _candidate_path(root, candidate_digest)
         if path.is_symlink():
             raise ValueError(f"candidate {candidate_digest} cannot be a symlink: {path}")
@@ -533,5 +547,6 @@ __all__ = [
     "protected_capsule_digests",
     "read_entry",
     "retire",
+    "retire_under_lock",
     "rollback",
 ]

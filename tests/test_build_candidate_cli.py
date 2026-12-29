@@ -23,11 +23,11 @@ from _deployment_fixtures import INDEX_DEPENDENCY, commit, project, run, wheel
 
 import ohlryn.project_init as project_init
 from ohlryn.application.live.build_candidate import (
-    _lock_candidate_runtime,
     _resolve_installed_engine,
     _resolve_project_engine,
     build_candidate_for_bot,
 )
+from ohlryn.application.live.candidate_lock import lock_candidate_runtime
 from ohlryn.application.live.deploy import BotDeployment
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.deployment import EngineWheel, build_capsule, materialize_capsule
@@ -223,9 +223,7 @@ def test_editable_engine_wheel_seals_a_capsule_without_git_source(
 ) -> None:
     engine_path = wheel(tmp_path / "wheel", dependencies=(INDEX_DEPENDENCY,))
     engine = EngineWheel.from_path(engine_path, git_ref="a" * 40)
-    dependency_project = _lock_candidate_runtime(
-        tmp_path / "dependencies", engine_path.as_uri(), ()
-    )
+    dependency_project = lock_candidate_runtime(tmp_path / "dependencies", engine_path.as_uri(), ())
     runtime_project = tomllib.loads((dependency_project / "pyproject.toml").read_text())
     assert runtime_project["project"]["dependencies"] == [
         f"ohlryn[deploy] @ {engine_path.as_uri()}"

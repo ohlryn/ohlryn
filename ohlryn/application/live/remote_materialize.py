@@ -36,6 +36,7 @@ from ohlryn.deployment.integrity import BOOTSTRAP_GUARD, payload_files
 #: the same way ``rollout.py``'s own loop already distinguishes "stage the
 #: unit" to know which step reads from stdin.
 MATERIALIZE_STEP_LABEL = "materialize the capsule"
+_CANDIDATE_FILE = "candidate.json"
 
 
 def _sha256(data: bytes) -> str:
@@ -82,7 +83,7 @@ def read_remote_registry_entry(
 
     Plain ``cat`` plus ``json.loads`` -- ``registry.py``'s entries are compact
     JSON files (``canonical_bytes``), so reading one needs no remote Python
-    and no materialized release, unlike ``prepare``/``activate``. ``None``
+    and no materialized release, unlike registering a candidate. ``None``
     means the file does not exist yet -- a bot this host has never prepared a
     candidate for -- the same fail-open answer ``registry._read_entry`` gives
     an absent file locally.
@@ -458,6 +459,10 @@ def capsule_staging_directory(expected_digest: str) -> PurePosixPath:
     return PurePosixPath("/tmp") / f".ohlryn-capsule-{expected_digest}"
 
 
+def _staged_candidate(capsule_digest: str) -> PurePosixPath:
+    return capsule_staging_directory(capsule_digest) / _CANDIDATE_FILE
+
+
 def _expected_files(capsule_directory: Path, capsule: dict) -> dict[str, str]:
     expected = {"capsule.json": _sha256((capsule_directory / "capsule.json").read_bytes())}
     for relative, digest in payload_files(capsule).items():
@@ -746,22 +751,16 @@ def release_python(managed_root: PurePosixPath, capsule_digest: str) -> PurePosi
     return managed_root / "releases" / capsule_digest / "bin" / "python"
 
 
-#: Registry writes (``prepare``/``activate``) need a filesystem the managed
-#: root actually lives on, the same reason materializing does -- so they run
-#: on the target too, using the release that just proved it can import
-#: ``ohlryn`` at all rather than requiring any separate environment there.
-_PREPARE_SCRIPT = (
+_ACTIVATE_SCRIPT = (
     "import json,sys\n"
     "from pathlib import Path\n"
-    "from ohlryn.deployment import prepare\n"
-    "candidate = json.load(open(sys.argv[2]))\n"
-    "prepare(Path(sys.argv[1]), sys.argv[3], candidate)\n"
-)
-_ACTIVATE_SCRIPT = (
-    "import sys\n"
-    "from pathlib import Path\n"
-    "from ohlryn.deployment import activate\n"
-    "activate(Path(sys.argv[1]), sys.argv[2], sys.argv[3])\n"
+    "from ohlryn.deployment import activate,prepare\n"
+    "root,bot,digest=Path(sys.argv[1]),sys.argv[2],sys.argv[4]\n"
+    "candidate=json.loads(Path(sys.argv[3]).read_bytes())\n"
+    "if candidate.get('digest')!=digest:\n"
+    "    sys.exit(f'the staged candidate is not {digest}; another deploy replaced it')\n"
+    "prepare(root,bot,candidate)\n"
+    "activate(root,bot,digest)\n"
 )
 _ROLLBACK_SCRIPT = (
     "import sys\n"
@@ -784,34 +783,23 @@ _CONFIRM_ACTIVE_SCRIPT = (
 )
 
 
-def build_prepare_step(
-    server: ServerSettings,
-    python: PurePosixPath,
-    *,
-    managed_root: PurePosixPath,
-    bot: str,
-    remote_candidate_path: PurePosixPath,
-) -> Step:
-    argv = (
-        str(python),
-        "-c",
-        _PREPARE_SCRIPT,
-        managed_root.as_posix(),
-        remote_candidate_path.as_posix(),
-        bot,
-    )
-    return Step(f"register the candidate for {bot}", _remote(server, *argv))
-
-
 def build_activate_step(
     server: ServerSettings,
-    python: PurePosixPath,
     *,
     managed_root: PurePosixPath,
     bot: str,
+    capsule_digest: str,
     candidate_digest: str,
 ) -> Step:
-    argv = (str(python), "-c", _ACTIVATE_SCRIPT, managed_root.as_posix(), bot, candidate_digest)
+    argv = (
+        release_python(managed_root, capsule_digest).as_posix(),
+        "-c",
+        _ACTIVATE_SCRIPT,
+        managed_root.as_posix(),
+        bot,
+        _staged_candidate(capsule_digest).as_posix(),
+        candidate_digest,
+    )
     return Step(f"{ACTIVATE_LABEL} for {bot}", _remote(server, *argv))
 
 
@@ -879,9 +867,8 @@ def read_remote_candidate(
     return verify(json.loads(result.stdout))
 
 
-def build_candidate_deploy_plan(
+def build_candidate_shipment_plan(
     server: ServerSettings,
-    bot: str,
     capsule_directory: Path,
     candidate_path: Path,
     *,
@@ -889,19 +876,9 @@ def build_candidate_deploy_plan(
     python: str = "python3",
     uv: str = "uv",
 ) -> tuple[Step, ...]:
-    """Ship, materialize and register one candidate for one bot.
+    """Ship and materialize one candidate, leaving the bot's registry untouched.
 
-    Deliberately stops at ``prepare`` -- one bot's *pending* release -- and
-    does not activate it. Activating flips this bot's registry pointer to the
-    new release, which is a promise the release actually runs; a caller
-    activates only after its own check (``live doctor`` against this same
-    release) has passed, the same "ship, check, then restart" order the
-    bundle deploy holds to. See ``build_activate_step``.
-
-    Every step's argv is fixed before any of them run: the release path a
-    materialize will produce is computed from the capsule digest alone, so
-    the whole sequence -- transport, materialize, registry write -- is one
-    plan an operator reads in full before anything executes.
+    ``build_activate_step`` registers it once ``live doctor`` has passed.
     """
 
     capsule = read_artifact(capsule_directory / "capsule.json")
@@ -911,21 +888,14 @@ def build_candidate_deploy_plan(
         raise ValueError("candidate_path does not name a deployment-candidate")
     if candidate["capsule"]["digest"] != digest:
         raise ValueError("candidate does not describe this capsule")
-
     remote_directory = capsule_staging_directory(digest)
-    python_on_release = release_python(managed_root, digest)
-    # The sealed candidate travels in the same shipment. ``prepare`` verifies
-    # it again before registering anything; the shipment's own byte check
-    # catches a transport corruption first, with a clearer message.
-    steps = list(
-        build_shipment_steps(
+    return (
+        *build_shipment_steps(
             server,
             capsule_directory,
             remote_directory,
-            alongside={"candidate.json": candidate_path},
-        )
-    )
-    steps.append(
+            alongside={_CANDIDATE_FILE: candidate_path},
+        ),
         build_materialize_step(
             server,
             capsule_directory,
@@ -934,28 +904,17 @@ def build_candidate_deploy_plan(
             managed_root=managed_root,
             python=python,
             uv=uv,
-        )
+        ),
     )
-    steps.append(
-        build_prepare_step(
-            server,
-            python_on_release,
-            managed_root=managed_root,
-            bot=bot,
-            remote_candidate_path=remote_directory / "candidate.json",
-        )
-    )
-    return tuple(steps)
 
 
 __all__ = [
     "MATERIALIZE_STEP_LABEL",
     "build_activate_step",
-    "build_candidate_deploy_plan",
+    "build_candidate_shipment_plan",
     "build_confirm_active_step",
     "build_materialize_plan",
     "build_materialize_step",
-    "build_prepare_step",
     "build_rollback_step",
     "build_shipment_steps",
     "ship_files_step",

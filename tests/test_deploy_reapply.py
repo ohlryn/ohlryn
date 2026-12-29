@@ -168,7 +168,7 @@ def test_reapplying_the_active_candidate_restarts_it_without_a_registry_transiti
     assert receipt["status"] == "deployed"
     assert receipt["reapply"] is True
     assert [item["label"] for item in receipt["completed_steps"]] == labels
-    assert not any(label.startswith(("register the", "activate the")) for label in labels)
+    assert not any(label.startswith("register and activate") for label in labels)
     assert MATERIALIZE_STEP_LABEL not in labels
     assert not any(label.startswith("ship the capsule") for label in labels)
     doctor = labels.index("assemble the new release without running it")
@@ -323,7 +323,7 @@ def test_a_stale_pending_active_candidate_neither_blocks_reapply_nor_is_shown_as
     for output in (plan_output, apply_output):
         assert "left pending by an earlier apply" in output
     assert CONFIRM_LABEL in plan_output
-    assert "activate the candidate" not in plan_output
+    assert "register and activate" not in plan_output
     assert (
         "Ship environment -> check release -> confirm still active -> "
         "restart services -> verify running"
@@ -378,8 +378,7 @@ def test_a_candidate_that_is_not_active_keeps_the_register_and_activate_steps(
     labels = [step.label for step in plan.steps]
     assert plan.reapply is False
     assert MATERIALIZE_STEP_LABEL in labels
-    assert "register the candidate for bot_a" in labels
-    assert "activate the candidate for bot_a" in labels
+    assert "register and activate the candidate for bot_a" in labels
     assert CONFIRM_LABEL not in labels
     assert "restart the bot on the new release" in labels
     assert STAGE_UNIT_LABEL in labels

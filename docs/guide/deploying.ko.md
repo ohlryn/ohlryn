@@ -32,7 +32,7 @@ ohlryn deploy plan --deploy deploy.toml --bot demo
 
 복제하거나 이동한 뒤 `[paths].root`를 새 절대 경로로 바꾼다. `.gitignore`는 자격 증명·새 시세·후보 상태·출력·가상환경을 제외한다. 합성 데이터는 예제 재현을 위해 커밋한다. CLI가 `PATH`에 없으면 `uv tool update-shell`을 실행한다.
 
-후보는 CLI의 Git 커밋·wheel과 수집·실거래·운영 서버를 포함한 `ohlryn[deploy]`의 의존성 lock을 봉인한다. 브랜치를 확인한다. Editable CLI는 깨끗한 로컬 커밋을 쓰므로 원격 URL이 필요 없다. Wheel 설치는 `build-candidate --engine-source git+URL@FULL_40_CHARACTER_COMMIT`을 지정한다. 설치 로그는 `build-candidate --verbose`로 본다.
+후보는 CLI의 Git 커밋·wheel과 수집·실거래·운영 서버를 포함한 `ohlryn[deploy]`의 의존성 lock을 봉인한다. 프로젝트에 `uv.lock`이 있으면 [거기 적힌 패키지 버전](project-layout.md#후보의-패키지-버전)을 쓴다. 없으면 새로 고르고 1단계 출력에 표시한다. 버전을 고정하려면 `uv lock`을 실행하고 `uv.lock`을 커밋한다. 브랜치를 확인한다. Editable CLI는 깨끗한 로컬 커밋을 쓰므로 원격 URL이 필요 없다. Wheel 설치는 `build-candidate --engine-source git+URL@FULL_40_CHARACTER_COMMIT`을 지정한다. 설치 로그는 `build-candidate --verbose`로 본다.
 
 `--engine`은 `backtest`·`wfa`와 같이 검증 엔진을 고른다. `--engine rust`는 프로젝트에서 `ohlryn provider build`로 CLI에 빌드한 provider를 사용한다. `uv tool` CLI는 프로젝트를 설치하지 않는다.
 
@@ -83,15 +83,17 @@ jq '.stages[] | {name, seconds, outcome}' <candidate_root>/build-records/<record
 
 누락·알 수 없는·유효하지 않은 target 필드도 거절한다. Capsule·dependency·receipt의
 digest에는 원래 target을 유지하며 커널 변경 때문에 문서를 다시 봉인하지 않는다.
-Materialize/inspect는 payload·설치 의존성·wheel·launcher bytes를 계속 검증하고,
-restart는 기존 integrity-warning 정책을 유지한다.
+Materialize/inspect는 payload·설치 의존성·wheel·launcher bytes를 검증한다.
+릴리스를 시작할 때는 bootstrap, capsule 신원, target만 확인하고 설치된 파일은 다시 읽지
+않는다. 이전 버전으로 만든 릴리스는 자기 launcher를 그대로 쓰므로, 시작할 때마다 모든
+파일을 대조하고 다르면 멈추지 않고 알린다.
 
 이 동작은 capsule 안에 포함된 bootstrap에 속한다. 운영자 CLI를 업그레이드해도
 기존 release의 불변 bootstrap은 교체되지 않는다. 커널 변경을 거절하는 이전
 bootstrap의 release에는 새 후보를 빌드해 명시적으로 배포해야 한다.
 저장된 capsule·receipt·launcher를 직접 수정하지 않는다.
 
-릴리스는 `-B`로 실행하며 시작할 때 가져온 모듈을 컴파일합니다. 기존 패키지에 `"bytecode": "compiled"`가 있으면 배포·롤백 시 해당 패키지의 사전 컴파일 환경을 유지합니다. 표시가 없으면 같은 의존성의 미컴파일 환경을 재사용합니다.
+의존성은 환경을 설치할 때 한 번 컴파일합니다. 릴리스는 `-B`로 실행하므로 봇과 서버 명령은 컴파일된 파일을 읽기만 하고 새로 쓰지 않습니다. 새 패키지에는 `"bytecode": "compiled"` 표시가 붙고 이 표시는 환경 이름에 들어갑니다. 그래서 이런 패키지의 첫 배포는 환경을 새로 설치하고, 의존성이 같은 다음 배포부터 재사용합니다. 서버에 이미 있는 미컴파일 환경은 바꾸지 않으며, 표시가 없는 패키지는 그 환경으로 계속 배포·롤백합니다.
 
 `local`은 **실행 위치**이며 paper 거래나 testnet이 아니다. 조립된 봇은 기본적으로
 주문이 enabled이고 실거래 endpoint를 사용한다. environment 파일이 `ACCOUNT=paper`라고
@@ -287,6 +289,7 @@ allow_origin = "http://127.0.0.1:5173,http://localhost:5173"
 host = "ops@10.0.1.20"
 root = "/var/lib/ohlryn"
 ohlryn = "/opt/ohlryn/bin/ohlryn"
+keep_rollbacks = 3
 
 [bots.bot_a]
 server = "trading1"
@@ -441,8 +444,8 @@ ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest> --yes
 **원격 배포 순서**
 
 1. 패키지와 봉인된 후보, 검증 실행을 두 묶음으로 보냅니다. 대상에서 파일별 지문을 대조하고 환경 파일은 개별 검증합니다.
-2. 릴리스를 설치하고 `live doctor`를 실행합니다. 후보 활성화 후 서비스 설정을 `.before`에 백업하고 needrestart 제외를 확인합니다.
-3. **봇을 시작하는 배포는 첫 진입을 허용할 수 있습니다.** 재시작 직전에 처음 만든 런타임의 `uninitialized` 잠금만 해제합니다. `enabled = false`이거나 잠금을 읽지 못하면 해제하지 않습니다. 기존 사고는 해당 ID로 `live safety re-arm`해야 합니다. [안전 제어](live-safety.md#실행-중-안전-제어)
+2. 릴리스를 설치하고 `live doctor`를 실행합니다. 통과한 뒤에만 후보 등록과 활성화를 한 번에 하고, 서비스 설정을 `.before`에 백업하고 needrestart 제외를 확인합니다.
+3. **봇을 시작하는 배포는 첫 진입을 허용할 수 있습니다.** 재시작 직전에 처음 만든 런타임의 `uninitialized` 잠금만 해제합니다. 장부에 잠금 기록이 있는 봇은 Python을 띄우지 않고 넘어갑니다. `enabled = false`이거나 잠금을 읽지 못하면 해제하지 않습니다. 기존 사고는 해당 ID로 `live safety re-arm`해야 합니다. [안전 제어](live-safety.md#실행-중-안전-제어)
 
 **결과 확인**
 
@@ -489,6 +492,30 @@ ohlryn prune-candidates --deploy deploy.toml
 같은 명령은 `verify-runtime/`에서 남긴 candidate의 로컬 실행이 쓰지 않은 release, 엔진
 wheel, 의존성 환경을 만든 지 한 시간이 지나면 지운다. 빌드가 그 root를 쓰는 중이면
 그대로 두고 그렇다고 알린다.
+
+### 서버의 예전 실행 환경 지우기
+
+배포할 때마다 `<OHLRYN_ROOT>/runtime/`에 release가 하나씩 설치된다. 기본값에서는 아무것도
+지우지 않는다. `[servers.NAME]`에 `keep_rollbacks`를 적으면 봇마다 되돌릴 버전을 그 수만큼
+남긴다. 1 이상이어야 한다.
+
+새 버전이 기동하면 `deploy apply`가 배포한 봇의 되돌릴 버전을 최근 것부터 그 수만큼 남기고,
+서버의 어느 봇도 쓰지 않는 release, 의존성 환경, wheel을 지운 뒤 지운 수와 되찾은 크기를
+출력한다. 남기지 않은 버전은 `rollback`으로 고를 수 없다.
+
+- 실행 중이거나 대기 중인 버전과 다른 봇이 남긴 버전은 지우지 않는다. 다른 봇의 되돌릴
+  버전은 그 봇을 배포할 때까지 줄이지 않는다.
+- 설치한 지 한 시간이 안 된 release는 다음 배포 때까지 남긴다.
+- 이미 active인 candidate를 다시 적용하거나 `rollback`할 때는 지우지 않는다.
+- 정리에 실패하면 경고를 출력하고 배포는 성공으로 끝난다.
+- 기동에 실패한 버전도 되돌릴 버전 하나로 센다. 실패한 배포 뒤에도 그 전에 잘 돌던 버전이
+  남도록 2 이상을 권한다.
+
+이 봇에 다음 새 버전을 배포하면 무엇이 지워지고 크기가 얼마인지 바꾸지 않고 볼 수 있다.
+
+```bash
+ohlryn deploy cleanup-preview --deploy deploy.toml --bot bot_a
+```
 
 ## Reference 갱신
 

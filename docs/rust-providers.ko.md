@@ -39,7 +39,7 @@ Rust 전략은 crate 폴더 하나에 있고, 이 폴더가 곧 provider의 Pyth
 [project]
 name = "my-strategies"
 version = "0.1.0"
-dependencies = ["ohlryn", "my-strategies-strategies"]
+dependencies = ["ohlryn[deploy]", "my-strategies-strategies"]
 
 [tool.uv.workspace]
 members = ["crates/strategies"]

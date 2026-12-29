@@ -12,9 +12,27 @@ This file records user-facing changes to Ohlryn. It follows
   worst unresolved problem, log new problems at once, and log each recovery once.
 - `scripts/query_live_trace.py` reads gzip trace files and prints per-minute
   counts of routine work with `--rollups`.
+- `keep_rollbacks` under `[servers.NAME]` in `deploy.toml` makes `deploy apply`
+  remove old runtimes once the new version has started. It keeps that many
+  rollback versions of the deployed bot and everything other bots use. Without
+  the setting nothing is removed. `ohlryn deploy cleanup-preview` shows what the
+  next deploy would remove, and its size.
 
 ### Changed
 
+- `deploy apply` finishes sooner. New candidates compile their dependencies once,
+  when the environment is installed, and starting a release no longer compares
+  every installed file with its record; installing still does. The candidate is
+  registered and activated in one step after the assembly check, and a bot whose
+  safety latch is already recorded skips the arming step. The first deploy of a
+  new candidate installs its dependency environment once more. A changed file is
+  no longer reported at startup.
+- `build-candidate` in an `ohlryn.toml` project uses the package versions in the
+  project's `uv.lock` for both the local check and the server. It stops when the
+  lock is stale or lacks a package the candidate needs, and lists what to add.
+  Projects that list plain `ohlryn` need `uv add "ohlryn[deploy]"`; `ohlryn init`
+  now writes it. Without a `uv.lock`, versions are still chosen afresh and the
+  output says so.
 - Live traces combine routine successful work into per-minute rows and count
   history reads postponed by the request budget on their account audit. Closed
   trace files rotate at 16 MiB, are compressed, and are kept for 30 days within
@@ -30,6 +48,10 @@ This file records user-facing changes to Ohlryn. It follows
 
 ### Fixed
 
+- `build-candidate` includes stored open interest, taker volume and funding in the
+  data its local backtest reads. Before, a strategy that loads them, such as the
+  one in the `ohlryn init` demo, failed at the backtest. Files on the server are
+  not touched.
 - Portfolio rebalances close a dropped or flipped futures holding worth less
   than the exchange's minimum order value with a reduce-only order instead of
   keeping it. Both backtests follow the same rule, so results can change for
