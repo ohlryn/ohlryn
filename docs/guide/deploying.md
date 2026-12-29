@@ -478,8 +478,9 @@ package files have changed.
 Roll back to an earlier candidate or deploy a new one. Candidates on a server share
 package and engine directories, so what works depends on the error:
 
-- `payload digest mismatch` (settings or strategy source): another candidate has its own
-  copy.
+- `payload digest mismatch` (settings or strategy source): each capsule (code, settings
+  and packages) has one installed copy, shared by its candidates. Use a candidate with a
+  different capsule. One rebuilt from unchanged inputs is refused too.
 - A `dependencies/` directory (packages): use a candidate with different package versions, or
   roll back to one sealed with a backtest. A capsule-only candidate with the same
   packages is refused too.
