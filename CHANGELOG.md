@@ -12,6 +12,11 @@ This file records user-facing changes to Ohlryn. It follows
   worst unresolved problem, log new problems at once, and log each recovery once.
 - `scripts/query_live_trace.py` reads gzip trace files and prints per-minute
   counts of routine work with `--rollups`.
+- `keep_rollbacks` under `[servers.NAME]` in `deploy.toml` makes `deploy apply`
+  remove old runtimes once the new version has started. It keeps that many
+  rollback versions of the deployed bot and everything other bots use. Without
+  the setting nothing is removed. `ohlryn deploy cleanup-preview` shows what the
+  next deploy would remove, and its size.
 
 ### Changed
 

@@ -287,6 +287,7 @@ allow_origin = "http://127.0.0.1:5173,http://localhost:5173"
 host = "ops@10.0.1.20"
 root = "/var/lib/ohlryn"
 ohlryn = "/opt/ohlryn/bin/ohlryn"
+keep_rollbacks = 3
 
 [bots.bot_a]
 server = "trading1"
@@ -489,6 +490,30 @@ ohlryn prune-candidates --deploy deploy.toml
 같은 명령은 `verify-runtime/`에서 남긴 candidate의 로컬 실행이 쓰지 않은 release, 엔진
 wheel, 의존성 환경을 만든 지 한 시간이 지나면 지운다. 빌드가 그 root를 쓰는 중이면
 그대로 두고 그렇다고 알린다.
+
+### 서버의 예전 실행 환경 지우기
+
+배포할 때마다 `<OHLRYN_ROOT>/runtime/`에 release가 하나씩 설치된다. 기본값에서는 아무것도
+지우지 않는다. `[servers.NAME]`에 `keep_rollbacks`를 적으면 봇마다 되돌릴 버전을 그 수만큼
+남긴다. 1 이상이어야 한다.
+
+새 버전이 기동하면 `deploy apply`가 배포한 봇의 되돌릴 버전을 최근 것부터 그 수만큼 남기고,
+서버의 어느 봇도 쓰지 않는 release, 의존성 환경, wheel을 지운 뒤 지운 수와 되찾은 크기를
+출력한다. 남기지 않은 버전은 `rollback`으로 고를 수 없다.
+
+- 실행 중이거나 대기 중인 버전과 다른 봇이 남긴 버전은 지우지 않는다. 다른 봇의 되돌릴
+  버전은 그 봇을 배포할 때까지 줄이지 않는다.
+- 설치한 지 한 시간이 안 된 release는 다음 배포 때까지 남긴다.
+- 이미 active인 candidate를 다시 적용하거나 `rollback`할 때는 지우지 않는다.
+- 정리에 실패하면 경고를 출력하고 배포는 성공으로 끝난다.
+- 기동에 실패한 버전도 되돌릴 버전 하나로 센다. 실패한 배포 뒤에도 그 전에 잘 돌던 버전이
+  남도록 2 이상을 권한다.
+
+이 봇에 다음 새 버전을 배포하면 무엇이 지워지고 크기가 얼마인지 바꾸지 않고 볼 수 있다.
+
+```bash
+ohlryn deploy cleanup-preview --deploy deploy.toml --bot bot_a
+```
 
 ## Reference 갱신
 

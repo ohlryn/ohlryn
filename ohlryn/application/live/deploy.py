@@ -30,7 +30,7 @@ from ohlryn.application.root import runtime_id as runtime_id_for
 
 _TOP_LEVEL_FIELDS = frozenset({"schema_version", "repository", "monitor", "servers", "bots"})
 _MONITOR_FIELDS = frozenset({"host", "allow_origin"})
-_SERVER_FIELDS = frozenset({"host", "release_root", "ohlryn", "root"})
+_SERVER_FIELDS = frozenset({"host", "release_root", "ohlryn", "root", "keep_rollbacks"})
 _BOT_FIELDS = frozenset(
     {
         "server",
@@ -204,6 +204,7 @@ class ServerSettings:
     #: data is not part of what a release manages, and the release GC never
     #: has reason to walk into it.
     reference_root: PurePosixPath
+    keep_rollbacks: int | None = None
 
     @property
     def root(self) -> PurePosixPath:
@@ -486,6 +487,11 @@ def _read_server(name: str, value: object) -> ServerSettings:
         raise LiveConfigError(
             f"deploy manifest servers.{name}.root must not contain control characters"
         )
+    keep_rollbacks = server.get("keep_rollbacks")
+    if keep_rollbacks is not None and (type(keep_rollbacks) is not int or keep_rollbacks < 1):
+        raise LiveConfigError(
+            f"deploy manifest servers.{name}.keep_rollbacks must be a whole number of 1 or more"
+        )
     host = _text(server.get("host"), f"deploy manifest servers.{name}.host")
     return ServerSettings(
         name=name,
@@ -502,6 +508,7 @@ def _read_server(name: str, value: object) -> ServerSettings:
         ),
         managed_root=resolved_root / "runtime",
         reference_root=resolved_root / "reference",
+        keep_rollbacks=keep_rollbacks,
     )
 
 

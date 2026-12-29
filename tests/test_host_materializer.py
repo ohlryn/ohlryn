@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 from functools import partial
 
@@ -174,8 +175,11 @@ def test_warm_install_and_engine_only_update_reuse_dependencies(tmp_path):
     root = tmp_path / "runtime"
     before = materialize_capsule(source, root, expected_digest=first["digest"])
     inode = Path(before["dependency_environment"]).stat().st_ino
+    marker = root / "releases" / first["digest"] / ".complete.json"
+    os.utime(marker, (0, 0))
     warm = materialize_capsule(source, root, expected_digest=first["digest"])
     assert warm["dependency_cache_hit"] is True
+    assert marker.stat().st_mtime > 0
     second_source, second = capsule(tmp_path, "second")
     after = materialize_capsule(second_source, root, expected_digest=second["digest"])
     assert after["dependency_environment"] == before["dependency_environment"]

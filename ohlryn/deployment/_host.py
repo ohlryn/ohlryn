@@ -539,6 +539,10 @@ def _take_lease(root: Path, lease: str, capsule: dict) -> None:
         os.utime(layer / ".complete.json")
 
 
+def _restart_unclaimed_age(release: Path) -> None:
+    os.utime(release / ".complete.json")
+
+
 def _layers(root: Path, capsule: dict) -> list[Path]:
     """Every layer one capsule's release runs from, the release included."""
     venv, wheel, release = _paths(root, capsule)
@@ -678,6 +682,7 @@ def materialize(
             result = inspect_release(release, expected_digest=expected_digest)
             for layer in layers:
                 _seal(layer)
+            _restart_unclaimed_age(release)
             if lease is not None:
                 _take_lease(root, lease, capsule)
             return result
@@ -720,6 +725,7 @@ def materialize(
         if release.exists():
             result = inspect_release(release, expected_digest=expected_digest)
             _seal(release)
+            _restart_unclaimed_age(release)
             if lease is not None:
                 _take_lease(root, lease, capsule)
             return {**result, "dependency_cache_hit": cache_hit}

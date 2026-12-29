@@ -20,11 +20,21 @@ def uv_environment() -> dict[str, str]:
 
 
 def bootstrap_bytes() -> bytes:
+    return _standalone_archive("_host", ("integrity.py", "target.py", "_host.py", "_inspect.py"))
+
+
+def cleanup_archive_bytes() -> bytes:
+    return _standalone_archive(
+        "gc", ("integrity.py", "target.py", "_host.py", "registry.py", "gc.py")
+    )
+
+
+def _standalone_archive(entry_module: str, names: tuple[str, ...]) -> bytes:
     contents = {
-        "__main__.py": b"from bootstrap._host import main\nmain()\n",
+        "__main__.py": f"from bootstrap.{entry_module} import main\nmain()\n".encode(),
         "bootstrap/__init__.py": b"",
     }
-    for name in ("integrity.py", "target.py", "_host.py", "_inspect.py"):
+    for name in names:
         contents["bootstrap/" + name] = Path(__file__).with_name(name).read_bytes()
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:

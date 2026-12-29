@@ -312,6 +312,7 @@ allow_origin = "http://127.0.0.1:5173,http://localhost:5173"
 host = "ops@10.0.1.20"
 root = "/var/lib/ohlryn"
 ohlryn = "/opt/ohlryn/bin/ohlryn"
+keep_rollbacks = 3
 
 [bots.bot_a]
 server = "trading1"
@@ -538,6 +539,32 @@ The same command removes from `verify-runtime/` every release, engine wheel and
 dependency environment no kept candidate's local run used, once it is an hour
 old. While a build is using that root it is left as it is and the command says
 so.
+
+### Remove old runtimes from the server
+
+Each deploy installs a release under `<OHLRYN_ROOT>/runtime/`. By default none is
+removed. Set `keep_rollbacks` under `[servers.NAME]` to the number of rollback
+versions to keep for each bot, 1 or more.
+
+After a new version has started, `deploy apply` keeps that many of the deployed
+bot's most recent rollback versions, removes the releases, dependency
+environments and wheels no bot on the server uses, and prints how many went and
+the space freed. Dropped versions can no longer be selected by `rollback`.
+
+- Running and pending versions, and everything other bots keep, stay. Other
+  bots' rollback versions are not reduced until those bots are deployed.
+- Releases installed within the last hour stay until a later deploy.
+- Reapplying the active candidate and `rollback` remove nothing.
+- If the cleanup fails, the deploy still succeeds and prints a warning.
+- A version whose start failed also counts as a rollback version. Keep 2 or more
+  so that an earlier working version remains after a failed deploy.
+
+See what the bot's next new version would remove, and its size, without
+changing anything:
+
+```bash
+ohlryn deploy cleanup-preview --deploy deploy.toml --bot bot_a
+```
 
 ## Keep references fresh
 
