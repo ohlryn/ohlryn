@@ -36,6 +36,8 @@ This file records user-facing changes to Ohlryn. It follows
   runs that declare `min_notional`.
 - A live rebalance that has to keep a holding outside its target ends
   `INCOMPLETE` and names it instead of reporting `COMPLETE`.
+- Two first candidate builds started at once against a new store no longer fail
+  with `refuse unmanaged runtime root`; one waits for the other.
 
 ## [0.1.0a1]
 
