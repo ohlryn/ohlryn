@@ -49,7 +49,7 @@ steps. These commands do not start a live bot, contact an exchange, or deploy.
 | 1. Prepare capsule | Reuses the engine commit’s wheel in `engine-builds/`. Changed bytes and editable installs trigger a rebuild. |
 | 2. Check local inputs | Checks existing files without downloading. |
 | 3. Backtest locally | Reuses `verify-runtime/` when the engine and dependencies match. |
-| 4. Verify target | Updates server data only after local success. No remote backtest or live bot changes. |
+| 4. Prepare server data | Checks that the server holds the market data the candidate reads and adds only what is missing. Installs nothing, imports no strategy and changes no bot. |
 | 5. Seal | Check elapsed time, candidate digest, dates, days, trades, return, CAGR and MDD. These are historical results. |
 
 On failure, read the stage, cause and next action. The candidate stays unsealed. Test checkpoint resume separately in your strategy project with `ohlryn candidate-resume-check`.
@@ -372,7 +372,7 @@ inside a local capsule, on a snapshot of the local data root resolved from
 `ohlryn.toml` (or `OHLRYN_ROOT` when set). Missing local candles or funding fail
 the build; this step does not download or copy market data from the server.
 
-The server's data check is stricter than the local one about *why* a series is
+A download on the server is stricter than the local check about *why* a series is
 incomplete, with one exception. For a strategy that declares
 `live.instrument_universe`, the fixed `instruments` are only a historical
 snapshot: live trades what the exchange lists as trading.
@@ -388,8 +388,7 @@ such as ICP's 2022-09 daily candles).
 Any other incompleteness (a span never
 requested, a failed request, data not yet downloaded) still fails, an instrument
 any fixed strategy also uses is never excluded, and a universe strategy left
-with no instrument fails. Excluded instruments contribute no files to the
-server data fingerprint.
+with no instrument fails. The candidate records excluded instruments as `excluded`.
 
 The server acquires only the public candles and funding of a `binance` or
 `bybit` candidate. What it does not -- a stock's bars, `data.sources` layers,
@@ -397,11 +396,11 @@ macro series, dividend ledgers, `signal_inputs` -- it reads from stores a keyed
 refresh keeps, and before a bot first runs there it holds none, with no vendor
 key to fetch them.
 
-So each such input the server lacks is **seeded** from the
-frozen local file the local backtest read: copied by `scp`, its bytes checked
-against the local digest, and placed only where nothing is yet. One the server
-already holds is left as it is; from then on the bot's own reference refresh
-keeps it current with the keys in its environment file.
+So each such input the server lacks is **sent** from the frozen local file the
+local backtest read: shipped in one archive, its bytes checked against the local
+digest, and placed only where nothing is yet. One the server already holds is
+left as it is; from then on the bot's own reference refresh keeps it current
+with the keys in its environment file.
 
 A selector-only strategy states no list at all. The build resolves its members
 once, from the local data root's candles and preserved classification
@@ -418,23 +417,36 @@ release beside the bot document (see [Reference artifacts](../reference-artifact
 
 Remote and local capsules must match on engine commit, wheel bytes, strategy source, bot document and dependency lock. Platform-specific dependencies and digests are recorded separately.
 
-- **Transfer** — Verify the SSH archive in `<OHLRYN_ROOT>/verify-incoming/` and remove it after the build.
-- **Install** — Recheck file digests on disk before installing under `verify-runtime/`. Reuse matching dependencies and leave the live `runtime/` untouched.
-- **Verify** — Fill missing Binance and Bybit candles and funding under `<OHLRYN_ROOT>/data`. Check strategy imports (60-second limit) and fingerprints. The default start is 2017-01-01, subject to listing dates. Market data stays on the server.
-- **Clean up** — Remove unleased releases and unreferenced wheels and layers after seven unused days. Keep all layers if any release cannot be classified.
+A build installs no runtime on the server. Stage 4 checks the candles and funding the candidate's settings read under `<OHLRYN_ROOT>/data`.
 
-The candidate records `local-performance-target-smoke` evidence: the actual
-local execution capsule, original run manifest, local data fingerprint, and the
-separate server data fingerprint/time plus target installation/import check.
-This proves common code and target startup checks; **it does not prove a full
-backtest under the target Linux dependency combination**, nor equal local/server
-data or performance. `deploy plan` displays those sources and limits.
+- **Window** — From the configured start (2017-01-01 by default, subject to listing dates) through the last candle the local backtest read, with no holes. A file that covers less counts as missing. The bot's reference refresh adds later candles.
+- **Nothing missing** — The stage ends without downloading or sending anything.
+- **Something missing** — A release already deployed on the server downloads the missing Binance and Bybit candles and funding.
+- **No deployed release, or the download fails** — The files the local backtest read are sent. Candles the server already holds are merged, not removed. The build fails if data is still missing.
+
+The candidate records `local-performance-server-data` evidence: the actual local
+execution capsule, original run manifest, local data fingerprint, and when the
+server's market data was checked, with one result per file.
+
+| Result | Meaning |
+| --- | --- |
+| `complete` | The whole window the settings read is there. |
+| `backtest-window` | The window the local backtest read is there. Nothing on the server attests an earlier start, or that the source was asked for all funding. |
+| `present` | An input the server does not download. Only its existence was checked, not its window. |
+| `excluded` | The source confirmed it cannot be filled. |
+
+**This evidence covers no server installation, no strategy import and no backtest
+under the target Linux dependencies.** `deploy apply` installs the release and
+loads the strategies while the old bot runs, and leaves that bot running if either
+fails. `deploy plan` displays those sources and limits. Candidates built by earlier
+versions keep their `local-performance-target-smoke` evidence and deploy and roll
+back as before.
 
 An intact local run is reused when its local capsule and data digest match.
-Changing only server data refreshes the server evidence and seals a new candidate
+Every build checks the server's market data again and records it in a new candidate
 without repeating the local backtest. Pruned or corrupt local artifacts require
 a new run. Both the CLI and the selected engine wheel must support this evidence
-contract; a target running an older engine is rejected by the import check.
+contract; a candidate that an older `--engine-source` engine cannot read is not stored.
 Local-only bots retain the existing same-capsule verification path.
 
 `deploy plan` is an **optional, read-only preview** of the manifest, local candidates and remote registry. `deploy apply` shows the same review and rechecks the server before asking for confirmation.
@@ -568,6 +580,21 @@ changing anything:
 ```bash
 ohlryn deploy cleanup-preview --deploy deploy.toml --bot bot_a
 ```
+
+### Remove the check runtimes earlier builds left
+
+Earlier versions of `build-candidate` installed runtimes under
+`<OHLRYN_ROOT>/verify-runtime/` on the server. Nothing uses them now. Look at the
+size first, then remove them with `--yes`. The deployed `runtime/` is not touched.
+
+```bash
+ohlryn deploy remove-check-runtime --deploy deploy.toml --bot bot_a
+ohlryn deploy remove-check-runtime --deploy deploy.toml --bot bot_a --yes
+```
+
+`--bot` only selects the server. The command refuses, and says why, when a build of
+an earlier version used the directory within the last day or it holds files no
+build made.
 
 ## Keep references fresh
 

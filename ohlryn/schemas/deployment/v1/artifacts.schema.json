@@ -497,7 +497,82 @@
       ],
       "additionalProperties": false
     },
+    "server-data": {
+      "type": "object",
+      "properties": {
+        "checked_at": {
+          "type": "string",
+          "minLength": 1
+        },
+        "files": {
+          "type": "object",
+          "additionalProperties": {
+            "enum": [
+              "complete",
+              "backtest-window",
+              "present",
+              "excluded"
+            ]
+          }
+        },
+        "downloaded": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        },
+        "sent": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "checked_at",
+        "files",
+        "downloaded",
+        "sent"
+      ],
+      "additionalProperties": false
+    },
     "local-verification": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/target-smoke-verification"
+        },
+        {
+          "$ref": "#/$defs/server-data-verification"
+        }
+      ]
+    },
+    "server-data-verification": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "const": "local-performance-server-data"
+        },
+        "execution_capsule": {
+          "$ref": "#/$defs/runtime-capsule"
+        },
+        "local_inputs": {
+          "$ref": "#/$defs/market-inputs"
+        },
+        "server_data": {
+          "$ref": "#/$defs/server-data"
+        }
+      },
+      "required": [
+        "mode",
+        "execution_capsule",
+        "local_inputs",
+        "server_data"
+      ],
+      "additionalProperties": false
+    },
+    "target-smoke-verification": {
       "type": "object",
       "properties": {
         "mode": {

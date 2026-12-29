@@ -18,8 +18,17 @@ This file records user-facing changes to Ohlryn. It follows
   the setting nothing is removed. `ohlryn deploy cleanup-preview` shows what the
   next deploy would remove, and its size.
 
+- `ohlryn deploy remove-check-runtime` shows, and with `--yes` removes, the runtimes
+  earlier builds left under `verify-runtime/` on the server.
+
 ### Changed
 
+- `build-candidate` no longer installs a runtime or imports strategies on the
+  server. It checks that the server holds the market data the candidate reads, and
+  adds data only when some is missing. The candidate and `deploy plan` record just
+  that. Installation and strategy imports are checked by `deploy apply` before the
+  old bot stops, as before; that check now also loads the operator server.
+  Candidates built earlier still deploy and roll back.
 - `deploy apply` finishes sooner. New candidates compile their dependencies once,
   when the environment is installed, and starting a release no longer compares
   every installed file with its record; installing still does. The candidate is
@@ -48,6 +57,8 @@ This file records user-facing changes to Ohlryn. It follows
 
 ### Fixed
 
+- A first deploy to a new server that fails before its release is installed no
+  longer makes every later deploy fail with `refuse unmanaged runtime root`.
 - `build-candidate` includes stored open interest, taker volume and funding in the
   data its local backtest reads. Before, a strategy that loads them, such as the
   one in the `ohlryn init` demo, failed at the backtest. Files on the server are

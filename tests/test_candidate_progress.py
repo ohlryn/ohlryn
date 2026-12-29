@@ -96,7 +96,7 @@ def test_verbose_lines_say_how_far_into_the_stage_they_came():
 
     output = io.StringIO()
     progress = CandidateProgress("demo", stream=output, tty=False, verbose=True)
-    progress.start(4, "Verify target")
+    progress.start(4, "Checking server market data")
     progress.event(
         {"location": "local", "activity": "Shipping capsule to server", "status": "step"}
     )
@@ -292,13 +292,13 @@ def test_cli_completion_leads_with_the_verdict_then_the_backtest_then_what_next(
         "ohlryn.application.live.deploy.load_deploy_manifest", lambda _path: manifest
     )
     local = {"data_digest": "local-digest", "files": {"one": "abc", "two": "def"}}
-    server_inputs = {"data_digest": "server-digest", "files": {"one": "abc", "two": "xyz"}}
+    server_data = {"files": {"one": "complete"}, "downloaded": [], "sent": []}
 
     def build(_bot, *, server, progress, **_options):
         progress.start(1, "Checking target environment")
         progress.done(1, "engine wheel reused", engine_wheel="reused")
         return BuiltCandidate(
-            "capsule-digest", "candidate-digest", _summary(12, -8, 1234), local, server_inputs
+            "capsule-digest", "candidate-digest", _summary(12, -8, 1234), local, server_data
         )
 
     monkeypatch.setattr("ohlryn.application.live.build_candidate.build_candidate_for_bot", build)
@@ -323,17 +323,12 @@ def test_cli_completion_leads_with_the_verdict_then_the_backtest_then_what_next(
     assert "Candidate: candidate-digest\n" in verbose
     assert "Capsule: capsule-digest\n" in verbose
     assert "  Local: 2 files · local-digest\n" in verbose
-    assert "  Normal: 1 of 2 files differ" in verbose
+    assert "  server market data checked: 1 file; nothing added\n" in verbose
     assert "Full report metrics:" in verbose
     assert "cagr: 12 percent" in verbose
 
-    # Files that exist on one side only are worth a look by default.
-    server_inputs = {"data_digest": "server-digest", "files": {"one": "abc"}}
-    assert main(argv) == 0
-    assert "  Check: 1 of 2 files exist on only one side" in capsys.readouterr().out
-
     records = sorted((tmp_path / "build-records").iterdir())
-    assert len(records) == 3
+    assert len(records) == 2
     record = json.loads(records[0].read_text())
     assert record["kind"] == "candidate-build-record"
     assert record["status"] == "succeeded"

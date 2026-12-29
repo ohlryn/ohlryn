@@ -461,10 +461,11 @@ def build_parser() -> argparse.ArgumentParser:
     deploy.add_argument(
         "deploy_action",
         nargs="?",
-        choices=("plan", "apply", "history", "cleanup-preview"),
+        choices=("plan", "apply", "history", "cleanup-preview", "remove-check-runtime"),
         help=(
-            "Choose read-only planning, deployment, remote registry history, or a read-only "
-            "look at what the next deploy would remove."
+            "Choose read-only planning, deployment, remote registry history, a read-only "
+            "look at what the next deploy would remove, or removal of the runtimes earlier "
+            "builds installed on the server only to check them (a preview without --yes)."
         ),
     )
     deploy.add_argument("--deploy", dest="manifest", type=Path, help=_DEPLOY_HELP)
@@ -1173,6 +1174,10 @@ def run_live_doctor_command(args: argparse.Namespace) -> int:
     except _live_boundary_errors() as exc:
         print(f"live error: {exc}", file=sys.stderr)
         return 2
+    if "OHLRYN_RUNTIME_CAPSULE_DIGEST" in os.environ:
+        import ohlryn.server.app
+        import ohlryn.server.deployment
+        import ohlryn.server.service  # noqa: F401
     healthy, lines = check_live_config(
         inputs.config,
         live=inputs.live,
@@ -2301,12 +2306,12 @@ def run_deploy_dispatch_command(args: argparse.Namespace) -> int:
         args.deploy_parser.print_help()
         return 0
     if args.bot is None:
-        print(
-            "deploy error: --bot is required for plan, apply and cleanup-preview", file=sys.stderr
-        )
+        print("deploy error: --bot is required for every action except history", file=sys.stderr)
         return 2
     if args.deploy_action == "cleanup-preview":
         return run_deploy_cleanup_preview_command(args)
+    if args.deploy_action == "remove-check-runtime":
+        return run_deploy_remove_check_runtime_command(args)
     if args.deploy_action == "plan":
         return run_deploy_plan_command(args)
     if args.candidate is None:
@@ -2530,6 +2535,30 @@ def run_deploy_cleanup_preview_command(args: argparse.Namespace) -> int:
         print(f"deploy cleanup-preview error: {exc}", file=sys.stderr)
         return 2
     print("\n".join(cleanup_preview_lines(report, keep=server.keep_rollbacks)))
+    return 0
+
+
+def run_deploy_remove_check_runtime_command(args: argparse.Namespace) -> int:
+    import subprocess
+
+    from ohlryn.application.live.deploy import load_deploy_manifest
+    from ohlryn.application.live.remote_cleanup import check_runtime_lines, clean_check_runtime
+
+    if args.candidate is not None:
+        print("deploy remove-check-runtime error: --candidate does not apply", file=sys.stderr)
+        return 2
+    _route_diagnostics_to_stderr()
+    try:
+        manifest = load_deploy_manifest(args.manifest)
+        bot = manifest.bot(args.bot)
+        if bot.is_local:
+            raise ValueError(f"bots.{bot.name} is local and has no server to clean")
+        assert bot.server is not None  # noqa: S101 - non-local bots name a server
+        report = clean_check_runtime(manifest.server(bot.server), remove=args.yes)
+    except _live_boundary_errors() + (OSError, subprocess.SubprocessError, ValueError) as exc:
+        print(f"deploy remove-check-runtime error: {exc}", file=sys.stderr)
+        return 2
+    print("\n".join(check_runtime_lines(report)))
     return 0
 
 
@@ -3011,10 +3040,9 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
     from ohlryn.application.live.candidate_progress import CandidateProgress
     from ohlryn.application.live.deploy import load_deploy_manifest
     from ohlryn.application.live.operator_summary import (
-        data_needs_a_look,
-        data_relation_line,
         full_performance_lines,
         performance_table,
+        server_data_sentence,
         short_digest,
     )
 
@@ -3070,18 +3098,15 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
         )
     for line in performance_table([(None, built.summary)]):
         print(line)
-    local, remote = built.local_inputs, built.server_inputs
-    if local is not None and remote is not None and data_needs_a_look(local, remote):
-        print(data_relation_line(local, remote, indent="  "))
     if args.verbose:
         print(f"Candidate: {built.candidate_digest}")
         print(f"Capsule: {built.capsule_digest}")
         print("Market data:")
-        for place, inputs in (("Local", local), ("Server", remote)):
-            if inputs is not None:
-                print(f"  {place}: {len(inputs['files'])} files · {inputs['data_digest']}")
-        if local is not None and remote is not None:
-            print(data_relation_line(local, remote, indent="  "))
+        local = built.local_inputs
+        if local is not None:
+            print(f"  Local: {len(local['files'])} files · {local['data_digest']}")
+        if built.server_data is not None:
+            print(f"  {server_data_sentence(built.server_data)}")
         print("Full report metrics:")
         for line in full_performance_lines(built.summary):
             print(line)

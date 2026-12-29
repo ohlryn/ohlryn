@@ -585,6 +585,17 @@ def test_live_doctor_answers_for_a_config_without_reaching_a_venue(
     assert "demo-secret" not in out
 
 
+def test_a_deployed_release_that_cannot_load_its_server_fails_the_doctor(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = tmp_path / "bot.json"
+    monkeypatch.setenv("OHLRYN_RUNTIME_CAPSULE_DIGEST", "a" * 64)
+    monkeypatch.setitem(sys.modules, "ohlryn.server.app", None)
+
+    with pytest.raises(ImportError):
+        main(["live", "doctor", "--config", str(config)])
+
+
 @pytest.mark.usefixtures("demo_credentials")
 def test_live_doctor_reports_a_supported_limit_policy_without_opening_the_venue(
     tmp_path: Path, monkeypatch, capsys

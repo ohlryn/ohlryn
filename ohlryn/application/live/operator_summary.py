@@ -187,6 +187,26 @@ def data_relation_line(
     return f"{indent}Same files and contents on both sides"
 
 
+def server_data_sentence(server_data: Mapping[str, Any]) -> str:
+    files = server_data["files"]
+    downloaded, sent = len(server_data["downloaded"]), len(server_data["sent"])
+    excluded = sum(status == "excluded" for status in files.values())
+    window_only = sum(status == "backtest-window" for status in files.values())
+    noun = "file" if len(files) == 1 else "files"
+    parts = [f"server market data checked: {count(len(files))} {noun}"]
+    if not downloaded and not sent:
+        parts.append("nothing added")
+    if downloaded:
+        parts.append(f"{count(downloaded)} completed by server download")
+    if sent:
+        parts.append(f"{count(sent)} sent from local")
+    if window_only:
+        parts.append(f"{count(window_only)} known to cover only what the local backtest read")
+    if excluded:
+        parts.append(f"{count(excluded)} excluded")
+    return "; ".join(parts)
+
+
 def data_needs_a_look(local: Mapping[str, Any], server: Mapping[str, Any]) -> bool:
     """Whether the two sides prepared different file sets -- the one case to show."""
 

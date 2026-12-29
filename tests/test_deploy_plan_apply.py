@@ -348,7 +348,7 @@ def test_legacy_deploy_syntax_is_rejected_without_building(
 def test_bare_deploy_shows_subcommand_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["deploy"]) == 0
     output = capsys.readouterr().out
-    assert "{plan,apply,history,cleanup-preview}" in output
+    assert "{plan,apply,history,cleanup-preview,remove-check-runtime}" in output
     assert "--candidate" in output
 
 

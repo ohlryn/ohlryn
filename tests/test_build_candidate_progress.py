@@ -33,12 +33,12 @@ def _stand_ins(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, kept: bool) -
     def runtime(_root):
         yield tmp_path / "verify-runtime"
 
-    def verify(_server, _capsule, *, progress, outcome, **_kwargs):
-        outcome["environment"] = "reused" if kept else "installed"
-        outcome["seeded"] = 0 if kept else 2
-        for index, status in enumerate(("unchanged", "updated"), start=1):
-            progress.event({"activity": "series", "status": status, "current": index, "total": 2})
-        return {"inputs": _INPUTS}
+    def server_data(_server, _bot, _data, *, progress):
+        return {
+            "files": {"a": "complete", "b": "complete"},
+            "downloaded": [] if kept else ["a"],
+            "sent": [] if kept else ["b"],
+        }
 
     store = SimpleNamespace(
         using_verify_runtime=runtime,
@@ -80,7 +80,7 @@ def _stand_ins(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, kept: bool) -
         "read_seedable": lambda _directory: (),
         "_only_run_directory": lambda _output: tmp_path / "run",
         "_require_backend": lambda *_args: None,
-        "verify_capsule_over_ssh": verify,
+        "prepare_server_market_data": server_data,
         "seal_candidate": lambda *_args, **_kwargs: {"digest": "8" * 64},
         "summarize_run": lambda _directory: {"reports": []},
     }.items():
@@ -117,19 +117,15 @@ def test_a_first_build_says_what_it_built_and_installed(
         "[2/5] Check local inputs    Done in Ns · 2 local files checked; nothing downloaded",
         "[3/5] Run local backtest    Done in Ns · local backtest ran (no earlier run of this "
         "capsule on this data)",
-        "[4/5] Verify target         Done in Ns · server check environment installed; imports "
-        "checked; server files: 1 unchanged, 1 updated; 2 seeded from local",
+        "[4/5] Prepare server data   Done in Ns · server market data checked: 2 files; "
+        "1 completed by server download; 1 sent from local",
         "[5/5] Seal candidate        Done in Ns · Candidate sealed locally",
     ]
     assert [stage["outcome"] for stage in record["stages"]] == [
         {"engine_wheel": "built", "packages": "resolved", "local_environment": "installed"},
         {"files": 2, "downloaded": 0},
         {"local_run": "ran"},
-        {
-            "server_environment": "installed",
-            "server_files": {"unchanged": 1, "updated": 1},
-            "seeded": 2,
-        },
+        {"checked": 2, "downloaded": 1, "sent": 1},
         {"sealed": True},
     ]
     assert all(isinstance(stage["seconds"], float) for stage in record["stages"])
@@ -145,6 +141,6 @@ def test_a_second_build_says_what_it_reused(
         "(project has no uv.lock); local check environment reused"
     )
     assert done[2].endswith("reused the verified local run (same capsule and data)")
-    assert "server check environment reused; imports checked" in done[3]
+    assert done[3].endswith("server market data checked: 2 files; nothing added")
     assert "seeded" not in done[3]
     assert record["stages"][2]["outcome"] == {"local_run": "reused"}

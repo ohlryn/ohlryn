@@ -276,3 +276,44 @@ def test_native_implementation_digest_reads_only_rust_backends_with_a_digest():
     assert native_implementation_digest({"name": "a.rust", "version": "1"}) is None
     assert native_implementation_digest({"name": "a.python", "version": "1+ab"}) is None
     assert native_implementation_digest(None) is None
+
+
+def server_data_candidate_document(**changes):
+    document = local_candidate_document()
+    verification = document["verification"]
+    del verification["target_check"]
+    verification["mode"] = "local-performance-server-data"
+    verification["server_data"] = {
+        "checked_at": "2026-09-30T00:00:00Z",
+        "files": {"demo/BTC_USDT-1h.feather": "complete"},
+        "downloaded": [],
+        "sent": [],
+        **changes,
+    }
+    return document
+
+
+def test_server_data_evidence_seals_without_a_target_receipt():
+    candidate = seal(server_data_candidate_document())
+    assert verify(candidate) == candidate
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"files": {"../outside": "complete"}},
+        {"files": {"demo/a.feather": "short"}},
+        {"sent": ["demo/unchecked.feather"]},
+        {"checked_at": "2026-09-30T00:00:00+09:00"},
+    ],
+)
+def test_server_data_evidence_refuses_what_was_not_checked(changes):
+    with pytest.raises(ValueError):
+        seal(server_data_candidate_document(**changes))
+
+
+def test_evidence_cannot_mix_an_install_check_with_server_data():
+    document = server_data_candidate_document()
+    document["verification"]["target_check"] = target_check(document["capsule"])
+    with pytest.raises(ValueError):
+        seal(document)

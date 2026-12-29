@@ -364,6 +364,22 @@ def test_verification_is_said_once_and_data_only_when_it_needs_a_look() -> None:
     assert odd[2].startswith("  Check: 1 of 2 files exist on only one side")
 
 
+def test_a_candidate_without_a_server_install_check_does_not_claim_one() -> None:
+    lines = deploy_receipt._verification_lines(
+        {
+            "verification": {
+                "local_inputs": {"files": {"a": "1"}},
+                "server_data": {"files": {"a": "complete"}, "downloaded": [], "sent": []},
+            }
+        }
+    )
+    assert lines == [
+        "Verification: local backtest; no server backtest",
+        "  When built, server market data checked: 1 file; nothing added",
+        "  apply installs and assembles this release on the server before the old bot stops",
+    ]
+
+
 def test_an_active_candidate_this_store_no_longer_holds_cannot_be_compared(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -655,43 +655,6 @@ def test_a_release_imports_its_dependencies_from_recorded_bytecode(tmp_path):
     assert compiled == "[]"
 
 
-def test_a_check_leases_its_release_and_releasing_keeps_it_for_the_next_build(tmp_path):
-    import shutil
-    import sys
-    from pathlib import Path
-
-    from ohlryn.deployment.materialize import bootstrap_command
-
-    source, manifest = capsule(tmp_path)
-    root = tmp_path / "verify-runtime"
-    lease = "c" * 32
-
-    def bootstrap(*arguments):
-        command = bootstrap_command(
-            source, expected_digest=manifest["digest"], python=sys.executable, arguments=arguments
-        )
-        return json.loads(subprocess.check_output(command, text=True, stderr=subprocess.PIPE))
-
-    uv = shutil.which("uv")
-    materialized = bootstrap(
-        "materialize", "--capsule", str(source), "--root", str(root),
-        "--digest", manifest["digest"], "--uv", uv, "--lease", lease,
-    )  # fmt: skip
-    leased = json.loads((root / "leases" / f"{lease}.json").read_bytes())
-    assert leased == {"capsule_digest": manifest["digest"]}
-
-    released = bootstrap("release", "--root", str(root), "--lease", lease)
-
-    assert released["removed"] == {"releases": 0, "wheels": 0, "dependencies": 0}
-    assert not (root / "leases" / f"{lease}.json").exists()
-    assert Path(materialized["release"]).is_dir()
-    again = bootstrap(
-        "materialize", "--capsule", str(source), "--root", str(root),
-        "--digest", manifest["digest"], "--uv", uv, "--lease", "d" * 32,
-    )  # fmt: skip
-    assert again["dependency_cache_hit"] is True
-
-
 def test_a_release_whose_layer_was_removed_is_materialized_again_not_just_inspected(tmp_path):
     import shutil
     from pathlib import Path
