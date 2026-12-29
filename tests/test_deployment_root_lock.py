@@ -19,6 +19,7 @@ def _enter(root: Path) -> None:
 def test_a_second_first_use_waits_while_the_first_adopts_an_empty_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    first_thread = threading.current_thread()
     second_waits_or_ends = threading.Event()
     second: list = []
     link, flock = _host.os.link, fcntl.flock
@@ -36,7 +37,7 @@ def test_a_second_first_use_waits_while_the_first_adopts_an_empty_root(
         link(source, target)
 
     def flock_announcing_second(descriptor, operation) -> None:
-        if second:
+        if threading.current_thread() is not first_thread:
             second_waits_or_ends.set()
         flock(descriptor, operation)
 
