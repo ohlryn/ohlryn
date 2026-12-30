@@ -26,6 +26,7 @@ CLOSED_CANDLE_ONLY = "closed-candle-only"
 NEXT_SESSION_OPEN = "next_session_open"
 IMMEDIATE = "immediate"
 AFTER_CLOSE_FILLS = (NEXT_SESSION_OPEN, IMMEDIATE)
+LONGEST_SESSION = timedelta(hours=6, minutes=30)
 _TIMEFRAME = re.compile(r"[1-9][0-9]*[smhdw]\Z")
 #: A ticker as the store files it, the schema's ``dividends`` item pattern.
 _DIVIDEND_SYMBOL = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
@@ -181,6 +182,12 @@ class StrategyDataRequirements:
         """The declared history depth for one of this strategy's timeframes."""
 
         return self.required_history_bars[timeframe]  # type: ignore[index]
+
+    def stored_history_bars_for(self, timeframe: str) -> int:
+        if timeframe != self.session_bars_from:
+            return self.history_bars_for(timeframe)
+        candles_per_session = -(-LONGEST_SESSION // parse_timeframe(timeframe))
+        return (self.history_bars_for(self.primary_timeframe) + 1) * candles_per_session
 
 
 def normalize_history_bars(

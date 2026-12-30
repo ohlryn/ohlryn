@@ -420,8 +420,9 @@ Remote and local capsules must match on engine commit, wheel bytes, strategy sou
 A build installs no runtime on the server. Stage 4 checks the candles and funding the candidate's settings read under `<OHLRYN_ROOT>/data`.
 
 - **Window** — From the configured start (2017-01-01 by default, subject to listing dates) through the last candle the local backtest read, with no holes. A file that covers less counts as missing. The bot's reference refresh adds later candles.
-- **Nothing missing** — The stage ends without downloading or sending anything.
+- **Nothing missing** — The stage ends without downloading or sending anything. When the server holds every candle the local backtest read but fewer consecutive ones than the strategy's `required_history_bars`, the bot's first decision could be short of history, so the server downloads once to see whether the exchange has earlier candles. If it has none, that is recorded in `.origin-answer.json` beside the candle file and later builds do not download again.
 - **Something missing** — A release already deployed on the server downloads the missing Binance and Bybit candles and funding.
+- **The first candle, when the listing falls inside it** — The server's download starts with the first candle that opens after the listing, so it cannot fill this one. It is a real candle the local backtest read, so it is sent from the local files, with any funding settled inside it. Values the server already holds are not changed. The build fails if any other candle is still missing after the download.
 - **No deployed release, or the download fails** — The files the local backtest read are sent. Candles the server already holds are merged, not removed. The build fails if data is still missing.
 
 The candidate records `local-performance-server-data` evidence: the actual local
