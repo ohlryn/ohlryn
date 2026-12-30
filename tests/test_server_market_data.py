@@ -423,11 +423,21 @@ def test_a_hole_the_backtest_did_not_have_is_not_hidden_by_an_equal_count(make_l
         lab.prepare()
 
 
-def test_a_hole_the_backtest_also_had_is_not_asked_for_again(make_lab) -> None:
-    lab = make_lab(start=None, history_bars=3)
-    _store(lab.local, _BBB, _candles_without("2024-01-01T05"))
+@pytest.mark.parametrize(
+    ("history_bars", "downloads"),
+    [(45, 0), (47, 0), (72, 1)],
+    ids=["inside the needed history", "exactly enough candles", "too few candles since listing"],
+)
+def test_a_hole_the_backtest_also_had_is_not_asked_for_again(
+    make_lab, history_bars: int, downloads: int
+) -> None:
+    lab = make_lab(start=None, history_bars=history_bars)
+    for root in (lab.local, lab.exchange):
+        _store(root, _BBB, _candles_without("2024-01-01T05"))
     lab.deploy_a_release()
     lab.hold(_AAA, _BBB, _VENDOR)
 
-    assert lab.prepare()["files"][_BBB] == "backtest-window"
-    assert lab.downloads() == 0
+    for _ in range(3):
+        assert lab.prepare()["files"][_BBB] == "backtest-window"
+
+    assert lab.downloads() == downloads

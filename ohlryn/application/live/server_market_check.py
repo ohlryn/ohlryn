@@ -124,15 +124,10 @@ def may_lack_history(
     data_root: Path, wanted: Mapping[str, Any], read_opens: Callable[[Path], list[int]]
 ) -> bool:
     path, step = data_root / wanted["name"], wanted["step"]
-    held = {moment for moment in read_opens(path) if moment <= wanted["last"]}
-    earliest = wanted["last"]
-    while earliest - step in held:
-        earliest -= step
-    if (wanted["last"] - earliest) // step + 1 >= wanted["history_bars"]:
+    held = [moment for moment in read_opens(path) if moment <= wanted["last"]]
+    if len(held) >= wanted["history_bars"] or held[0] - step < wanted["start"]:
         return False
-    if earliest - step < wanted["start"]:
-        return False
-    return not _origin_has_nothing_before(path, wanted["start"], earliest)
+    return not _origin_has_nothing_before(path, wanted["start"], held[0])
 
 
 def _origin_has_nothing_before(path: Path, start: int, earliest: int) -> bool:
