@@ -111,11 +111,7 @@ def _requirements(
         requirements = strategy_data_requirements(entry)
         live = entry.get("live") or {}
         timeframes = requirements.stored_timeframes
-        pairs = (
-            {_instrument_id(item) for item in entry["instruments"]}
-            if "instruments" in entry
-            else set(membership[entry["id"]])
-        )
+        pairs = _strategy_pairs(entry, membership)
         if live.get("instrument_universe"):
             universes.append(pairs)
         else:
@@ -127,6 +123,25 @@ def _requirements(
         if enabled:
             funded.update(pair for pair in pairs if ":" in pair)
     return sorted(candles), funded, universes, fixed
+
+
+def _strategy_pairs(entry: Mapping[str, Any], membership: Mapping[str, Sequence[str]]) -> set[str]:
+    if "instruments" in entry:
+        return {_instrument_id(item) for item in entry["instruments"]}
+    return set(membership[entry["id"]])
+
+
+def _history_bars(
+    document: dict, membership: Mapping[str, Sequence[str]]
+) -> dict[tuple[str, str], int]:
+    longest: dict[tuple[str, str], int] = {}
+    for entry in document["strategies"]:
+        requirements = strategy_data_requirements(entry)
+        for timeframe in requirements.stored_timeframes:
+            bars = requirements.stored_history_bars_for(timeframe)
+            for pair in _strategy_pairs(entry, membership):
+                longest[pair, timeframe] = max(longest.get((pair, timeframe), 0), bars)
+    return longest
 
 
 def _signal_files(document: dict, data_dir: Path) -> set[Path]:
@@ -734,6 +749,7 @@ class AcquiredSeries:
     start: datetime
     last: datetime
     optional: bool
+    history_bars: int = 0
 
 
 def acquired_series(
@@ -763,12 +779,14 @@ def acquired_series(
                 series,
                 start=min(series.start, earlier.start),
                 optional=series.optional and earlier.optional,
+                history_bars=max(series.history_bars, earlier.history_bars),
             )
         found[name] = series
 
     if _host_acquires(data):
         candles, funded, universes, fixed = _requirements(document, universe_membership)
         skippable = set().union(*universes) - fixed
+        history = _history_bars(document, universe_membership)
         venue = data["exchange"]
         for pair, timeframe in candles:
             step = _timeframe_step(timeframe)
@@ -776,7 +794,7 @@ def acquired_series(
                 pair, timeframe, data_dir=data_dir, exchange=venue, market_type="crypto"
             )
             window = {"start": start, "last": end - step, "optional": pair in skippable}
-            add(path, pair, "candles", step, **window)
+            add(path, pair, "candles", step, history_bars=history[pair, timeframe], **window)
         for pair in sorted(funded):
             path = resolve_series_file(
                 pair, "8h", "funding_rate", data_dir=data_dir, exchange=venue
@@ -789,7 +807,8 @@ def acquired_series(
             pair, timeframe, data_dir=data_dir, exchange=exchange, market_type="crypto"
         )
         signal_start = _signal_start(data, start, timeframe, bars)
-        add(path, pair, "candles", step, start=signal_start, last=end - step, optional=False)
+        window = {"start": signal_start, "last": end - step, "optional": False}
+        add(path, pair, "candles", step, history_bars=bars, **window)
     return list(found.values())
 
 

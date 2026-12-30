@@ -171,7 +171,6 @@ from ohlryn.strategy.schedule_metadata import (
     runtime_only_schedule_keys,
 )
 from ohlryn.strategy_data import IMMEDIATE
-from ohlryn.warmup import resolve_warmup_budget
 
 logger = logging.getLogger("ohlryn.live")
 
@@ -1233,19 +1232,7 @@ class LiveStrategyDriver:
         signal nothing, on a run that reports success.
         """
 
-        source = self._requirements.session_bars_from
-        budget = resolve_warmup_budget(
-            self._requirements.primary_timeframe,
-            self._requirements.informative_timeframes,
-            self._requirements.required_history_bars,
-        )
-        if timeframe == source:
-            # Session candles are counted in sessions; each takes as many
-            # source candles as the longest session spans, and one more
-            # session stands for the one still being written.
-            per_session = -(-_LONGEST_SESSION // parse_timeframe(source))
-            return (budget[self._requirements.primary_timeframe] + 1) * per_session + 1
-        return budget[timeframe] + 1
+        return self._requirements.stored_history_bars_for(timeframe) + 1
 
     async def _prefetch(self) -> None:
         """Fill every declared timeframe once, and refuse one the venue lacks.
@@ -5870,9 +5857,6 @@ class _SessionClock:
         return next_open(self.calendar, self.close_of(opened)).astimezone(UTC)
 
 
-#: The longest a session runs, and the longest from one session's close to the
-#: next one's -- a holiday on either side of a weekend.
-_LONGEST_SESSION = timedelta(hours=6, minutes=30)
 _LONGEST_SESSION_GAP = timedelta(days=5)
 
 

@@ -76,6 +76,11 @@ This file records user-facing changes to Ohlryn. It follows
   runs that declare `min_notional`.
 - A live rebalance that has to keep a holding outside its target ends
   `INCOMPLETE` and names it instead of reporting `COMPLETE`.
+- `build-candidate` no longer fails with `server market data incomplete` when the
+  server lacks only the first candle an instrument was listed in, or the funding
+  settled inside it. Both are sent from the local files.
+- `build-candidate` no longer downloads all market data again on every build when the
+  server already holds what the candidate reads.
 - Two first candidate builds started at once against a new store no longer fail
   with `refuse unmanaged runtime root`; one waits for the other.
 

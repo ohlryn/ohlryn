@@ -22,9 +22,9 @@ from ohlryn.application.live.deploy import ServerSettings
 from ohlryn.application.live.remote_materialize import ship_files_step
 from ohlryn.application.live.server_market_check import (
     ABSENT,
-    BACKTEST_WINDOW,
     SHORT,
     UNREAD,
+    holes,
     judge,
     read_open_seconds,
     sha256,
@@ -70,21 +70,28 @@ def prepare_server_market_data(
         sent += connection.send({name: (data.frozen / name, None) for name in absent_files})
 
     refusal = None
-    to_download = _named(
-        wanted,
-        found,
-        kinds={"candles", "funding"},
-        statuses=_LACKING | ({BACKTEST_WINDOW} if found.release else frozenset()),
-    )
+    to_download = [
+        *_named(wanted, found, kinds={"candles", "funding"}, statuses=_LACKING),
+        *found.may_lack_history,
+    ]
     downloaded = False
     if to_download and found.release:
         connection.say("Downloading missing market data on the server")
-        refusal = connection.fill(found.release, data)
+        refusal = connection.fill(found.release, data, wanted)
         downloaded = refusal is None
     if absent_files or (to_download and found.release):
         found = connection.survey(bot, wanted)
 
     lacking = _named(wanted, found, kinds={"candles", "funding"}, statuses=_LACKING)
+    if lacking and downloaded:
+        connection.say("Checking for listing candles the download leaves out")
+        copied, wanted = _send_backtest_series(
+            connection, data, wanted, found, lacking, only_listing_candle=True
+        )
+        if copied:
+            sent += copied
+            found = connection.survey(bot, wanted)
+            lacking = _named(wanted, found, kinds={"candles", "funding"}, statuses=_LACKING)
     excluded = {name for name in lacking if downloaded and name in optional}
     lacking = [name for name in lacking if name not in excluded]
     if lacking and not downloaded:
@@ -118,6 +125,7 @@ def prepare_server_market_data(
 class _Survey:
     release: str | None
     statuses: Mapping[str, str]
+    may_lack_history: Sequence[str]
 
 
 class _Connection:
@@ -142,9 +150,11 @@ class _Connection:
                 "source": self._source,
             },
         )
-        return _Survey(answer["release"], answer["statuses"])
+        return _Survey(answer["release"], answer["statuses"], answer["may_lack_history"])
 
-    def fill(self, release: str, data: CandidateMarketData) -> str | None:
+    def fill(
+        self, release: str, data: CandidateMarketData, wanted: Sequence[Mapping[str, Any]]
+    ) -> str | None:
         try:
             self._run(
                 "fill",
@@ -152,6 +162,8 @@ class _Connection:
                     "release": release,
                     "document": data.config.read_text(encoding="utf-8"),
                     "membership": dict(data.membership),
+                    "series": list(wanted),
+                    "source": self._source,
                 },
             )
         except subprocess.CalledProcessError as exc:
@@ -243,6 +255,7 @@ def _wanted_series(
     }
     for series in acquired:
         first_allowed, last_allowed = series.start.timestamp(), series.last.timestamp()
+        step = int(series.step.total_seconds())
         opens = [
             moment
             for moment in read_open_seconds(data.frozen / series.name)
@@ -254,12 +267,15 @@ def _wanted_series(
         wanted[series.name] = {
             "name": series.name,
             "kind": series.kind,
-            "step": int(series.step.total_seconds()),
+            "step": step,
             "start": int(first_allowed),
             "last": opens[-1],
             "backtest_first": opens[0],
             "backtest_last": opens[-1],
             "backtest_count": len(opens),
+            "backtest_holes": holes(opens, step) if series.kind == "candles" else [],
+            "listing_candle_close": opens[0] + (step if series.kind == "candles" else 0),
+            "history_bars": series.history_bars,
             "sha256": data.files[series.name],
         }
     _bound_funding_by_candles(wanted, acquired)
@@ -280,6 +296,9 @@ def _bound_funding_by_candles(
         if candles:
             entry = wanted[funding.name]
             entry["start"] = min(candle["backtest_first"] for candle in candles)
+            entry["listing_candle_close"] = min(
+                candle["listing_candle_close"] for candle in candles
+            )
             entry["last"] = max(candle["last"] + candle["step"] for candle in candles)
 
 
@@ -303,11 +322,15 @@ def _send_backtest_series(
     wanted: Sequence[dict[str, Any]],
     found: _Survey,
     lacking: Sequence[str],
+    *,
+    only_listing_candle: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     entries = {entry["name"]: entry for entry in wanted}
     held = [name for name in lacking if found.statuses[name] != ABSENT]
     outgoing: dict[str, tuple[Path, str | None]] = {
-        name: (data.frozen / name, None) for name in lacking if name not in held
+        name: (data.frozen / name, None)
+        for name in lacking
+        if name not in held and not only_listing_candle
     }
     with tempfile.TemporaryDirectory(prefix="ohlryn-server-series-") as scratch:
         on_server, merged = Path(scratch) / "server", Path(scratch) / "merged"
@@ -315,6 +338,10 @@ def _send_backtest_series(
             connection.fetch(held, on_server)
         for name in held:
             server_file = on_server / name
+            if only_listing_candle and not _lacks_only_the_listing_candle(
+                data.frozen / name, server_file, entries[name]
+            ):
+                continue
             accepted = server_file
             if judge(on_server, entries[name], read_open_seconds) == SHORT:
                 accepted = merged / name
@@ -323,6 +350,15 @@ def _send_backtest_series(
             entries[name] = {**entries[name], "sha256": sha256(accepted)}
         sent = connection.send(outgoing) if outgoing else []
     return sent, list(entries.values())
+
+
+def _lacks_only_the_listing_candle(local: Path, server: Path, wanted: Mapping[str, Any]) -> bool:
+    missing = {
+        moment
+        for moment in read_open_seconds(local)
+        if wanted["backtest_first"] <= moment <= wanted["backtest_last"]
+    } - set(read_open_seconds(server))
+    return bool(missing) and max(missing) < wanted["listing_candle_close"]
 
 
 def _merge(kind: str, local: Path, server: Path, output: Path) -> None:
