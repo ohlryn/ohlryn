@@ -69,7 +69,8 @@ def require_sealed_release(
 def _refusal(candidate: dict[str, Any], reason: str) -> LiveVerificationError:
     return LiveVerificationError(
         f"this process is not the sealed candidate {candidate['digest'][:12]}: {reason}; "
-        "build and deploy a candidate of what is about to trade"
+        "how to recover depends on what differs: see 'Seal without a backtest' "
+        "in docs/guide/deploying.md"
     )
 
 
