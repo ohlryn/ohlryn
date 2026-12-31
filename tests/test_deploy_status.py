@@ -223,12 +223,13 @@ def test_a_restart_followed_by_a_start_by_hand_is_still_found(
 def test_a_server_reboot_counts_as_an_automatic_restart(
     server: _StatusServer, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    server.booted = time.time() - 600
     server.runs()
     server.runs_for(60)
-    uptime = time.clock_gettime(time.CLOCK_MONOTONIC)
-    server.log("an entry from the boot before", ago=uptime + 7200, unit="other.service")
 
-    code, report = _status_json(server, capsys, *_since(uptime + 3600))
+    code, report = _status_json(server, capsys, *_since(300))
+    assert (code, report["automatic_restarts"]) == (0, 0)
+    code, report = _status_json(server, capsys, *_since(3600))
     assert (code, report["automatic_restarts"]) == (1, 1)
 
 
