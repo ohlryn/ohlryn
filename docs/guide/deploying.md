@@ -513,6 +513,7 @@ ohlryn deploy plan --deploy deploy.toml --bot bot_a
 ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest>
 ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest> --verbose
 ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest> --show-commands
+ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest> --json
 ```
 
 `deploy apply` requires an already verified `--candidate DIGEST`. It reads the
@@ -535,6 +536,33 @@ previous `plan` is not a saved execution.
 ```bash
 ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest>
 ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest> --yes
+```
+
+**What the bot already runs decides what `apply` does.** `plan` and `apply` read the installed unit, its release and the process on the server, and compare them with the candidate by content: engine files, the whole strategy folder, packages, and settings including the environment file. A different digest or commit alone is not a change.
+
+| Bot on the server | `apply` | To do it anyway |
+| --- | --- | --- |
+| Runs the same content | Changes nothing and exits 0. The registry keeps the candidate it had | `--restart` |
+| Is stopped or failed | Refuses with exit 2 | `--start` |
+| Runs a strategy the new settings do not name | Refuses with exit 2 and names it | `--remove-strategies` |
+| Has a release that cannot be read | Refuses with exit 2, since a removed strategy would go unnoticed | `--remove-strategies` |
+| Its state cannot be read | Refuses with exit 2 | Fix the cause first |
+
+A first deployment needs none of these. A process started before its unit was last installed counts as changed, so retrying a deploy that stopped before the restart restarts the bot.
+
+`plan --candidate <digest> --json` prints the comparison as one JSON object. `running` is `null` when the state is unknown, and `refusals` lists why `apply` would refuse with the same options. `part` is `engine`, `strategies`, `packages`, `settings`, `service`, `bot` (first deployment) or `unknown`. A plan with refusals still exits 0.
+
+```json
+{
+  "active_candidate": "<digest>",
+  "bot": "bot_a",
+  "candidate": "<digest>",
+  "changed": true,
+  "changes": [{"detail": "strategies/sample.py", "part": "strategies"}],
+  "refusals": [],
+  "running": true,
+  "server": "prod"
+}
 ```
 
 **To change only environment files or the service unit**, select the active candidate again. `plan` and `apply` show the reapply steps.

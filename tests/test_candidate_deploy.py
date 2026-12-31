@@ -1078,6 +1078,10 @@ def _deploy_cli_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
         lambda *_args: None,
     )
+    monkeypatch.setattr(
+        "ohlryn.application.live.running_bot.read_running_bot",
+        lambda *_args: {"state": "active", "boot": "enabled", "unit": None},
+    )
     return manifest, plan, candidate
 
 

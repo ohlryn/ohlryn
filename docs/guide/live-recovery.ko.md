@@ -147,7 +147,8 @@ candidate에는 배포용 불변 snapshot만 담긴다. Candidate 선택은 mani
 6. 재시작한 뒤 같은 unit 프로세스가 active를 유지한 채 run이 시작 완료(복구 통과, 모든 전략
    시작)를 출력할 때까지 기다린다.
 
-이미 활성인 candidate를 다시 적용하면 1·2단계를 건너뛰고, 4단계에서 활성화 대신 그
+이미 같은 내용을 돌리는 봇은 `--restart` 없이는 다시 켜지 않고, 멈춘 봇은 `--start` 없이는
+켜지 않는다([배포](deploying.md)). 그 밖에 이미 활성인 candidate를 다시 적용하면 1·2단계를 건너뛰고, 4단계에서 활성화 대신 그
 candidate가 아직 활성인지 확인한다. 환경 파일과 unit만 다시 설치하고 재시작하며 registry는
 바꾸지 않는다.
 
