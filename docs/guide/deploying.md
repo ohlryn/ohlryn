@@ -609,7 +609,7 @@ ohlryn deploy status --deploy deploy.toml --bot bot_a --candidate <digest> --sin
 | 1 | `problems` is not empty: the bot is not running, does not run the candidate, restarted by itself or logged errors |
 | 2 | No problem was found, but `unverified` names something that could not be checked, such as an unreachable server. Invalid options and settings also exit 2, with only a message on stderr |
 
-- `--candidate` defaults to the registered candidate. A different digest with the same content passes, as in `plan`. That comparison needs the candidate in the local store.
+- `--candidate` defaults to the registered candidate. A different digest with the same content passes, as in `plan`. That comparison needs the candidate in the local store. If the content cannot be compared, `changed` is `null` and the reason is in `unverified`.
 - `--since` takes a UTC time ending in `Z`. Without it, errors count from the start of the current process, and automatic restarts from the last start by hand or by a deploy.
 - Automatic restarts are those systemd made after a failure. A server reboot after `--since` counts too.
 - `errors` counts the bot's journal lines at ERROR or CRITICAL. The lines themselves are not printed.

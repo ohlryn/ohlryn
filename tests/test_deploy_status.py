@@ -25,6 +25,7 @@ from test_deploy_running_bot import (
 )
 
 from ohlryn.cli import main
+from ohlryn.deployment import local_store
 
 _JOURNALCTL = """\
 #!{python}
@@ -47,6 +48,7 @@ class _StatusServer(_Server):
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         super().__init__(tmp_path, monkeypatch)
         self.reachable = True
+        self.drops_content_read = False
         self.journal = tmp_path / "journal.jsonl"
         self.journal.touch()
         self.command("sudo", '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n')
@@ -81,6 +83,9 @@ class _StatusServer(_Server):
             if kwargs.get("check"):
                 raise subprocess.CalledProcessError(255, argv, stderr="no route")
             return subprocess.CompletedProcess(argv, 255, stdout="", stderr="no route to server\n")
+        reads_content = argv[0] == "ssh" and argv[2].endswith(f"/{_UNIT}")
+        if reads_content and self.drops_content_read:
+            return subprocess.CompletedProcess(argv, 255, stdout="", stderr="connection reset\n")
         return super().__call__(argv, **kwargs)
 
     def status(self, *extra: str) -> int:
@@ -169,15 +174,80 @@ def test_a_candidate_apply_left_alone_as_the_same_content_is_not_a_problem(
     assert (code, report["changed"], report["changes"]) == (0, False, [])
 
 
-def test_a_candidate_missing_from_this_machine_is_still_another_candidate(
+def _drop_the_content_read(server: _StatusServer) -> None:
+    server.drops_content_read = True
+
+
+def _break_the_release(server: _StatusServer) -> None:
+    next(server.root.glob("releases/*/capsule.json")).write_text("{")
+
+
+def _lose_the_local_candidate(server: _StatusServer) -> None:
+    store = server.manifest.bot("bot_a").candidate_root
+    assert store is not None
+    local_store.candidate_path(store, server.candidate["digest"]).unlink()
+
+
+@pytest.mark.parametrize(
+    ("breaks", "reason"),
+    [
+        (_drop_the_content_read, "connection reset"),
+        (_break_the_release, "cannot read what the bot runs"),
+        (_lose_the_local_candidate, "no candidate published"),
+    ],
+)
+def test_content_that_cannot_be_compared_is_unverified_not_different(
+    server: _StatusServer, capsys: pytest.CaptureFixture[str], breaks, reason: str
+) -> None:
+    server.runs(_same_code_from_another_commit)
+    server.runs_for(1800)
+    breaks(server)
+
+    code, report = _status_json(server, capsys, "--candidate", server.candidate["digest"])
+    assert (code, report["running"], report["changed"]) == (2, True, None)
+    assert (report["changes"], report["problems"]) == ([], [])
+    assert reason in report["unverified"][0]
+
+
+def test_a_known_difference_stands_when_the_rest_cannot_be_compared(
     server: _StatusServer, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    server.runs()
+    server.runs(_same_code_from_another_commit)
     server.runs_for(1800)
+    server.service("active", boot="disabled", started_ago=1800)
+    _break_the_release(server)
 
-    code, report = _status_json(server, capsys, "--candidate", "d" * 64)
+    code, report = _status_json(server, capsys, "--candidate", server.candidate["digest"])
     assert (code, report["changed"]) == (1, True)
-    assert "cannot be compared" in report["changes"][0]["detail"]
+    assert [change["part"] for change in report["changes"]] == ["settings"]
+    assert "cannot read what the bot runs" in report["unverified"][0]
+
+
+@pytest.mark.parametrize(
+    ("edit", "changed", "problems"),
+    [(_same_code_from_another_commit, False, 1), (_other_engine, True, 2)],
+)
+def test_a_stopped_bot_is_called_another_candidate_only_by_its_content(
+    server: _StatusServer, capsys: pytest.CaptureFixture[str], edit, changed: bool, problems: int
+) -> None:
+    server.runs(edit)
+    server.runs_for(1800, state="inactive")
+
+    code, report = _status_json(server, capsys, "--candidate", server.candidate["digest"])
+    assert (code, report["running"], report["changed"]) == (1, False, changed)
+    assert len(report["problems"]) == problems
+    assert "not running (inactive)" in report["problems"][0]
+
+
+def test_an_unreadable_registry_does_not_make_the_asked_candidate_different(
+    server: _StatusServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server.runs(_same_code_from_another_commit)
+    server.runs_for(1800)
+    (server.root / "registry" / "bot_a.json").write_text("{")
+
+    code, report = _status_json(server, capsys, "--candidate", server.candidate["digest"])
+    assert (code, report["changed"], report["problems"]) == (2, False, [])
 
 
 def test_a_process_older_than_its_unit_leaves_the_candidate_unverified(

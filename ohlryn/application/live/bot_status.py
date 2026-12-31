@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from ohlryn.application.live.deploy import DeployManifest, ServerSettings
+from ohlryn.application.live.deploy import BotDeployment, DeployManifest, ServerSettings
 from ohlryn.application.live.errors import LiveApplicationError
 from ohlryn.application.live.operator_summary import count, short_digest
 from ohlryn.application.live.remote_materialize import (
@@ -20,7 +20,7 @@ from ohlryn.application.live.rollout import build_deploy_plan
 from ohlryn.application.live.running_bot import (
     Change,
     bot_now_line,
-    compare_with_running,
+    compare_installed_content,
     read_bot_health,
 )
 from ohlryn.backtest._validation import SpecValidationError
@@ -107,13 +107,17 @@ def read_bot_status(
     changes: tuple[Change, ...] = ()
     if expected is None:
         unverified.append("no registered candidate to check the bot against")
-    elif _INSTALLED_CANDIDATE.findall(health["unit"])[:1] != [expected]:
-        changes = _changes_from_candidate(manifest, server, bot_name, candidate, active)
-        changed = bool(changes)
     elif running and not health["process_runs_unit"]:
         unverified.append("the process has not run the installed unit, so its candidate is unknown")
-    else:
+    elif _INSTALLED_CANDIDATE.findall(health["unit"])[:1] == [expected]:
         changed = False
+    else:
+        changes, unread_content = _content_changes(manifest, bot, server, expected)
+        if unread_content is not None:
+            unverified.append(
+                f"another candidate is installed and its content was not compared: {unread_content}"
+            )
+        changed = True if changes else None if unread_content else False
     if changed:
         problems.append("the bot does not run the candidate")
 
@@ -140,30 +144,19 @@ def read_bot_status(
     )
 
 
-def _changes_from_candidate(
-    manifest: DeployManifest,
-    server: ServerSettings,
-    bot_name: str,
-    candidate: str | None,
-    active: str | None,
-) -> tuple[Change, ...]:
-    if candidate is None:
-        return (Change("service", "the installed unit is not the registered candidate's"),)
-    bot = manifest.bot(bot_name)
+def _content_changes(
+    manifest: DeployManifest, bot: BotDeployment, server: ServerSettings, candidate: str
+) -> tuple[tuple[Change, ...], str | None]:
     try:
         plan = build_deploy_plan(
             manifest,
-            bot_name,
+            bot.name,
             environment_files=() if bot.environment_file is None else (bot.environment_file,),
             candidate_digest=candidate,
-            active_candidate_digest=active,
         )
+        return compare_installed_content(bot, server, plan)
     except (OSError, ValueError, LiveApplicationError, SpecValidationError) as exc:
-        detail = f"another candidate is installed and its content cannot be compared: {exc}"
-        return (Change("unknown", detail),)
-    return compare_with_running(
-        bot, server, plan, active_candidate=active, start=True, remove_strategies=True
-    ).changes
+        return (), str(exc)
 
 
 def _known(value: int | None) -> str:
