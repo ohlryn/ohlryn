@@ -31,6 +31,12 @@ from ohlryn.deployment.integrity import dependency_graph
 
 _UNIT = "ohlryn-bot-a.service"
 _RUNNING_CANDIDATE = "c" * 64
+_WITH_SERVER_CLOCK = """\
+import sys, time
+booted, source = float(sys.argv.pop(1)), sys.argv.pop(1)
+time.clock_gettime = lambda _clock: time.time() - booted
+exec(compile(source, "running.py", "exec"), {"__name__": "__main__"})
+"""
 
 
 def _sha(path: Path) -> str:
@@ -44,6 +50,7 @@ class _Server:
         self.units = tmp_path / "units"
         self.units.mkdir()
         self.python = sys.executable
+        self.booted = time.time() - 86400
         self.calls: list[str] = []
         store, self.candidate = _candidate(tmp_path)
         self.capsule_directory = local_store.capsule_directory(
@@ -67,11 +74,13 @@ class _Server:
         monkeypatch.setattr("ohlryn.application.live.deploy.check_deployments", lambda _: [])
         self.service("inactive", boot="")
 
-    def service(self, state: str, *, boot: str = "enabled", started_ago: float = 0.0) -> None:
-        started = int((time.clock_gettime(time.CLOCK_MONOTONIC) - started_ago) * 1_000_000)
+    def service(
+        self, state: str, *, boot: str = "enabled", started_ago: float = 0.0, restarts: int = 0
+    ) -> None:
+        started = int((time.time() - self.booted - started_ago) * 1_000_000)
         self.shown.write_text(
             f"ActiveState={state}\nUnitFileState={boot}\nNeedDaemonReload=no\n"
-            f"ExecMainStartTimestampMonotonic={started}\n"
+            f"ExecMainStartTimestampMonotonic={started}\nNRestarts={restarts}\n"
         )
 
     def runs(self, edit: Callable[[Path, dict], None] = lambda _payload, _capsule: None) -> None:
@@ -112,8 +121,10 @@ class _Server:
         if argv[2].startswith("test -e ") and "/registry/" in argv[2]:
             return self._run(("sh", "-c", argv[2]), **kwargs)
         words = shlex.split(argv[2])
-        if words[0] == "python3" and words[-1] == str(self.units / _UNIT):
-            return self._run((self.python, *words[1:]), **kwargs)
+        if words[0] == "python3" and str(self.units / _UNIT) in words:
+            isolated, command, source, *arguments = words[1:]
+            clocked = (_WITH_SERVER_CLOCK, str(self.booted), source)
+            return self._run((self.python, isolated, command, *clocked, *arguments), **kwargs)
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     @property
@@ -355,4 +366,4 @@ def test_json_is_only_for_a_plan_of_one_candidate(
     server: _Server, capsys: pytest.CaptureFixture[str], action: str
 ) -> None:
     assert server.deploy(action, "--json") == 2
-    assert "--json is only valid with plan --candidate" in capsys.readouterr().err
+    assert "--json is only valid with plan --candidate or status" in capsys.readouterr().err

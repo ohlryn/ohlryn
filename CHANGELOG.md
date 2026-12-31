@@ -31,6 +31,10 @@ This file records user-facing changes to Ohlryn. It follows
 - `ohlryn deploy plan --candidate DIGEST --json` prints what differs from the running
   bot, whether it runs, and why `deploy apply` would refuse.
 
+- `ohlryn deploy status --bot NAME` checks a deployed bot at any later time without changing
+  it: whether it is up, runs the candidate, restarted by itself or logged errors, since
+  `--since` if given. It exits 1 on a problem and 2 when something could not be verified.
+
 ### Changed
 
 - `deploy apply` compares the candidate with what the bot runs. It leaves a bot that

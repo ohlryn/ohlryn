@@ -170,6 +170,9 @@ confirms the candidate is still active instead of activating it: only the
 environment files and unit are reinstalled before the restart, and the
 registry is left unchanged.
 
+`ohlryn deploy status --bot bot_a` checks a deployed bot at any later time without
+changing it ([Deploying](deploying.md)).
+
 A local bot is run with `ohlryn live run --deploy ...`; it is not a remote
 deployment target. Moving an account away from another writer is still a
 separate operational cutover.

@@ -7,6 +7,7 @@ import re
 import shlex
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,11 @@ class Change:
     detail: str
 
 
+def bot_now_line(running: bool | None) -> str:
+    state = {True: "running", False: "not running", None: "unknown"}[running]
+    return f"Bot now: {state}"
+
+
 @dataclass(frozen=True, slots=True)
 class BotComparison:
     running: bool | None
@@ -31,10 +37,9 @@ class BotComparison:
     refusals: tuple[str, ...]
 
     def lines(self) -> list[str]:
-        bot = {True: "running", False: "not running", None: "unknown"}[self.running]
         changes = [f"  {change.part}: {change.detail}" for change in self.changes]
         return [
-            f"Bot now: {bot}",
+            bot_now_line(self.running),
             "Changes from what it runs:" if changes else "Changes from what it runs: none",
             *changes,
             *(f"Apply will refuse: {reason}" for reason in self.refusals),
@@ -42,8 +47,19 @@ class BotComparison:
 
 
 def read_running_bot(server: ServerSettings, unit_name: str) -> dict[str, Any]:
+    return _read_on_server(server, unit_name)
+
+
+def read_bot_health(
+    server: ServerSettings, unit_name: str, since: datetime | None
+) -> dict[str, Any]:
+    window = () if since is None else (str(since.timestamp()),)
+    return _read_on_server(server, unit_name, "health", *window)
+
+
+def _read_on_server(server: ServerSettings, unit_name: str, *options: str) -> dict[str, Any]:
     source = Path(running.__file__).read_text(encoding="utf-8")
-    argv = ("python3", "-I", "-c", source, (UNIT_DIRECTORY / unit_name).as_posix())
+    argv = ("python3", "-I", "-c", source, (UNIT_DIRECTORY / unit_name).as_posix(), *options)
     completed = subprocess.run(
         ("ssh", server.host, shlex.join(argv)), check=False, capture_output=True, text=True
     )
@@ -85,13 +101,13 @@ def compare_with_running(
     if unit is None:
         changes.append(Change("service", "its unit is not installed"))
         return BotComparison(is_running, tuple(changes), tuple(refusals))
-    changes.extend(_service_changes(bot, plan, report, active_candidate))
+    changes.extend(_service_changes(report, active_candidate))
+    changes.extend(_setting_changes(bot, plan, report))
     try:
         release_changes, removed = _release_changes(bot, plan, report)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        reason = f"cannot read what the bot runs: {report.get('unreadable') or exc}"
-        changes.append(Change("unknown", reason))
-        blocked = f"{reason}, so a removed strategy would go unnoticed"
+    except ValueError as exc:
+        changes.append(Change("unknown", str(exc)))
+        blocked = f"{exc}, so a removed strategy would go unnoticed"
     else:
         changes.extend(release_changes)
         blocked = f"the new settings drop {', '.join(removed)}" if removed else None
@@ -100,14 +116,33 @@ def compare_with_running(
     return BotComparison(is_running, tuple(changes), tuple(refusals))
 
 
-def _service_changes(
-    bot: BotDeployment, plan: DeployPlan, report: dict[str, Any], active_candidate: str | None
-) -> list[Change]:
+def compare_installed_content(
+    bot: BotDeployment, server: ServerSettings, plan: DeployPlan
+) -> tuple[tuple[Change, ...], str | None]:
+    """The known differences in content, and why the rest could not be compared."""
+
+    report = read_running_bot(server, plan.unit_name)
+    if report["unit"] is None:
+        raise ValueError("the bot's service is no longer installed")
+    changes = _setting_changes(bot, plan, report)
+    try:
+        release_changes, _removed = _release_changes(bot, plan, report)
+    except ValueError as exc:
+        return tuple(changes), str(exc)
+    return (*changes, *release_changes), None
+
+
+def _service_changes(report: dict[str, Any], active_candidate: str | None) -> list[Change]:
     changes = []
     if not report.get("process_runs_unit"):
         changes.append(Change("service", "the process has not run the installed unit"))
     if active_candidate is None or f"/verified/{active_candidate}" not in report["unit"]:
         changes.append(Change("service", "the installed unit is not the registered candidate's"))
+    return changes
+
+
+def _setting_changes(bot: BotDeployment, plan: DeployPlan, report: dict[str, Any]) -> list[Change]:
+    changes = []
     if _without_release(report["unit"]) != _without_release(plan.unit_text):
         changes.append(Change("settings", "environment file or service options changed"))
     if (report.get("boot") == "enabled") != bot.enabled:
@@ -120,6 +155,16 @@ def _without_release(unit_text: str) -> str:
 
 
 def _release_changes(
+    bot: BotDeployment, plan: DeployPlan, report: dict[str, Any]
+) -> tuple[list[Change], list[str]]:
+    try:
+        return _compare_releases(bot, plan, report)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        reason = report.get("unreadable") or exc
+        raise ValueError(f"cannot read what the bot runs: {reason}") from exc
+
+
+def _compare_releases(
     bot: BotDeployment, plan: DeployPlan, report: dict[str, Any]
 ) -> tuple[list[Change], list[str]]:
     assert bot.candidate_root is not None  # noqa: S101 - candidate plans have a store

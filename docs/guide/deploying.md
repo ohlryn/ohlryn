@@ -594,6 +594,46 @@ with `server = "local"` can be planned and have a candidate built locally, but
 
 Before activation the old candidate keeps running. Between activation and restart only the registry has switched. After restart the bot may be down. Retrying `deploy apply` creates a new plan from the current state.
 
+**Check again later**
+
+`apply` watches only the start. `deploy status` answers at any later time whether the bot is up, runs the candidate, has restarted by itself, or has logged errors. It only reads. It looks once and does not wait; the caller decides when and how often to ask.
+
+```bash
+ohlryn deploy status --deploy deploy.toml --bot bot_a
+ohlryn deploy status --deploy deploy.toml --bot bot_a --candidate <digest> --since 2026-01-01T09:00:00Z --json
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Everything was checked and no problem was found |
+| 1 | `problems` is not empty: the bot is not running, does not run the candidate, restarted by itself or logged errors |
+| 2 | No problem was found, but `unverified` names something that could not be checked, such as an unreachable server. Invalid options and settings also exit 2, with only a message on stderr |
+
+- `--candidate` defaults to the registered candidate. A different digest with the same content passes, as in `plan`. That comparison needs the candidate in the local store. If the content cannot be compared, `changed` is `null` and the reason is in `unverified`.
+- `--since` takes a UTC time ending in `Z`. Without it, errors count from the start of the current process, and automatic restarts from the last start by hand or by a deploy.
+- Automatic restarts are those systemd made after a failure. A server reboot after `--since` counts too.
+- `errors` counts the bot's journal lines at ERROR or CRITICAL. The lines themselves are not printed.
+- Reading the journal needs the same `sudo -n` as `apply`. If the journal does not reach back to the start of the period, the counts are unverified.
+
+`--json` uses the field names of `plan --json`. `null` means unknown.
+
+```json
+{
+  "active_candidate": "<digest>",
+  "automatic_restarts": 0,
+  "bot": "bot_a",
+  "candidate": "<digest>",
+  "changed": false,
+  "changes": [],
+  "errors": 2,
+  "problems": ["the bot logged 2 error line(s); read them on prod with: sudo journalctl -u ohlryn-bot-a.service"],
+  "running": true,
+  "server": "prod",
+  "since": "2026-01-01T09:00:00Z",
+  "unverified": []
+}
+```
+
 **Verification and records**
 
 - `OHLRYN_VERIFIED_RUN` points all strategies to `<OHLRYN_ROOT>/runtime/verified/<candidate-digest>/`. Only the verified `manifest.json` and, for local performance candidates, `candidate.json` are transferred. A candidate without a backtest sends only `candidate.json`. Datasets stay local. A separate `verified_run`, missing or inconsistent evidence, or mismatched source or settings blocks verification.
