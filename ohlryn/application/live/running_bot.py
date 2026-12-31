@@ -7,6 +7,7 @@ import re
 import shlex
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,11 @@ class Change:
     detail: str
 
 
+def bot_now_line(running: bool | None) -> str:
+    state = {True: "running", False: "not running", None: "unknown"}[running]
+    return f"Bot now: {state}"
+
+
 @dataclass(frozen=True, slots=True)
 class BotComparison:
     running: bool | None
@@ -31,10 +37,9 @@ class BotComparison:
     refusals: tuple[str, ...]
 
     def lines(self) -> list[str]:
-        bot = {True: "running", False: "not running", None: "unknown"}[self.running]
         changes = [f"  {change.part}: {change.detail}" for change in self.changes]
         return [
-            f"Bot now: {bot}",
+            bot_now_line(self.running),
             "Changes from what it runs:" if changes else "Changes from what it runs: none",
             *changes,
             *(f"Apply will refuse: {reason}" for reason in self.refusals),
@@ -42,8 +47,19 @@ class BotComparison:
 
 
 def read_running_bot(server: ServerSettings, unit_name: str) -> dict[str, Any]:
+    return _read_on_server(server, unit_name)
+
+
+def read_bot_health(
+    server: ServerSettings, unit_name: str, since: datetime | None
+) -> dict[str, Any]:
+    window = () if since is None else (str(since.timestamp()),)
+    return _read_on_server(server, unit_name, "health", *window)
+
+
+def _read_on_server(server: ServerSettings, unit_name: str, *options: str) -> dict[str, Any]:
     source = Path(running.__file__).read_text(encoding="utf-8")
-    argv = ("python3", "-I", "-c", source, (UNIT_DIRECTORY / unit_name).as_posix())
+    argv = ("python3", "-I", "-c", source, (UNIT_DIRECTORY / unit_name).as_posix(), *options)
     completed = subprocess.run(
         ("ssh", server.host, shlex.join(argv)), check=False, capture_output=True, text=True
     )

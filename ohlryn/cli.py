@@ -10,6 +10,7 @@ import io
 import json
 import logging
 import os
+import re
 import shlex
 import sys
 import time
@@ -456,19 +457,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     deploy = subcommands.add_parser(
         "deploy",
-        help="Inspect a deployment plan, apply it, or read deployment history.",
+        help="Inspect a deployment plan, apply it, check the bot, or read deployment history.",
         description=(
             "Use 'plan' for read-only inspection. Use 'apply --candidate DIGEST' "
-            "to deploy a verified candidate after confirmation. Use 'cleanup-preview' to see "
+            "to deploy a verified candidate after confirmation. Use 'status' at any later time "
+            "to check that the bot is up, runs its candidate, has not restarted by itself and "
+            "logged no errors: it exits 0 when all hold, 1 on a problem and 2 when something "
+            "could not be verified. Use 'cleanup-preview' to see "
             "what the bot's next deploy would remove from the server."
         ),
     )
     deploy.add_argument(
         "deploy_action",
         nargs="?",
-        choices=("plan", "apply", "history", "cleanup-preview", "remove-check-runtime"),
+        choices=("plan", "apply", "status", "history", "cleanup-preview", "remove-check-runtime"),
         help=(
-            "Choose read-only planning, deployment, remote registry history, a read-only "
+            "Choose read-only planning, deployment, a read-only check of the deployed bot, "
+            "remote registry history, a read-only "
             "look at what the next deploy would remove, or removal of the runtimes earlier "
             "builds installed on the server only to check them (a preview without --yes)."
         ),
@@ -477,7 +482,18 @@ def build_parser() -> argparse.ArgumentParser:
     deploy.add_argument("--bot", help="Bot to deploy, or optional history filter.")
     deploy.add_argument(
         "--candidate",
-        help="Select an already verified candidate digest; required for apply.",
+        help=(
+            "Select an already verified candidate digest; required for apply. For status, "
+            "the candidate the bot should run (default: the registered one)."
+        ),
+    )
+    deploy.add_argument(
+        "--since",
+        help=(
+            "For status: count automatic restarts and error lines from this UTC time on "
+            "(ISO 8601 ending in Z). Default: errors since the current process started and "
+            "automatic restarts since the bot was last started by hand or by a deploy."
+        ),
     )
     deploy.add_argument(
         "--show-commands", action="store_true", help="Show every command in the plan."
@@ -532,8 +548,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help=(
-            "Print plan as one JSON object: what changed, whether the bot runs, "
-            "and why apply would refuse. Requires --candidate."
+            "Print plan or status as one JSON object: what changed, whether the bot runs, "
+            "and why apply would refuse or what status found. Plan requires --candidate."
         ),
     )
     deploy.set_defaults(func=run_deploy_dispatch_command, deploy_parser=deploy)
@@ -2338,8 +2354,14 @@ def _route_diagnostics_to_stderr() -> None:
 def run_deploy_dispatch_command(args: argparse.Namespace) -> int:
     """Require an explicit action before the deployment boundary is crossed."""
 
-    if args.json and (args.deploy_action != "plan" or args.candidate is None):
-        print("deploy error: --json is only valid with plan --candidate", file=sys.stderr)
+    explains_as_json = args.deploy_action == "status" or (
+        args.deploy_action == "plan" and args.candidate is not None
+    )
+    if args.json and not explains_as_json:
+        print("deploy error: --json is only valid with plan --candidate or status", file=sys.stderr)
+        return 2
+    if args.since is not None and args.deploy_action != "status":
+        print("deploy error: --since is only valid with status", file=sys.stderr)
         return 2
     if args.deploy_action == "history":
         return run_deploy_history_command(args)
@@ -2352,6 +2374,8 @@ def run_deploy_dispatch_command(args: argparse.Namespace) -> int:
     if args.bot is None:
         print("deploy error: --bot is required for every action except history", file=sys.stderr)
         return 2
+    if args.deploy_action == "status":
+        return run_deploy_status_command(args)
     if args.deploy_action == "cleanup-preview":
         return run_deploy_cleanup_preview_command(args)
     if args.deploy_action == "remove-check-runtime":
@@ -2372,21 +2396,6 @@ def run_deploy_dispatch_command(args: argparse.Namespace) -> int:
             )
             return 2
     return run_deploy_command(args)
-
-
-def _active_remote_candidate(entry: object) -> str | None:
-    """Validate enough registry shape to distinguish absent from unknown state."""
-
-    if entry is None:
-        return None
-    if not isinstance(entry, dict):
-        raise ValueError("remote registry is not an object")
-    active = entry.get("active")
-    if active is None:
-        return None
-    if not isinstance(active, dict) or not isinstance(active.get("candidate_digest"), str):
-        raise ValueError("remote registry active candidate is invalid")
-    return active["candidate_digest"]
 
 
 def _stale_pending_line(entry: object) -> str | None:
@@ -2458,7 +2467,10 @@ def run_deploy_plan_command(args: argparse.Namespace) -> tuple[int, dict[str, An
     from ohlryn.application.live.errors import LiveConfigError
     from ohlryn.application.live.operator_summary import short_digest
     from ohlryn.application.live.remote_cleanup import cleanup_plan_line
-    from ohlryn.application.live.remote_materialize import read_remote_registry_entry
+    from ohlryn.application.live.remote_materialize import (
+        active_remote_candidate,
+        read_remote_registry_entry,
+    )
     from ohlryn.application.live.rollout import build_deploy_plan
     from ohlryn.application.live.running_bot import unknown_bot
     from ohlryn.deployment import local_store
@@ -2510,7 +2522,7 @@ def run_deploy_plan_command(args: argparse.Namespace) -> tuple[int, dict[str, An
         server = manifest.server(bot.server)
         try:
             entry = read_remote_registry_entry(server, server.managed_root, bot.name)
-            active = _active_remote_candidate(entry)
+            active = active_remote_candidate(entry)
         except (OSError, subprocess.CalledProcessError, ValueError) as exc:
             comparison = unknown_bot(f"remote registry read failed: {exc}")
             print(f"Active candidate: unknown (remote read failed: {exc})")
@@ -2590,6 +2602,31 @@ def run_deploy_plan_command(args: argparse.Namespace) -> tuple[int, dict[str, An
             f"--bot {bot.name} --candidate {plan.candidate_digest}"
         )
     return 0, report
+
+
+def run_deploy_status_command(args: argparse.Namespace) -> int:
+    from ohlryn.application.live.bot_status import read_bot_status
+    from ohlryn.application.live.deploy import load_deploy_manifest
+
+    _route_diagnostics_to_stderr()
+    try:
+        if args.yes:
+            raise ValueError("--yes is only valid with apply")
+        if args.candidate is not None and not re.fullmatch(r"[0-9a-f]{64}", args.candidate):
+            raise ValueError("--candidate must be a full candidate digest")
+        since = None if args.since is None else _parse_utc_moment(args.since, label="--since")
+        if since is not None and since > datetime.now(UTC):
+            raise ValueError("--since is in the future")
+        manifest = load_deploy_manifest(args.manifest)
+        status = read_bot_status(manifest, args.bot, candidate=args.candidate, since=since)
+    except _live_boundary_errors() + (OSError, ValueError) as exc:
+        print(f"deploy status error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(status.report(), indent=2, sort_keys=True))
+    else:
+        print("\n".join(status.lines(since_given=since is not None, verbose=args.verbose)))
+    return status.exit_code
 
 
 def run_deploy_cleanup_preview_command(args: argparse.Namespace) -> int:
@@ -2720,7 +2757,10 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     from ohlryn.application.live.errors import LiveConfigError
     from ohlryn.application.live.operator_summary import short_digest
     from ohlryn.application.live.remote_cleanup import cleanup_plan_line, cleanup_result_lines
-    from ohlryn.application.live.remote_materialize import read_remote_registry_entry
+    from ohlryn.application.live.remote_materialize import (
+        active_remote_candidate,
+        read_remote_registry_entry,
+    )
     from ohlryn.application.live.rollout import (
         VERIFY_STARTED_LABEL,
         build_deploy_plan,
@@ -2751,7 +2791,7 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     if server is not None:
         try:
             entry = read_remote_registry_entry(server, server.managed_root, bot.name)
-            active = _active_remote_candidate(entry)
+            active = active_remote_candidate(entry)
         except (OSError, subprocess.CalledProcessError, ValueError) as exc:
             print(f"deploy error: cannot recheck remote state: {exc}", file=sys.stderr)
             return 2
@@ -2826,7 +2866,7 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     # The operator may spend time reviewing the preview. A changed active
     # candidate makes that preview stale, so refuse before writing a receipt.
     try:
-        current_active = _active_remote_candidate(
+        current_active = active_remote_candidate(
             read_remote_registry_entry(server, server.managed_root, bot.name)
         )
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:

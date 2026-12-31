@@ -67,11 +67,13 @@ class _Server:
         monkeypatch.setattr("ohlryn.application.live.deploy.check_deployments", lambda _: [])
         self.service("inactive", boot="")
 
-    def service(self, state: str, *, boot: str = "enabled", started_ago: float = 0.0) -> None:
+    def service(
+        self, state: str, *, boot: str = "enabled", started_ago: float = 0.0, restarts: int = 0
+    ) -> None:
         started = int((time.clock_gettime(time.CLOCK_MONOTONIC) - started_ago) * 1_000_000)
         self.shown.write_text(
             f"ActiveState={state}\nUnitFileState={boot}\nNeedDaemonReload=no\n"
-            f"ExecMainStartTimestampMonotonic={started}\n"
+            f"ExecMainStartTimestampMonotonic={started}\nNRestarts={restarts}\n"
         )
 
     def runs(self, edit: Callable[[Path, dict], None] = lambda _payload, _capsule: None) -> None:
@@ -112,7 +114,7 @@ class _Server:
         if argv[2].startswith("test -e ") and "/registry/" in argv[2]:
             return self._run(("sh", "-c", argv[2]), **kwargs)
         words = shlex.split(argv[2])
-        if words[0] == "python3" and words[-1] == str(self.units / _UNIT):
+        if words[0] == "python3" and str(self.units / _UNIT) in words:
             return self._run((self.python, *words[1:]), **kwargs)
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
@@ -355,4 +357,4 @@ def test_json_is_only_for_a_plan_of_one_candidate(
     server: _Server, capsys: pytest.CaptureFixture[str], action: str
 ) -> None:
     assert server.deploy(action, "--json") == 2
-    assert "--json is only valid with plan --candidate" in capsys.readouterr().err
+    assert "--json is only valid with plan --candidate or status" in capsys.readouterr().err

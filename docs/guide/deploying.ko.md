@@ -542,6 +542,46 @@ ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest> --yes
 
 활성화 전 실패하면 이전 후보가 계속 실행됩니다. 활성화 후 재시작 전까지는 등록된 후보만 바뀝니다. 재시작 이후 실패하면 봇이 멈췄을 수 있습니다. 다시 시도할 때는 `deploy apply`가 현재 상태에서 새로 계획합니다.
 
+**나중에 다시 확인하기**
+
+`apply`는 켠 직후만 봅니다. `deploy status`는 그 뒤 언제든 봇이 켜져 있는지, 그 후보로 도는지, 저절로 다시 켜졌는지, 오류가 찍혔는지를 알려 줍니다. 읽기만 합니다. 기다리지 않고 한 번만 보므로 언제, 몇 번 물을지는 부르는 쪽이 정합니다.
+
+```bash
+ohlryn deploy status --deploy deploy.toml --bot bot_a
+ohlryn deploy status --deploy deploy.toml --bot bot_a --candidate <digest> --since 2026-01-01T09:00:00Z --json
+```
+
+| 종료 코드 | 뜻 |
+| --- | --- |
+| 0 | 모두 확인했고 이상이 없습니다 |
+| 1 | `problems`에 이상이 있습니다. 봇이 꺼졌거나, 그 후보로 돌지 않거나, 저절로 다시 켜졌거나, 오류가 찍혔습니다 |
+| 2 | 찾은 이상은 없지만 서버에 닿지 못하는 등 확인하지 못한 것이 `unverified`에 있습니다. 잘못된 선택과 설정도 코드 2이며 이때는 stderr에 까닭만 나옵니다 |
+
+- `--candidate`를 빼면 등록된 후보와 견줍니다. 지문이 달라도 내용이 같으면 `plan`처럼 같다고 봅니다. 내용을 견주려면 후보가 로컬 저장소에 있어야 합니다.
+- `--since`는 `Z`로 끝나는 UTC 시각입니다. 빼면 오류는 지금 프로세스가 켜진 때부터, 저절로 다시 켜진 횟수는 사람이나 배포가 마지막으로 켠 때부터 셉니다.
+- 저절로 다시 켜진 횟수는 실패 뒤 systemd가 다시 켠 횟수입니다. `--since` 뒤에 서버가 재부팅된 것도 셉니다.
+- `errors`는 봇의 journal에서 ERROR와 CRITICAL 줄을 센 값입니다. 로그 내용은 출력하지 않습니다.
+- journal을 읽으려면 `apply`와 같은 `sudo -n` 권한이 필요합니다. journal이 그 기간의 시작까지 남아 있지 않으면 횟수를 확인하지 못한 것으로 답합니다.
+
+`--json`의 항목 이름은 `plan --json`과 같습니다. `null`은 모른다는 뜻입니다.
+
+```json
+{
+  "active_candidate": "<digest>",
+  "automatic_restarts": 0,
+  "bot": "bot_a",
+  "candidate": "<digest>",
+  "changed": false,
+  "changes": [],
+  "errors": 2,
+  "problems": ["the bot logged 2 error line(s); read them on prod with: sudo journalctl -u ohlryn-bot-a.service"],
+  "running": true,
+  "server": "prod",
+  "since": "2026-01-01T09:00:00Z",
+  "unverified": []
+}
+```
+
 **검증 파일과 기록**
 
 - `OHLRYN_VERIFIED_RUN`은 모든 전략에 `<OHLRYN_ROOT>/runtime/verified/<candidate-digest>/`를 지정합니다. 여기에 지문을 검증한 `manifest.json`과 로컬 성과 후보의 `candidate.json`만 보냅니다. 백테스트 없는 후보는 `candidate.json`만 보냅니다. 데이터셋은 제외합니다. 별도 `verified_run` 설정, 증거 누락·불일치, 전략 소스·설정 불일치는 거부합니다.

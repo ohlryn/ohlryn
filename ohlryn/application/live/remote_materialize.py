@@ -91,6 +91,21 @@ def read_remote_registry_entry(
     return json.loads(result.stdout)
 
 
+def active_remote_candidate(entry: object) -> str | None:
+    """Validate enough registry shape to distinguish absent from unknown state."""
+
+    if entry is None:
+        return None
+    if not isinstance(entry, dict):
+        raise ValueError("remote registry is not an object")
+    active = entry.get("active")
+    if active is None:
+        return None
+    if not isinstance(active, dict) or not isinstance(active.get("candidate_digest"), str):
+        raise ValueError("remote registry active candidate is invalid")
+    return active["candidate_digest"]
+
+
 def read_remote_registry_events(
     server: ServerSettings, managed_root: PurePosixPath, bot: str
 ) -> list[dict]:

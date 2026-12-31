@@ -152,6 +152,9 @@ candidate에는 배포용 불변 snapshot만 담긴다. Candidate 선택은 mani
 candidate가 아직 활성인지 확인한다. 환경 파일과 unit만 다시 설치하고 재시작하며 registry는
 바꾸지 않는다.
 
+배포한 봇은 `ohlryn deploy status --bot bot_a`로 나중에 언제든 다시 확인한다. 읽기만 한다
+([배포](deploying.md)).
+
 로컬 봇은 `ohlryn live run --deploy ...`로 실행하며 원격 deploy 대상이 아니다.
 다른 writer에서 계좌를 옮기는 것은 여전히 별도의 운영 전환이다.
 
