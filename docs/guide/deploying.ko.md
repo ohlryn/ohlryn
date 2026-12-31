@@ -466,6 +466,7 @@ ohlryn deploy plan --deploy deploy.toml --bot bot_a
 ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest>
 ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest> --verbose
 ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest> --show-commands
+ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest> --json
 ```
 
 `deploy apply`에는 이미 검증된 `--candidate DIGEST`가 필요하다. 대상 registry를
@@ -483,6 +484,33 @@ ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest> --show-
 ```bash
 ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest>
 ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest> --yes
+```
+
+**`apply`가 할 일은 봇이 지금 무엇을 돌리는지로 정해집니다.** `plan`과 `apply`는 서버에 설치된 서비스 설정과 릴리스, 프로세스를 읽어 후보와 내용으로 견줍니다. 견주는 것은 엔진 파일, 전략 폴더 전체, 패키지, 환경 파일을 포함한 설정입니다. 식별값이나 커밋만 다르면 같은 것으로 봅니다.
+
+| 서버의 봇 | `apply`가 하는 일 | 그래도 하려면 |
+| --- | --- | --- |
+| 같은 내용을 돌리는 중 | 아무것도 바꾸지 않고 코드 0으로 끝납니다. 등록된 후보도 그대로입니다 | `--restart` |
+| 멈췄거나 실패한 상태 | 코드 2로 거절합니다 | `--start` |
+| 새 설정에 없는 전략을 돌리는 중 | 전략 이름을 알리고 코드 2로 거절합니다 | `--remove-strategies` |
+| 릴리스를 읽을 수 없음 | 빠진 전략을 알 수 없으므로 코드 2로 거절합니다 | `--remove-strategies` |
+| 상태를 읽을 수 없음 | 코드 2로 거절합니다 | 원인을 먼저 고치세요 |
+
+첫 배포에는 이 선택이 필요 없습니다. 서비스 설정을 마지막으로 설치하기 전에 시작한 프로세스는 바뀐 것으로 봅니다. 그래서 재시작 전에 끊긴 배포를 다시 시도하면 봇을 다시 켭니다.
+
+`plan --candidate <digest> --json`은 견준 결과를 JSON 객체 하나로 출력합니다. 상태를 모르면 `running`이 `null`입니다. `refusals`에는 같은 선택으로 `apply`할 때 거절할 까닭이 들어갑니다. `part`는 `engine`, `strategies`, `packages`, `settings`, `service`, `bot`(첫 배포), `unknown` 중 하나입니다. 거절할 까닭이 있어도 `plan`은 코드 0으로 끝납니다.
+
+```json
+{
+  "active_candidate": "<digest>",
+  "bot": "bot_a",
+  "candidate": "<digest>",
+  "changed": true,
+  "changes": [{"detail": "strategies/sample.py", "part": "strategies"}],
+  "refusals": [],
+  "running": true,
+  "server": "prod"
+}
 ```
 
 **환경 파일이나 서비스 설정만 변경하려면** 활성 후보를 다시 지정하세요. `plan`과 `apply`가 재적용 단계를 표시합니다.

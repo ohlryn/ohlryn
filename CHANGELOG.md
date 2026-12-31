@@ -28,8 +28,15 @@ This file records user-facing changes to Ohlryn. It follows
 - `ohlryn deploy remove-check-runtime` shows, and with `--yes` removes, the runtimes
   earlier builds left under `verify-runtime/` on the server.
 
+- `ohlryn deploy plan --candidate DIGEST --json` prints what differs from the running
+  bot, whether it runs, and why `deploy apply` would refuse.
+
 ### Changed
 
+- `deploy apply` compares the candidate with what the bot runs. It leaves a bot that
+  runs the same engine, strategies, packages and settings alone unless `--restart` is
+  given. It refuses to start a stopped bot without `--start`, and to drop a running
+  strategy without `--remove-strategies`.
 - `build-candidate` no longer installs a runtime or imports strategies on the
   server. It checks that the server holds the market data the candidate reads, and
   adds data only when some is missing. The candidate and `deploy plan` record just

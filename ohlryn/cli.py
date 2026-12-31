@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import dataclasses
 import importlib
+import io
+import json
 import logging
 import os
 import shlex
@@ -71,9 +75,10 @@ if TYPE_CHECKING:  # pragma: no cover - import shape, not behaviour
     from collections.abc import Callable, Iterable
 
     from ohlryn.application.live.candidate_progress import CandidateProgress
-    from ohlryn.application.live.deploy import BotDeployment
+    from ohlryn.application.live.deploy import BotDeployment, ServerSettings
     from ohlryn.application.live.rollout import DeployPlan, StartupWarning
     from ohlryn.application.live.runner import AttachedService, LiveApplication
+    from ohlryn.application.live.running_bot import BotComparison
 
 # What a run opens before it can read a single candle. `doctor` answers for the
 # installation, so it has to name the same set the engine reaches for: a check
@@ -503,6 +508,32 @@ def build_parser() -> argparse.ArgumentParser:
             "started. Without it those lines are printed under 'Startup warnings' and kept "
             "in the receipt, and apply still exits 0. Either way the new release is "
             "already running; nothing is rolled back."
+        ),
+    )
+    deploy.add_argument(
+        "--restart",
+        action="store_true",
+        help="Restart the bot from apply even when it already runs the same content.",
+    )
+    deploy.add_argument(
+        "--start",
+        action="store_true",
+        help="Let apply start a stopped bot; without it apply refuses.",
+    )
+    deploy.add_argument(
+        "--remove-strategies",
+        action="store_true",
+        help=(
+            "Let apply drop strategies the bot runs that the new settings do not name, "
+            "or that cannot be read; without it apply refuses."
+        ),
+    )
+    deploy.add_argument(
+        "--json",
+        action="store_true",
+        help=(
+            "Print plan as one JSON object: what changed, whether the bot runs, "
+            "and why apply would refuse. Requires --candidate."
         ),
     )
     deploy.set_defaults(func=run_deploy_dispatch_command, deploy_parser=deploy)
@@ -2307,6 +2338,9 @@ def _route_diagnostics_to_stderr() -> None:
 def run_deploy_dispatch_command(args: argparse.Namespace) -> int:
     """Require an explicit action before the deployment boundary is crossed."""
 
+    if args.json and (args.deploy_action != "plan" or args.candidate is None):
+        print("deploy error: --json is only valid with plan --candidate", file=sys.stderr)
+        return 2
     if args.deploy_action == "history":
         return run_deploy_history_command(args)
     if args.deploy_action is None:
@@ -2323,7 +2357,11 @@ def run_deploy_dispatch_command(args: argparse.Namespace) -> int:
     if args.deploy_action == "remove-check-runtime":
         return run_deploy_remove_check_runtime_command(args)
     if args.deploy_action == "plan":
-        return run_deploy_plan_command(args)
+        with contextlib.redirect_stdout(io.StringIO()) if args.json else contextlib.nullcontext():
+            status, report = run_deploy_plan_command(args)
+        if args.json and report is not None:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        return status
     if args.candidate is None:
         print("deploy apply error: --candidate is required; build-candidate first", file=sys.stderr)
         return 2
@@ -2386,7 +2424,31 @@ def _deploy_actions_line(plan: DeployPlan) -> str:
     )
 
 
-def run_deploy_plan_command(args: argparse.Namespace) -> int:
+_UNCHANGED_LINE = (
+    "The bot already runs this content; apply leaves it running. Pass --restart to restart it"
+)
+
+
+def _compare_with_running(
+    args: argparse.Namespace,
+    bot: BotDeployment,
+    server: ServerSettings,
+    plan: DeployPlan,
+    active: str | None,
+) -> BotComparison:
+    from ohlryn.application.live.running_bot import compare_with_running
+
+    return compare_with_running(
+        bot,
+        server,
+        plan,
+        active_candidate=active,
+        start=args.start,
+        remove_strategies=args.remove_strategies,
+    )
+
+
+def run_deploy_plan_command(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None]:
     """Read placement and available artifacts without building or persisting a plan."""
 
     import subprocess
@@ -2398,11 +2460,12 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
     from ohlryn.application.live.remote_cleanup import cleanup_plan_line
     from ohlryn.application.live.remote_materialize import read_remote_registry_entry
     from ohlryn.application.live.rollout import build_deploy_plan
+    from ohlryn.application.live.running_bot import unknown_bot
     from ohlryn.deployment import local_store
 
     if args.yes:
         print("deploy plan error: --yes is only valid with apply", file=sys.stderr)
-        return 2
+        return 2, None
     _route_diagnostics_to_stderr()
     try:
         manifest = load_deploy_manifest(args.manifest)
@@ -2412,7 +2475,7 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
         bot = manifest.bot(args.bot)
     except _live_boundary_errors() as exc:
         print(f"deploy plan error: {exc}", file=sys.stderr)
-        return 2
+        return 2, None
 
     print(f"Deployment plan: {bot.name} -> {'local' if bot.is_local else bot.server}")
     if bot.candidate_root is None:
@@ -2439,6 +2502,7 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
             print(f"Candidate: {args.candidate} unavailable locally: {exc}")
 
     active = None
+    comparison = None
     if bot.is_local:
         print("Target: local execution; deploy apply has no remote target")
     else:
@@ -2448,6 +2512,7 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
             entry = read_remote_registry_entry(server, server.managed_root, bot.name)
             active = _active_remote_candidate(entry)
         except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+            comparison = unknown_bot(f"remote registry read failed: {exc}")
             print(f"Active candidate: unknown (remote read failed: {exc})")
         else:
             shown = short_digest(active, verbose=args.verbose)
@@ -2457,6 +2522,7 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
                 print(stale)
 
     exact_steps = False
+    report = None
     if args.candidate is not None and not bot.is_local:
         try:
             plan = build_deploy_plan(
@@ -2468,19 +2534,34 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
             )
         except _live_boundary_errors() as exc:
             print(f"deploy plan error: exact steps unavailable: {exc}", file=sys.stderr)
-            return 2
+            return 2, None
         except (OSError, ValueError) as exc:
             print(f"deploy plan error: exact steps unavailable: {exc}", file=sys.stderr)
-            return 2
+            return 2, None
         else:
             exact_steps = True
-            comparison = candidate_review_lines(manifest, plan, verbose=args.verbose)
+            if comparison is None:
+                comparison = _compare_with_running(args, bot, server, plan, active)
+            report = {
+                "bot": bot.name,
+                "server": server.name,
+                "candidate": plan.candidate_digest,
+                "active_candidate": active,
+                "running": comparison.running,
+                "changed": bool(comparison.changes),
+                "changes": [dataclasses.asdict(change) for change in comparison.changes],
+                "refusals": list(comparison.refusals),
+            }
+            print()
+            print("\n".join(comparison.lines()))
             print("\nReview:")
-            for line in comparison:
+            for line in candidate_review_lines(manifest, plan, verbose=args.verbose):
                 print(line)
             print(f"\nTarget service: {plan.unit_name}")
             print(f"Managed environment files: {len(plan.environment_files)}")
-            if plan.reapply:
+            if not comparison.changes and not args.restart:
+                print(_UNCHANGED_LINE)
+            elif plan.reapply:
                 print(
                     "This candidate is already active; apply reinstalls its environment "
                     "and units and restarts it, registry unchanged"
@@ -2508,7 +2589,7 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
             f"Next: ohlryn deploy apply --deploy {args.manifest} "
             f"--bot {bot.name} --candidate {plan.candidate_digest}"
         )
-    return 0
+    return 0, report
 
 
 def run_deploy_cleanup_preview_command(args: argparse.Namespace) -> int:
@@ -2688,6 +2769,7 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         print(f"deploy error: {exc}", file=sys.stderr)
         return 2
     assert server is not None  # noqa: S101 - local deploy plans are refused above
+    against_running = _compare_with_running(args, bot, server, plan, active)
 
     # Read before this plan's own steps run -- the target's registry still
     # names the PREVIOUS candidate only until this deploy activates the new
@@ -2702,6 +2784,15 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     stale = _stale_pending_line(entry)
     if stale is not None:
         print(stale)
+    print("\n".join(against_running.lines()))
+    if against_running.refusals:
+        for reason in against_running.refusals:
+            print(f"deploy error: {reason}", file=sys.stderr)
+        return 2
+    if not against_running.changes and not args.restart:
+        print(_UNCHANGED_LINE)
+        print("No changes have been made.")
+        return 0
     if plan.reapply:
         print(
             "This candidate is already active; apply reinstalls its environment and units "
@@ -2745,6 +2836,9 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         print(
             "deploy error: active candidate changed during review; run apply again", file=sys.stderr
         )
+        return 2
+    if _compare_with_running(args, bot, server, plan, active) != against_running:
+        print("deploy error: the bot changed during review; run apply again", file=sys.stderr)
         return 2
 
     try:

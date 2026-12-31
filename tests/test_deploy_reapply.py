@@ -76,6 +76,10 @@ def _case(
         "ohlryn.application.live.deploy.load_deploy_manifest", lambda _path: manifest
     )
     monkeypatch.setattr("ohlryn.application.live.deploy.check_deployments", lambda _manifest: [])
+    monkeypatch.setattr(
+        "ohlryn.application.live.running_bot.read_running_bot",
+        lambda *_args: {"state": "active", "boot": "enabled", "unit": None},
+    )
     return manifest, root, candidate
 
 

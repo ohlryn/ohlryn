@@ -45,6 +45,10 @@ class _SharedServer:
             "ohlryn.application.live.deploy.load_deploy_manifest", lambda path: self.manifest(path)
         )
         monkeypatch.setattr("ohlryn.application.live.deploy.check_deployments", lambda _: [])
+        monkeypatch.setattr(
+            "ohlryn.application.live.running_bot.read_running_bot",
+            lambda *_args: {"state": "active", "boot": "enabled", "unit": None},
+        )
 
     def build(self, number: int) -> dict:
         directory = self.tmp_path / f"candidate-{number}"
