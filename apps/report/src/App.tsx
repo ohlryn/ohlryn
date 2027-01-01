@@ -11,6 +11,7 @@ import {
   LineType,
   TickMarkType,
 } from 'lightweight-charts'
+import reportLogo from './assets/logo-en-dark.svg'
 import type { IChartApi, ISeriesApi, ISeriesMarkersPluginApi, LogicalRange, MouseEventParams, SeriesType, Time, UTCTimestamp } from 'lightweight-charts'
 
 type Tab = 'overview' | 'strategy'
@@ -255,6 +256,8 @@ function chartTimeText(value: Time, timezone: DisplayTimezone): string {
   return compactTimestamp(new Date(Date.UTC(value.year, value.month - 1, value.day)).toISOString(), timezone)
 }
 
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
 function chartTickText(value: Time, type: TickMarkType, timezone: DisplayTimezone): string {
   const timestamp = typeof value === 'number'
     ? new Date(value * 1000)
@@ -264,7 +267,7 @@ function chartTickText(value: Time, type: TickMarkType, timezone: DisplayTimezon
   const parts = dateFormatter(timezone, true).formatToParts(timestamp)
   const part = (name: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === name)?.value ?? ''
   if (type === TickMarkType.Year) return part('year')
-  if (type === TickMarkType.Month) return `${part('month')}월`
+  if (type === TickMarkType.Month) return MONTHS[Number(part('month')) - 1]
   if (type === TickMarkType.DayOfMonth) return `${part('month')}-${part('day')}`
   if (type === TickMarkType.TimeWithSeconds) return `${part('hour')}:${part('minute')}:${part('second')}`
   return `${part('hour')}:${part('minute')}`
@@ -437,7 +440,7 @@ function periodDetails(row: PeriodRow): string {
 function MonthlyMatrix({ rows }: { rows: PeriodRow[] }) {
   const years = [...new Set(rows.map((row) => row.period.slice(0, 4)))].sort()
   return <div className="table-wrap return-table"><table className="monthly-return-table" aria-label="Monthly returns">
-    <thead><tr><th>Year</th><th>Annual</th>{Array.from({ length: 12 }, (_, month) => <th key={month}>{String(month + 1).padStart(2, '0')}월</th>)}</tr></thead>
+    <thead><tr><th>Year</th><th>Annual</th>{MONTHS.map((month) => <th key={month}>{month}</th>)}</tr></thead>
     <tbody>{years.map((year) => {
       const months = rows.filter((row) => row.period.startsWith(`${year}-`))
       const total = (months.reduce((value, row) => value * (1 + (row.return_pct ?? 0) / 100), 1) - 1) * 100
@@ -641,6 +644,8 @@ function ChartWidthHandle({ label, span, columns, onSpan }: { label: string; spa
   />
 }
 
+const DEFAULT_INDICATOR_COLOR = '#8CC8FF'
+
 function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier, onNeedNewer, hasNewer, timezone, hiddenIndicators, comparison }: {
   payload: ChartPayload
   chartId: string
@@ -674,12 +679,13 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
     }
     const options = {
       autoSize: true,
-      layout: { background: { type: ColorType.Solid as const, color: '#111827' }, textColor: '#9ca3af' },
+      layout: { background: { type: ColorType.Solid as const, color: '#0E1830' }, textColor: '#9ca3af' },
       localization: { timeFormatter: (time: Time) => chartTimeText(time, timezone) },
       grid: { vertLines: { color: '#1f2937' }, horzLines: { color: '#1f2937' } },
       timeScale: {
         timeVisible: true,
         borderColor: '#374151',
+        minBarSpacing: 0.001,
         rightOffset: 12,
         fixRightEdge: false,
         tickMarkFormatter: (time: Time, type: TickMarkType) => chartTickText(time, type, timezone),
@@ -690,6 +696,12 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
     }
     const state = retained.current
     const instance = state.instance
+    const timeScale = instance.timeScale()
+    const previousLogicalRange = hasRegisteredRange.current ? timeScale.getVisibleLogicalRange() : null
+    const anchorTime = previousLogicalRange
+      ? timeScale.coordinateToTime(timeScale.width() / 2) ?? timeScale.getVisibleRange()?.from ?? null
+      : null
+    const previousAnchor = anchorTime === null ? null : timeScale.timeToIndex(anchorTime)
     instance.applyOptions(options)
     const used = new Set<string>()
     const getSeries = <T extends SeriesType>(key: string, create: () => ISeriesApi<T>): ISeriesApi<T> => {
@@ -730,7 +742,7 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
         return time === null || typeof point.volume !== 'number' ? [] : [{
           time,
           value: point.volume,
-          color: point.close >= point.open ? 'rgba(74, 222, 128, .28)' : 'rgba(251, 113, 133, .28)',
+          color: 'rgba(140, 200, 255, .28)',
         }]
       }))
     }
@@ -753,7 +765,7 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
         lineVisible: kind !== 'scatter',
         pointMarkersVisible: kind === 'scatter',
         pointMarkersRadius: width,
-        color: config.color ?? '#ef4444',
+        color: config.color ?? DEFAULT_INDICATOR_COLOR,
         lineWidth: width,
         title: name,
         lastValueVisible: true,
@@ -810,13 +822,14 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
           : trade.pnl_pct
         const common = { id: `order-${tradeIndex}-${orderIndex}`, time, trade, tradeIndex, order }
         if (effect === 'ADD') {
-          pending.push({ ...common, position: side === 'long' ? 'belowBar' : 'aboveBar', shape: 'circle', color: side === 'long' ? '#7dd3fc' : '#fca5a5', text: `+${priceLabel}${ratioLabel}` })
+          pending.push({ ...common, position: side === 'long' ? 'belowBar' : 'aboveBar', shape: 'circle', color: side === 'long' ? '#7dd3fc' : '#fdba74', text: `+${priceLabel}${ratioLabel}` })
         } else if (effect === 'REDUCE') {
           const pnlLabel = realizedPct === null ? '' : ` ${realizedPct >= 0 ? '+' : ''}${realizedPct.toFixed(2)}%`
-          pending.push({ ...common, position: side === 'long' ? 'aboveBar' : 'belowBar', shape: 'circle', color: side === 'long' ? '#86efac' : '#f87171', text: `-${priceLabel}${ratioLabel}${pnlLabel}` })
+          const color = realizedPct === null || realizedPct === 0 ? '#8CC8FF' : realizedPct > 0 ? '#86efac' : '#f87171'
+          pending.push({ ...common, position: side === 'long' ? 'aboveBar' : 'belowBar', shape: 'circle', color, text: `-${priceLabel}${ratioLabel}${pnlLabel}` })
         } else if (effect === 'CLOSE') {
           const pnlLabel = tradePct === undefined ? '' : ` ${tradePct >= 0 ? '+' : ''}${tradePct.toFixed(2)}%`
-          pending.push({ ...common, position: side === 'long' ? 'aboveBar' : 'belowBar', shape: side === 'long' ? 'arrowDown' : 'arrowUp', color: (trade.pnl ?? 0) > 0 ? '#22c55e' : '#ef4444', text: `${label}${priceLabel}${ratioLabel}${pnlLabel}` })
+          pending.push({ ...common, position: side === 'long' ? 'aboveBar' : 'belowBar', shape: side === 'long' ? 'arrowDown' : 'arrowUp', color: trade.pnl === undefined || trade.pnl === 0 ? '#8CC8FF' : trade.pnl > 0 ? '#22c55e' : '#ef4444', text: `${label}${priceLabel}${ratioLabel}${pnlLabel}` })
         } else {
           pending.push({ ...common, position: side === 'long' ? 'belowBar' : 'aboveBar', shape: side === 'long' ? 'arrowUp' : 'arrowDown', color: side === 'long' ? '#3b82f6' : '#f97316', text: `${label}${priceLabel}${ratioLabel}` })
         }
@@ -859,6 +872,7 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
     else state.markers = createSeriesMarkers(candles, markers)
     let suppressRangeEcho = false
     let suppressCrosshairEcho = false
+    let rangeControlClaimed = false
     let crosshairEchoTimer: number | undefined
     const armRangeEchoSuppression = () => {
       suppressRangeEcho = true
@@ -888,13 +902,13 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
       }
       const visibleRange = withRangeSpan(range, panRangeSpan.current)
       lastVisibleRange.current = visibleRange
-      maybeLoadAdjacent(visibleRange)
+      maybeLoadAdjacent(visibleRange, rangeControlClaimed)
       syncGroup.publish(chartId, visibleRange)
     }
     const handleLogicalRange = (range: LogicalRange | null) => {
       // Timestamp ranges clamp to the first/last bars during an overshoot.
       // Logical bounds still identify which loaded edge needs another page.
-      if (!range || suppressRangeEcho) return
+      if (!range || suppressRangeEcho || !rangeControlClaimed) return
       if (range.from < 0 && payload.has_more) onNeedEarlier()
       else if (range.to > payload.data.length - 1 && hasNewer) onNeedNewer()
     }
@@ -949,9 +963,14 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
       } as LogicalRange)
     }
     const loadInitialRange = !hasRegisteredRange.current
+    const nextAnchor = anchorTime === null ? null : timeScale.timeToIndex(anchorTime)
     if (loadInitialRange) {
-      instance.timeScale().fitContent()
-      lastVisibleRange.current = instance.timeScale().getVisibleRange()
+      timeScale.setVisibleLogicalRange({ from: 0, to: candleData.length * 1.08 })
+      lastVisibleRange.current = timeScale.getVisibleRange()
+    } else if (previousLogicalRange && previousAnchor !== null && nextAnchor !== null) {
+      const shift = nextAnchor - previousAnchor
+      armRangeEchoSuppression()
+      timeScale.setVisibleLogicalRange({ from: previousLogicalRange.from + shift, to: previousLogicalRange.to + shift })
     } else if (lastVisibleRange.current) {
       restoreRange(lastVisibleRange.current)
     }
@@ -961,17 +980,20 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
     instance.subscribeCrosshairMove(handleCrosshair)
     const claimPanControl = () => {
       suppressRangeEcho = false
+      rangeControlClaimed = true
       panRangeSpan.current = numericRangeSpan(lastVisibleRange.current ?? instance.timeScale().getVisibleRange())
       handleLogicalRange(instance.timeScale().getVisibleLogicalRange())
     }
     const reclaimDragControl = (event: PointerEvent) => {
       if (event.buttons !== 0) {
         suppressRangeEcho = false
+        rangeControlClaimed = true
         handleLogicalRange(instance.timeScale().getVisibleLogicalRange())
       }
     }
     const claimWheelControl = (event: WheelEvent) => {
       suppressRangeEcho = false
+      rangeControlClaimed = true
       panRangeSpan.current = Math.abs(event.deltaY) > Math.abs(event.deltaX)
         ? null
         : numericRangeSpan(lastVisibleRange.current ?? instance.timeScale().getVisibleRange())
@@ -984,6 +1006,7 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
     const unregister = syncGroup.register(
       chartId,
       (range, loadAdjacent) => {
+        if (!loadInitialRange && range === lastVisibleRange.current) return
         armRangeEchoSuppression()
         lastVisibleRange.current = range
         restoreRange(range)
@@ -1174,7 +1197,7 @@ function CandlePanel({ pair, strategy, syncGroup, timezone, hiddenIndicators, on
           <div className="chart-stats">{payload.trade_summary.trade_count.toLocaleString()} {payload.trade_summary.trade_count === 1 ? 'trade' : 'trades'} · {valueText(payload.trade_summary.win_rate_pct, '%')} win · {valueText(payload.trade_summary.total_pnl)} PnL ({valueText(payload.trade_summary.total_pnl_pct, '%')})</div>
           {indicatorNames.length > 0 && <div className="indicator-toggles" aria-label={`${pair} indicators`}>{indicatorNames.map((name) => {
             const visible = !strategyHiddenIndicators.has(name)
-            const color = indicatorConfigs.get(name)?.color ?? '#ef4444'
+            const color = indicatorConfigs.get(name)?.color ?? DEFAULT_INDICATOR_COLOR
             return <button type="button" title={payload.indicator_unavailable?.[name]} disabled={Boolean(payload.indicator_unavailable?.[name])} aria-label={`Toggle indicator ${name}`} aria-pressed={visible} className={visible ? 'active' : ''} onClick={() => onToggleIndicator(strategy, name)} key={name}><span style={{ backgroundColor: color }} />{name}</button>
           })}</div>}
         </div>
@@ -1304,26 +1327,26 @@ function MddChart({ payload, timezone, focusPeriod, resetKey }: {
     if (!container.current || payload.points.length === 0) return
     const instance = createChart(container.current, {
       autoSize: true,
-      layout: { background: { type: ColorType.Solid, color: '#111827' }, textColor: '#9ca3af' },
+      layout: { background: { type: ColorType.Solid, color: '#0E1830' }, textColor: '#9ca3af' },
       localization: { timeFormatter: (time: Time) => chartTimeText(time, timezone) },
       grid: { vertLines: { color: '#1f2937' }, horzLines: { color: '#1f2937' } },
       timeScale: { minBarSpacing: 0.001, lockVisibleTimeRangeOnResize: true, timeVisible: true, borderColor: '#374151', tickMarkFormatter: (time: Time, type: TickMarkType) => chartTickText(time, type, timezone) },
     })
-    const asset = instance.addSeries(LineSeries, {
-      color: '#22d3ee',
-      lineWidth: 2,
-      lineType: payload.mode === 'trade' || payload.basis === 'closed_trade_net_contribution' ? LineType.WithSteps : LineType.Simple,
-    }, 0)
-    asset.setData(payload.points.flatMap((point) => {
-      const time = timeValue(point.timestamp)
-      return time === null ? [] : [{ time, value: point.value }]
-    }))
     const hwm = instance.addSeries(LineSeries, {
       color: '#fbbf24', lineWidth: 1, title: 'HWM', lastValueVisible: false, priceLineVisible: false,
     }, 0)
     hwm.setData(payload.points.flatMap((point) => {
       const time = timeValue(point.timestamp)
       return time === null || point.hwm === undefined ? [] : [{ time, value: point.hwm }]
+    }))
+    const asset = instance.addSeries(LineSeries, {
+      color: '#8CC8FF',
+      lineWidth: 2,
+      lineType: payload.mode === 'trade' || payload.basis === 'closed_trade_net_contribution' ? LineType.WithSteps : LineType.Simple,
+    }, 0)
+    asset.setData(payload.points.flatMap((point) => {
+      const time = timeValue(point.timestamp)
+      return time === null ? [] : [{ time, value: point.value }]
     }))
     const drawdown = instance.addSeries(AreaSeries, { lineColor: '#fb7185', topColor: 'rgba(251,113,133,.05)', bottomColor: 'rgba(251,113,133,.35)', lineWidth: 2 }, 1)
     drawdown.setData(payload.points.flatMap((point) => {
@@ -1449,7 +1472,6 @@ function Overview({ data, period, onPeriod, tradePage, onTradePage, timezone, pa
       <span>{scopePart(pairs, 'pair', 'pairs')} · {scopePart(strategies, 'strategy', 'strategies')} · {matchingCharts} matching {matchingCharts === 1 ? 'chart' : 'charts'}</span>
       {filtered && <small>Selected completed-trade net PnL contributes to the original initial cash at final exits. Contribution ROI/CAGR/MDD are not an independent strategy backtest.</small>}
     </section>
-    <section className="panel" aria-label="Accounting and availability"><p>{String(data.summary.accounting ?? '')}</p><p>{data.manifest.chart_support}</p><p>Period trade statistics count closed trades. Yearly risk follows the calendar equity path. Per-side account returns and missing marks carry reasons; blank cells do not mean zero. Gross average return and R retain original account context.</p><details><summary>Unavailable metrics and reasons</summary><ul>{Object.entries((data.summary.availability ?? {}) as Record<string, { state: string; reason?: string }>).filter(([, metric]) => metric.state !== 'present').map(([name, metric]) => <li key={name}>{name}: {metric.state} — {metric.reason}</li>)}</ul></details></section>
     <div className="overview-ledger">
       <PerformanceSummary summary={data.summary} />
       <YearlyPerformance rows={data.yearlyPeriods} />
@@ -1458,6 +1480,7 @@ function Overview({ data, period, onPeriod, tradePage, onTradePage, timezone, pa
     <PeriodTable rows={data.periods} period={period} onPeriod={onPeriod} />
     <MddSection pairs={pairs} strategies={strategies} timezone={timezone} />
     <section className="panel trades-panel"><div className="section-heading"><div><p className="eyebrow">Execution</p><h2>Trades (net PnL)</h2></div><span>{data.tradeTotal.toLocaleString()} records</span></div><TradesTable trades={data.trades} timezone={timezone} onViewChart={onViewChart} />{data.tradeTotal > 25 && <div className="pagination"><button type="button" aria-label="Previous trade page" disabled={tradePage === 0} onClick={() => onTradePage(tradePage - 1)}>Previous</button><span>{tradePage * 25 + 1}–{Math.min((tradePage + 1) * 25, data.tradeTotal)} / {data.tradeTotal}</span><button type="button" aria-label="Next trade page" disabled={(tradePage + 1) * 25 >= data.tradeTotal} onClick={() => onTradePage(tradePage + 1)}>Next</button></div>}</section>
+    <section className="panel" aria-label="Accounting and availability"><p>{String(data.summary.accounting ?? '')}</p><p>{data.manifest.chart_support}</p><p>Period trade statistics count closed trades. Yearly risk follows the calendar equity path. Per-side account returns and missing marks carry reasons; blank cells do not mean zero. Gross average return and R retain original account context.</p><details><summary>Unavailable metrics and reasons</summary><ul>{Object.entries((data.summary.availability ?? {}) as Record<string, { state: string; reason?: string }>).filter(([, metric]) => metric.state !== 'present').map(([name, metric]) => <li key={name}>{name}: {metric.state} — {metric.reason}</li>)}</ul></details></section>
   </main>
 }
 
@@ -1526,9 +1549,9 @@ export default function App() {
   const data = { manifest, summary, trades, tradeTotal, periods: periodResult.rows, yearlyPeriods }
   const tabs: Array<[Tab, string]> = [['overview', 'Overview'], ['strategy', 'Strategy Chart']]
   return <div className="app-shell">
-    <header><div className="brand"><span className="brand-mark">O</span><span>Ohlryn Report</span></div><div className="run-identity"><div><span>Run</span><strong>{manifest.run_id}</strong></div><div><span>Engine</span><strong>{manifest.engine}</strong></div><div><span>Period</span><strong>{manifest.start_date} — {manifest.end_date}</strong></div></div></header>
-    <nav className="tabs" role="tablist">{tabs.map(([value, label]) => <button type="button" role="tab" aria-selected={tab === value} className={tab === value ? 'active' : ''} onClick={() => setTab(value)} key={value}>{label}</button>)}</nav>
-    <a href={apiUrl('export', filterParams(pairs, strategies))} download>Export report JSON</a><div className="filter-bar"><FilterGroup label="Pairs" options={manifest.pairs ?? []} selected={pairs} onChange={(next) => { setUpdating(true); setError(null); setTradePage(0); setPairs(next) }} /><FilterGroup label="Strategies" options={manifest.strategies ?? []} selected={strategies} onChange={(next) => { setUpdating(true); setError(null); setTradePage(0); setStrategies(next) }} /><label className="timezone-control">Timezone<select aria-label="Display timezone" value={timezone} onChange={(event) => setTimezone(event.target.value as DisplayTimezone)}><option value="UTC">UTC</option><option value="Asia/Seoul">KST</option></select></label></div>
+    <header><div className="brand"><img className="logo" src={reportLogo} alt="" /><span>Ohlryn Report</span></div><div className="run-identity"><div><span>Run</span><strong>{manifest.run_id}</strong></div><div><span>Engine</span><strong>{manifest.engine}</strong></div><div><span>Period</span><strong>{compactTimestamp(manifest.start_date, timezone)} — {compactTimestamp(manifest.end_date, timezone)}</strong></div></div></header>
+    <nav className="tabs" role="tablist">{tabs.map(([value, label]) => <button type="button" role="tab" aria-selected={tab === value} className={tab === value ? 'active' : ''} onClick={() => setTab(value)} key={value}>{label}</button>)}<a className="export" href={apiUrl('export', filterParams(pairs, strategies))} download>Export report JSON</a></nav>
+    <div className="filter-bar"><FilterGroup label="Pairs" options={manifest.pairs ?? []} selected={pairs} onChange={(next) => { setUpdating(true); setError(null); setTradePage(0); setPairs(next) }} /><FilterGroup label="Strategies" options={manifest.strategies ?? []} selected={strategies} onChange={(next) => { setUpdating(true); setError(null); setTradePage(0); setStrategies(next) }} /><label className="timezone-control">Timezone<select aria-label="Display timezone" value={timezone} onChange={(event) => setTimezone(event.target.value as DisplayTimezone)}><option value="UTC">UTC</option><option value="Asia/Seoul">KST</option></select></label></div>
     {tab === 'overview' && <>
       {updating && <div className="report-updating" role="status" aria-label="Updating report"><span className="spinner" />Updating</div>}
       <Overview onViewChart={(trade) => {
