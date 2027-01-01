@@ -51,8 +51,9 @@ cargo test
 Before pushing a release tag, a repository administrator configures the
 following on the public `ohlryn/ohlryn` repository:
 
-- Create the GitHub environment `pypi`. Require maintainer approval, disable
-  administrator bypass and allow deployments only from tags matching `v*`.
+- Create the GitHub environment `pypi`. Allow deployments only from
+  tags matching `v*`. The environment has had no required reviewers since
+  2027-01-01.
 - In [PyPI account publishing settings](https://pypi.org/manage/account/publishing/),
   register a GitHub Actions publisher. Set the project name, owner and
   repository to `ohlryn`, workflow filename to `release.yml` and environment
@@ -68,12 +69,18 @@ Cut releases manually as needed.
    changes into a version heading and add the release date. Run the Python
    test suite and `cargo test`.
 2. Once the release changes are on `main`, create an annotated tag at the
-   reviewed release commit. Build and inspect the distributions before pushing
-   the tag. For the first alpha, run these commands from that commit:
+   reviewed release commit. Build and inspect the distributions and get
+   approval for the release before pushing the tag. For the first alpha, build
+   from that commit:
 
    ```bash
    git tag -a v0.1.0a1 -m "Ohlryn 0.1.0a1"
    uv build
+   ```
+
+   Push the tag after review and approval.
+
+   ```bash
    git push origin refs/tags/v0.1.0a1
    ```
 
@@ -82,9 +89,8 @@ Cut releases manually as needed.
    in a clean environment without a source checkout. It runs `ohlryn doctor`
    and `ohlryn init`, backtests synthetic data and reads a summary from the
    saved run.
-4. After verification passes, review the logs and version before approving the
-   `pypi` deployment. Trusted Publishing uploads the same checked sdist and
-   wheel. Treat published tags and distribution filenames as permanent.
+4. When the checks pass, Trusted Publishing automatically uploads the same
+   checked sdist and wheel to PyPI. Treat published tags and distribution filenames as permanent.
 
 ## Updating live bots
 

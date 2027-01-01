@@ -6,9 +6,9 @@ purpose: "Live orders can lose money. Check the reviewed configuration and order
 
 # 3. Connect your account and run
 
-Continue with the same `examples/trading-workflow/bot.jsonc` used in
-[Backtest the strategy](backtesting.md). Keep the strategy and data requirements
-that produced the result you reviewed.
+This example uses `examples/trading-workflow/bot.jsonc` from the source
+repository. Run the commands from the repository root. For an account-free
+walkthrough in the project created by `ohlryn init`, see [Paper trading](paper-trading.md).
 
 ## Connect the account
 
@@ -25,13 +25,21 @@ Review the account margin, leverage ceiling, strategy `stake_amount` and
 `capital_weight`. Live uses the actual account balance; `initial_cash` only
 sets the simulation's starting capital. The starter leaves orders disabled.
 
-Add the reviewed backtest path to the strategy entry in `strategies`:
+Download public prices and save a backtest to review.
 
-```json
-{"live": {"verified_run": "../../reports/runs/first-backtest"}}
+```bash
+ohlryn download --config examples/trading-workflow/bot.jsonc --start 2024-01-01 --end 2024-04-01 --data ./data
+ohlryn backtest --config examples/trading-workflow/bot.jsonc --data ./data --output reports/runs --run-id workflow-backtest
 ```
 
-Enter the reviewed run’s path relative to the bot file.
+Add the reviewed backtest path to the strategy entry in `strategies`.
+
+```json
+{"live": {"verified_run": "../reports/runs/workflow-backtest"}}
+```
+
+Relative `verified_run` paths start one level above the folder containing the
+bot file. Here the base is `examples/`.
 
 ## Check the account and start trading
 

@@ -5,21 +5,18 @@ section: "Get started"
 
 # User guide {#guide}
 
-Run the **bundled example** without downloading prices or connecting an account.
+Create a project, test a strategy on public prices, and run it in paper mode.
+You can follow all five steps without an exchange account or API key.
 
-## Try the example
+1. [Install Ohlryn and create a project](installation.md)
+2. [Download market data](market-data.md)
+3. [Run a backtest and read the results](backtesting.md)
+4. [Edit the strategy and run it again](writing-a-strategy.md)
+5. [Run one round of paper trading](paper-trading.md)
 
-1. [Install and run](installation.md) · Run two strategies on synthetic data.
-2. [Read the results](reading-results.md) · Check the costs of the first of five trades.
-3. [Find the example data file](data.md) · Locate the daily candles used in the first trade.
-
-[Explore the design](../design.md) · How strategies share one account
-
-## Research on market data
-
-[Download prices](market-data.md) → [Run a backtest](backtesting.md) → [Write a strategy](writing-a-strategy.md)
-
-The market example uses `examples/trading-workflow/bot.jsonc`. Its settings differ from the synthetic example.
+The [synthetic walkthrough](installation.md#synthetic-walkthrough)
+reproduces five trades on bundled data. Use it to practice
+[reading results](reading-results.md) and [finding the candles](data.md).
 
 ## Prepare for live operation
 

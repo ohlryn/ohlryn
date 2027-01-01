@@ -106,19 +106,25 @@ def _candidate_backend(value: str) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ohlryn",
-        description="Research-to-live trading framework for external strategies.",
+        description="Develop, backtest and run trading strategies.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
-    subcommands = parser.add_subparsers(dest="command")
+    subcommands = parser.add_subparsers(dest="command", metavar="COMMAND")
+    command_help: dict[str, str] = {}
 
-    init = subcommands.add_parser("init", help="Create a committed demo strategy project.")
+    def add_command(name: str, *, help: str, **kwargs: Any) -> argparse.ArgumentParser:
+        command_help[name] = help
+        return subcommands.add_parser(name, **kwargs)
+
+    init = add_command("init", help="Create a project with a sample strategy and configuration.")
     init.add_argument("path", type=Path, help="New project directory; must not already exist.")
     init.set_defaults(func=run_init_command)
 
-    doctor = subcommands.add_parser(
+    doctor = add_command(
         "doctor",
-        help="Check the local installation, and a config without running it.",
+        help="Check your installation or a backtest configuration.",
         description=(
             "Without a config this answers for the installation. With one it "
             "answers the question a run is about to ask anyway -- does this "
@@ -139,9 +145,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     doctor.set_defaults(func=run_doctor)
 
-    backtest = subcommands.add_parser(
+    backtest = add_command(
         "backtest",
-        help="Run the backtest one config describes and publish its run artifact.",
+        help="Test strategies on historical prices and save the results.",
         description=(
             "The config states the run: its account, costs, instruments, calendar, "
             "strategies, and where its candles and strategy sources live. The "
@@ -219,11 +225,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     backtest.set_defaults(func=run_backtest_command)
 
-    wfa = subcommands.add_parser(
+    wfa = add_command(
         "wfa",
-        help="Search a canonical strategy document using its adjacent research sidecar.",
+        help="Tune settings and test them on later periods.",
+        description=(
+            "Walk-forward analysis tunes strategy settings on a past period and tests "
+            "the chosen settings on the following period, then repeats. The command "
+            "reads the search settings from a matching .research.json beside the "
+            "strategy config."
+        ),
     )
-    wfa.add_argument("--config", type=Path, required=True, help="Canonical strategy document.")
+    wfa.add_argument("--config", type=Path, required=True, help="Strategy configuration file.")
     wfa.add_argument(
         "--engine",
         choices=("python", "rust"),
@@ -238,9 +250,9 @@ def build_parser() -> argparse.ArgumentParser:
     wfa.add_argument("--force", action="store_true", help="Run every window again.")
     wfa.set_defaults(func=run_wfa_command)
 
-    report = subcommands.add_parser(
+    report = add_command(
         "report",
-        help="Build a registered metric set over a published run artifact.",
+        help="Read the results of a saved backtest.",
         description=(
             "Artifacts are the canonical raw record; a report is a query over one. "
             "Every metric set registered in this package is available here, and "
@@ -278,9 +290,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-browser", action="store_true", help="Serve --open without launching a browser."
     )
     report.set_defaults(func=run_report_command)
-    live = subcommands.add_parser(
+    live = add_command(
         "live",
-        help="Check and run one live trading process from a live config.",
+        help="Check, run or control a paper or live trading bot.",
         description=(
             "A live process is stated by one config: which external strategies "
             "it drives, which account profile it binds, where its durable state "
@@ -455,9 +467,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     safety_rearm.add_argument("--incident-id", required=True)
 
-    deploy = subcommands.add_parser(
+    deploy = add_command(
         "deploy",
-        help="Inspect a deployment plan, apply it, check the bot, or read deployment history.",
+        help="Plan, apply or inspect a bot deployment.",
         description=(
             "Use 'plan' for read-only inspection. Use 'apply --candidate DIGEST' "
             "to deploy a verified candidate after confirmation. Use 'status' at any later time "
@@ -554,9 +566,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     deploy.set_defaults(func=run_deploy_dispatch_command, deploy_parser=deploy)
 
-    rollback = subcommands.add_parser(
+    rollback = add_command(
         "rollback",
-        help="Swap a bot's active candidate for one it still holds retained.",
+        help="Switch a deployed bot back to a saved version.",
         description=(
             "Ships nothing: the target already has the retained release "
             "materialized from when it was first activated. Re-checks it "
@@ -592,17 +604,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rollback.set_defaults(func=run_rollback_command)
 
-    build_candidate = subcommands.add_parser(
+    build_candidate = add_command(
         "build-candidate",
-        help="Build, verify and seal one candidate for a bot -- never deploys it.",
+        help="Package a bot and check it before deployment.",
         description=(
-            "Assembles the bot's strategy documents, captures the installed Ohlryn "
-            "revision, and verifies the resulting capsule "
-            "with a real backtest before sealing it. Reuses an already verified "
-            "candidate for identical capsule bytes. Prints the digests and "
-            "backtest summary but never activates anything. With backtest = false "
-            "under [candidate] in the deploy manifest, no backtest runs: the strategies "
-            "are only assembled on the local data before sealing."
+            "Package the bot's strategies, settings and Ohlryn version for later "
+            "deployment. By default it backtests the package, saves the checked "
+            "version, and prints a result summary and identifiers. It reuses an "
+            "identical, already checked package. With backtest = false under "
+            "[candidate] in the deployment file, it checks that the strategies "
+            "load on the local data. The command leaves the running bot as it is."
         ),
     )
     build_candidate.add_argument("--deploy", dest="manifest", type=Path, help=_DEPLOY_HELP)
@@ -628,9 +639,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     build_candidate.set_defaults(func=run_build_candidate_command)
 
-    candidate_data = subcommands.add_parser(
+    candidate_data = add_command(
         "candidate-data",
-        help="Prepare and identify a candidate's public market data.",
+        help="Prepare and record the market data a deployment will use.",
     )
     candidate_data.add_argument("--config", type=Path, required=True)
     candidate_data.add_argument("--data", type=Path, required=True)
@@ -643,25 +654,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     candidate_data.set_defaults(func=run_candidate_data_command)
 
-    candidate_resume = subcommands.add_parser(
+    candidate_resume = add_command(
         "candidate-resume-check",
-        help="Check that each strategy's checkpoint resume reproduces its full run.",
+        help="Check that resuming a strategy matches running it from the start.",
     )
     candidate_resume.add_argument("--config", type=Path, required=True)
     candidate_resume.add_argument("--data", type=Path, required=True)
     candidate_resume.set_defaults(func=run_candidate_resume_check_command)
 
-    candidate_setup = subcommands.add_parser(
+    candidate_setup = add_command(
         "candidate-setup-check",
-        help="Check that a candidate's strategies assemble on its data, without a backtest.",
+        help="Check that strategies load with the deployment data.",
     )
     candidate_setup.add_argument("--config", type=Path, required=True)
     candidate_setup.add_argument("--data", type=Path, required=True)
     candidate_setup.set_defaults(func=run_candidate_setup_check_command)
 
-    prune_candidates = subcommands.add_parser(
+    prune_candidates = add_command(
         "prune-candidates",
-        help="Delete local run artifacts for candidates no bot currently deploys.",
+        help="Remove large backtest files from unused deployment versions.",
         description=(
             "From the local Ohlryn candidate store, deletes "
             "the full raw run artifact (trades/equity/costs) for any "
@@ -676,9 +687,9 @@ def build_parser() -> argparse.ArgumentParser:
     prune_candidates.add_argument("--deploy", dest="manifest", type=Path, help=_DEPLOY_HELP)
     prune_candidates.set_defaults(func=run_prune_candidates_command)
 
-    reference = subcommands.add_parser(
+    reference = add_command(
         "reference",
-        help="Keep a deployed bot's reference record fresh.",
+        help="Update or adopt a deployed bot's reference backtest.",
     )
     reference_commands = reference.add_subparsers(dest="reference_command", required=True)
     refresh_reference = reference_commands.add_parser(
@@ -727,9 +738,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     adopt_reference.set_defaults(func=run_reference_adopt_command)
 
-    provider = subcommands.add_parser(
+    provider = add_command(
         "provider",
-        help="Build a strategy crate into the Rust backtest provider.",
+        help="Set up or build Rust strategies for backtesting.",
     )
     provider_commands = provider.add_subparsers(dest="provider_command", required=True)
     provider_build = provider_commands.add_parser(
@@ -782,7 +793,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     provider_init.set_defaults(func=run_provider_init_command)
 
-    data_command = subcommands.add_parser("data", help="Inspect a data root's stored layouts.")
+    data_command = add_command("data", help="Inspect the files in a market data directory.")
     data_commands = data_command.add_subparsers(dest="data_command", required=True)
     legacy = data_commands.add_parser(
         "legacy",
@@ -798,9 +809,9 @@ def build_parser() -> argparse.ArgumentParser:
     legacy.add_argument("--data", type=Path, help="Data root (default: OHLRYN_ROOT/data).")
     legacy.set_defaults(func=run_data_legacy_command)
 
-    universe_metadata = subcommands.add_parser(
+    universe_metadata = add_command(
         "download-universe-metadata",
-        help="Preserve public Binance product classifications for offline historical selection.",
+        help="Save Binance instrument classifications for historical tests.",
     )
     universe_metadata.add_argument(
         "--data", type=Path, help="Data root (default: OHLRYN_ROOT/data)."
@@ -817,9 +828,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     universe_metadata.set_defaults(func=run_universe_metadata_command)
 
-    download = subcommands.add_parser(
+    download = add_command(
         "download",
-        help="Acquire candles, US equity history and macro series into the directory a run reads.",
+        help="Download market data for a backtest.",
         description=(
             "Downloads exchange candles, US equity history and macro series into the "
             "same layout the backtest loader opens, so a run needs no further "
@@ -949,6 +960,33 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     download.set_defaults(func=run_download_command)
+
+    command_groups = (
+        ("Getting started", ("init", "doctor", "download", "backtest", "report")),
+        ("Research and data", ("wfa", "data", "download-universe-metadata", "provider")),
+        (
+            "Bot operations (paper and live)",
+            (
+                "live",
+                "build-candidate",
+                "candidate-data",
+                "candidate-setup-check",
+                "candidate-resume-check",
+                "deploy",
+                "rollback",
+                "reference",
+                "prune-candidates",
+            ),
+        ),
+    )
+    width = max(map(len, command_help))
+    parser.epilog = "\n\n".join(
+        heading + "\n" + "\n".join(
+            f"  {name:<{width}}  {command_help[name]}" for name in names
+        )
+        for heading, names in command_groups
+    )
+    parser.epilog += "\n\nRun ohlryn COMMAND --help for command options."
 
     return parser
 

@@ -1,13 +1,39 @@
 ---
-title: "Run your first backtest"
+title: "Install Ohlryn and create a project"
 section: "Get started"
 open_sections: 3
-guide_step: installation
 ---
 
-# Run your first backtest {#install-and-first-run}
+# Install Ohlryn and create a project {#install-and-first-run}
 
-Install Ohlryn 0.1.0a1 from PyPI with Python 3.12 or 3.13. The walkthrough then reproduces five trades on synthetic data without an account or API key.
+Start with Git and [uv](https://docs.astral.sh/uv/getting-started/installation/)
+installed. This walkthrough uses the current Ohlryn source, Python 3.13 and the
+`live` extra for paper trading. Run this from the directory where you want to
+create your project.
+
+```bash
+uv tool install --python 3.13 'ohlryn[live] @ git+https://github.com/ohlryn/ohlryn.git'
+uv tool update-shell
+```
+
+Open a new terminal in the same directory so it can find `ohlryn`.
+
+```bash
+ohlryn doctor
+ohlryn init my-project
+cd my-project
+```
+
+Look for `status: ok` from `doctor`. The project contains
+`configs/my-strategy.jsonc` and `strategies/my_strategy.py`.
+
+**Next** · [Download market data](market-data.md) from inside `my-project`. The
+rest of the walkthrough uses public prices without an account or API key.
+
+## Try the repository’s synthetic example {#synthetic-walkthrough}
+
+The following example reproduces five trades using files from the repository.
+It also works with Ohlryn 0.1.0a1 from PyPI and Python 3.12 or 3.13.
 
 ## 1. Check the installation {#installing-from-source}
 

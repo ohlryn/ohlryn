@@ -6,6 +6,23 @@ purpose: "진입과 청산 조건을 작성하고 설정에서 사용할 클래�
 
 # 전략 작성
 
+## 새 프로젝트의 전략 고치기
+
+`my-project`에서 `strategies/my_strategy.py`를 엽니다. 예제는 상대강도지수(RSI)가
+30 미만이면 진입하고 60을 넘으면 청산합니다. 진입 기준을 30에서 35로 고쳐
+저장하고 다시 실행하세요.
+
+```bash
+ohlryn backtest --config configs/my-strategy.jsonc --data ./data --run-id revised-strategy
+```
+
+새 결과는 `runs/revised-strategy`에 저장됩니다. `configs/my-strategy.jsonc`의
+종목이나 봉 길이를 바꿨다면 백테스트 전에 [그 설정으로 시세를 다시 받으세요](market-data.md).
+
+**다음** · [수정한 전략으로 모의 거래하기](paper-trading.md).
+
+## 이동평균 전략 예제
+
 전략은 언제 거래를 시작하고 끝낼지 계산하는 Python 코드입니다.
 먼저 아래의 `examples/guide-walkthrough/workspace/strategies/crossover.py`를 보세요.
 전략 파일은 `workspace/strategies/`에 두고, 설정 파일의 `class_name`에 클래스 이름을 적습니다.

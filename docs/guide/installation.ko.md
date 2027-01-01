@@ -1,13 +1,38 @@
 ---
-title: "첫 백테스트 실행하기"
+title: "올린 설치와 새 프로젝트 만들기"
 section: "처음 시작하기"
 open_sections: 3
-guide_step: installation
 ---
 
-# 첫 백테스트 실행하기 {#설치와-첫-실행}
+# 올린 설치와 새 프로젝트 만들기 {#설치와-첫-실행}
 
-Python 3.12 또는 3.13으로 PyPI에서 Ohlryn 0.1.0a1을 설치하세요. 이어지는 예제에서는 계좌나 API 키 없이 합성 데이터로 거래 5건을 확인합니다.
+Git과 [uv](https://docs.astral.sh/uv/getting-started/installation/)를 먼저
+설치하세요. 이 안내에서는 최신 올린 소스를 Python 3.13에 설치하고, 모의 거래에
+필요한 `live` 추가 패키지도 함께 받습니다. 새 프로젝트를 만들 폴더에서 실행하세요.
+
+```bash
+uv tool install --python 3.13 'ohlryn[live] @ git+https://github.com/ohlryn/ohlryn.git'
+uv tool update-shell
+```
+
+같은 폴더에서 새 터미널을 열면 `ohlryn` 명령을 사용할 수 있습니다.
+
+```bash
+ohlryn doctor
+ohlryn init my-project
+cd my-project
+```
+
+`doctor`의 출력에서 `status: ok`를 확인하세요. 새 프로젝트에는
+`configs/my-strategy.jsonc`와 `strategies/my_strategy.py`가 있습니다.
+
+**다음** · `my-project`에서 [시장 시세 받기](market-data.md)로 이어갑니다.
+모의 거래까지 공개 시세를 사용하며 계좌와 API 키는 필요하지 않습니다.
+
+## 저장소의 합성 예제로 연습하기 {#synthetic-walkthrough}
+
+아래 예제는 저장소에 들어 있는 데이터로 거래 5건을 재현합니다.
+PyPI의 올린 0.1.0a1과 Python 3.12 또는 3.13으로도 실행할 수 있습니다.
 
 ## 1. 설치 확인 {#소스에서-설치하기}
 

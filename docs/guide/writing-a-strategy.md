@@ -6,6 +6,24 @@ purpose: "Define entry and exit rules, then select the class in your configurati
 
 # Writing a strategy
 
+## Edit the new project’s strategy
+
+Open `strategies/my_strategy.py` in `my-project`. The starter enters when its
+relative strength index (RSI) is below 30 and exits when it is above 60.
+Try changing the entry threshold from 30 to 35. Save the file and run:
+
+```bash
+ohlryn backtest --config configs/my-strategy.jsonc --data ./data --run-id revised-strategy
+```
+
+The new result is saved to `runs/revised-strategy`. If you change the market or
+candle length in `configs/my-strategy.jsonc`, [download the matching data](market-data.md)
+before backtesting.
+
+**Next** · [Run the revised strategy in paper mode](paper-trading.md).
+
+## A moving-average example
+
 A strategy is Python code that calculates when to enter and exit a trade.
 Start with `examples/guide-walkthrough/workspace/strategies/crossover.py` below.
 Keep strategy files under `workspace/strategies/` and put the class name in the

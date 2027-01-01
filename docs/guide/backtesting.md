@@ -9,34 +9,21 @@ open_sections: 2
 Use the prices from [Get market data](market-data.md) to run a strategy and
 inspect its trades and results.
 
-## Choose the strategy and settings
-
-Open `examples/trading-workflow/bot.jsonc`. It uses the supplied
-`MomentumStrategy`: buy when the close is above its moving average, and exit
-when it is no longer above it. The example uses a 20-bar average, initial
-simulation capital of 10,000 USDT, and a stake of 100 USDT per entry.
-These values demonstrate the configuration; choose your own capital and sizing.
-
-The strategy code is in
-`examples/live-walkthrough/workspace/strategies/momentum.py`.
-To use your own strategy, change its workspace and class in the same bot file.
-See [Writing a strategy](writing-a-strategy.md) and
-[Configuration](configuration.md) as needed. Review commission, slippage and
-funding assumptions before interpreting a result; the starter models commission
-and leaves slippage and funding disabled.
-
 ## Run and read the result
 
 ```bash
-ohlryn doctor --config examples/trading-workflow/bot.jsonc
-ohlryn backtest --config examples/trading-workflow/bot.jsonc --output reports/runs --run-id first-backtest
-ohlryn report reports/runs/first-backtest
+ohlryn backtest --config configs/my-strategy.jsonc --data ./data --run-id first-backtest
+ohlryn report runs/first-backtest --open
 ```
 
-`doctor` checks the config, strategy and data paths. The backtest then saves its
-manifest and records under `reports/runs/first-backtest`. Read profit/loss,
-drawdown, trade count, costs and individual trades. [Reading results](reading-results.md)
-explains each measure and why some values may be unavailable.
+The backtest reads `./data` from the previous step and saves its records in
+`runs/first-backtest`. The terminal shows a summary. Open the browser report to
+see individual trades. Press Ctrl+C to close it. [Reading results](reading-results.md)
+explains the trade count, profit and loss, drawdown and costs.
+
+**Next** · [Edit the strategy and run it again](writing-a-strategy.md).
+
+## Backtest options
 
 To run only part of an ensemble, pass its strategy IDs after `--strategy`:
 
@@ -78,7 +65,6 @@ backtest with a new `--run-id`; do not overwrite the earlier result.
 Parameter search and [further validation](research-to-live.md) are optional tools
 to investigate a strategy more deeply.
 
-**Next:** [Connect your account and run](account-and-trading.md) with the same strategy.
 
 ## Several configs and a local browser report
 

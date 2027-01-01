@@ -81,7 +81,7 @@ To repeat the backtest, choose a new `--run-id` and pass the printed artifact pa
 
 ## Build your own project
 
-With Git configured and the virtual environment active, run `ohlryn init my-project` outside the checkout. It creates a separate Git repository with sample strategies, data and configuration bundled in the wheel. Run `uv sync` in the new project to install the same Ohlryn release in its own environment.
+Follow the [new project guide](https://docs.ohlryn.dev/guide/) to install the current source, download public prices, edit your strategy and try paper trading without an exchange account or API key.
 
 - [Write a strategy](https://docs.ohlryn.dev/guide/writing-a-strategy/) · [Prepare data](https://docs.ohlryn.dev/guide/data/) · [Configure a backtest](https://docs.ohlryn.dev/guide/configuration/)
 - [Check supported markets and limits](https://docs.ohlryn.dev/#current-support) · [Trading calendars](https://docs.ohlryn.dev/trading-calendar/) ([source](https://github.com/ohlryn/ohlryn/blob/main/docs/trading-calendar.md))

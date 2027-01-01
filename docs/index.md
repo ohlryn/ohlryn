@@ -13,15 +13,18 @@ through Telegram or another provider.
 
 ## Start here
 
-Follow the [guide](guide/index.md) in four steps. If you have not installed
-Ohlryn yet, start with [installation](guide/installation.md).
+Follow the [user guide](guide/index.md) without an exchange account or API key.
 
-| Chapter | What you do |
+| Step | What you do |
 |---|---|
-| [1. Get market data](guide/market-data.md) | Choose market, instrument, timeframe and dates |
-| [2. Backtest the strategy](guide/backtesting.md) | Run on those prices and review trades, profit/loss and costs |
-| [3. Connect your account and run](guide/account-and-trading.md) | Use the same strategy with your account and capital settings |
-| [4. Monitor and receive notifications](guide/monitoring-and-notifications.md) | Watch the bot and connect Telegram or another provider |
+| [Install and create a project](guide/installation.md) | Set up Ohlryn and generate a sample strategy |
+| [Get market data](guide/market-data.md) | Download public prices for that project |
+| [Run a backtest](guide/backtesting.md) | Review trades, profit and loss, and costs |
+| [Edit the strategy](guide/writing-a-strategy.md) | Change a rule and test it on the same prices |
+| [Try paper trading](guide/paper-trading.md) | Run the revised strategy on current prices with simulated orders |
+
+For live trading, see [account setup](guide/account-and-trading.md) and
+[monitoring and alerts](guide/monitoring-and-notifications.md).
 
 ## Current support
 

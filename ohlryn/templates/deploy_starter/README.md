@@ -12,8 +12,8 @@ From this directory, download three months of public candles and run the strateg
 No exchange account or API key is required.
 
 ```sh
-ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01
-ohlryn backtest --config configs/my-strategy.jsonc --report
+ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01 --data ./data
+ohlryn backtest --config configs/my-strategy.jsonc --data ./data --report
 ```
 
 `--report` opens the results in your browser. If the browser doesn't open, visit
@@ -31,3 +31,6 @@ three lines in `configs/my-strategy.jsonc`.
 - `timeframe` sets the candle length, such as `1h` for one hour.
 
 Run the download command again if you change the market or candle length.
+
+Use the [strategy guide](https://docs.ohlryn.dev/guide/writing-a-strategy/) to
+save a revised backtest and carry it into paper trading.
