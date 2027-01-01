@@ -33,32 +33,15 @@ uv는 패키지의 Python 상한을 적용하지 않으므로 설치 명령에�
 
 ## 저장소의 합성 예제로 연습하기 {#synthetic-walkthrough}
 
-아래 예제는 저장소에 들어 있는 데이터로 거래 5건을 재현합니다.
-PyPI의 올린 0.1.0a1과 Python 3.12 또는 3.13으로도 실행할 수 있습니다.
+아래 예제는 저장소의 합성 데이터로 거래 5건을 재현합니다.
 
 ## 1. 설치 확인 {#소스에서-설치하기}
 
-=== "macOS / Linux"
+위에서 설치한 올린 CLI를 사용하세요. 아래 출력은 현재 보고서 형식입니다. 이전 릴리스에서는 항목 이름이나 수치가 다를 수 있습니다.
 
-    ```bash
-    python3 -m venv .venv
-    source .venv/bin/activate
-    python -m pip install ohlryn==0.1.0a1
-    ohlryn doctor
-    ```
-
-=== "Windows PowerShell"
-
-    ```powershell
-    python -m venv .venv
-    .\.venv\Scripts\Activate.ps1
-    python -m pip install ohlryn==0.1.0a1
-    ohlryn doctor
-    ```
-
-Python 3.14 이상에서는 pip가 지원하지 않는 Python 버전이라고 표시합니다. uv가 있다면 첫 명령 대신 `uv venv --python 3.13 --seed .venv`로 새 환경을 만드세요.
-
-위 버전 고정은 아래 저장소 예제의 출력과 비교할 때 사용합니다.
+```bash
+ohlryn doctor
+```
 
 **설치 확인** · `status: ok`
 
@@ -66,7 +49,7 @@ Python 3.14 이상에서는 pip가 지원하지 않는 Python 버전이라고 �
 
 ## 2. 예제 실행 {#커밋된-예제-그대로-돌리기}
 
-이 예제에 필요한 `examples/` 파일은 저장소에 있습니다. Git으로 소스를 받은 뒤 가상 환경을 켠 채 실행하세요. PyPI에서 설치한 CLI를 그대로 씁니다.
+예제에 필요한 `examples/` 파일을 받으려면 Git으로 저장소를 복제하세요.
 
 ```bash
 git clone https://github.com/ohlryn/ohlryn.git
@@ -198,7 +181,7 @@ diff -r out/walkthrough/data examples/guide-walkthrough/expected/data && echo ID
 ## 별도 프로젝트 만들기
 
 위 예제와 별개로, `ohlryn init`은 합성 데이터를 담은 새 Git 저장소를 만들고 첫 커밋을 남깁니다.
-Git에 이름과 이메일을 설정한 후 가상 환경을 켠 채 저장소 밖에서 실행하세요.
+Git에 이름과 이메일을 설정한 후 저장소 밖에서 위에 설치한 올린 CLI를 실행하세요.
 
 ```bash
 ohlryn init my-project
@@ -214,4 +197,4 @@ ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
 
 ## 소스가 필요한 작업
 
-기여하거나 다른 저장소 예제를 실행하려면 위에서 받은 소스를 사용하세요. 소스에서 Python 패키지를 설치하려면 저장소 폴더에서 `python -m pip install -e .`을 실행하세요. Rust 백테스트에는 Rust 도구 모음과 Ohlryn 버전에 맞는 소스에서 빌드한 provider가 필요합니다. [Rust provider](../rust-providers.md) 문서를 참고하세요.
+기여하거나 다른 저장소 예제를 실행하려면 위에서 받은 소스를 사용하세요. 소스에서 Python 패키지를 설치하려면 저장소 폴더에서 가상 환경을 활성화하고 `python -m pip install -e .`을 실행하세요. Rust 백테스트에는 Rust 도구 모음과 Ohlryn 버전에 맞는 소스에서 빌드한 provider가 필요합니다. [Rust provider](../rust-providers.md) 문서를 참고하세요.

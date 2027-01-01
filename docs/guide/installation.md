@@ -33,32 +33,15 @@ rest of the walkthrough uses public prices without an account or API key.
 
 ## Try the repository’s synthetic example {#synthetic-walkthrough}
 
-The following example reproduces five trades using files from the repository.
-It also works with Ohlryn 0.1.0a1 from PyPI and Python 3.12 or 3.13.
+This example reproduces five trades from synthetic data in the repository.
 
 ## 1. Check the installation {#installing-from-source}
 
-=== "macOS / Linux"
+Use the Ohlryn CLI installed above. The sample output shows the current report format. Earlier releases can show different labels or metrics.
 
-    ```bash
-    python3 -m venv .venv
-    source .venv/bin/activate
-    python -m pip install ohlryn==0.1.0a1
-    ohlryn doctor
-    ```
-
-=== "Windows PowerShell"
-
-    ```powershell
-    python -m venv .venv
-    .\.venv\Scripts\Activate.ps1
-    python -m pip install ohlryn==0.1.0a1
-    ohlryn doctor
-    ```
-
-On Python 3.14 or newer, pip reports an incompatible Python version. With uv installed, create a fresh environment with `uv venv --python 3.13 --seed .venv` in place of the first command.
-
-The version pin above is for reproducing the repository example and comparing its output below.
+```bash
+ohlryn doctor
+```
 
 **Installation check** · `status: ok`
 
@@ -66,7 +49,7 @@ The version pin above is for reproducing the repository example and comparing it
 
 ## 2. Run the example {#running-the-committed-example}
 
-The walkthrough needs the files under `examples/` in the repository. Clone it with Git and keep the virtual environment active. Use the CLI you installed from PyPI.
+Clone the repository with Git to get the files under `examples/`.
 
 ```bash
 git clone https://github.com/ohlryn/ohlryn.git
@@ -199,7 +182,7 @@ A different engine version can change the manifest and its fingerprint.
 
 For a project of your own, `ohlryn init` creates a new Git repository with
 synthetic data and makes its first commit. Configure your Git name and email
-first. Run this outside the checkout with the virtual environment active.
+first. Run this outside the checkout with the Ohlryn CLI installed above.
 
 ```bash
 ohlryn init my-project
@@ -215,4 +198,4 @@ Run `uv sync` in the new project to install the same Ohlryn release in its own e
 
 ## Tasks that need source
 
-Use the checkout above to contribute or run the other repository examples. To install the Python package from source, run `python -m pip install -e .` in the checkout. Rust backtests need a Rust toolchain and a provider built from matching Ohlryn source. See [Rust providers](../rust-providers.md).
+Use the checkout above to contribute or run the other repository examples. To install the Python package from source, run `python -m pip install -e .` from an activated virtual environment in the checkout. Rust backtests need a Rust toolchain and a provider built from matching Ohlryn source. See [Rust providers](../rust-providers.md).

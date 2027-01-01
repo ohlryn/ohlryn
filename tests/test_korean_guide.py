@@ -225,7 +225,8 @@ def test_the_install_step_covers_pypi_and_source_checkout() -> None:
         assert pypi_install.splitlines()[0] == command
         assert "ohlryn doctor\n" in setup
         assert "git clone" not in setup
-        assert "python -m pip install ohlryn==0.1.0a1\n" in walkthrough
+        assert "ohlryn==" not in installation
+        assert walkthrough.split("```bash\n", 1)[1].split("```", 1)[0] == "ohlryn doctor\n"
         assert "git clone https://github.com/ohlryn/ohlryn.git" in installation
         assert "python -m pip install -e ." in installation
         assert "--extra download" not in pages["data"]
