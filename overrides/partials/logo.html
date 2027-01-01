@@ -1,1 +1,8 @@
-<img src="{{ config.theme.logo | url }}" alt="" width="24" height="24">
+{% if page and page.meta.template == "home.html" %}
+  <span class="home-header-logo">
+    <img src="{{ 'assets/logo-en-light.svg' | url }}" alt="" width="120">
+    <img src="{{ 'assets/logo-en-dark.svg' | url }}" alt="" width="120">
+  </span>
+{% else %}
+  <img src="{{ config.theme.logo | url }}" alt="" width="24" height="24">
+{% endif %}

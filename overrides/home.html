@@ -3,8 +3,8 @@
 
 {% block hero %}
 <section class="home-hero">
+  <img class="home-watermark" src="{{ 'assets/mark-dark.svg' | url }}" alt="" width="280" height="280">
   <div class="home-wrap">
-    <img class="home-wordmark" src="{{ ('assets/logo-ko-dark.svg' if ko else 'assets/logo-en-dark.svg') | url }}" alt="{{ '올린' if ko else 'Ohlryn' }}" width="186">
     <p class="home-stage">PRE-ALPHA</p>
     <h1>{{ '파이썬 전략을 백테스트하고, 같은 파일로 실거래까지.' if ko else 'Backtest a Python strategy, then run the same file live.' }}</h1>
     <p class="home-audience">{{ '이미 파이썬 매매 전략이 있고, 거래마다 얼마나 비용이 들었는지 알고 싶은 분을 위한 도구입니다.' if ko else 'For Python traders who already have a strategy and want to know what each trade cost.' }}</p>
@@ -32,7 +32,7 @@ ohlryn backtest --config configs/my-strategy.jsonc --data ./data --report</code>
 </section>
 <section class="home-wrap home-steps">
   <h2>{{ '설치부터 모의 거래까지' if ko else 'From install to paper trading' }}</h2>
-  <ol>
+  <ol role="list">
     {% for path, label, description in [
       ('guide/installation/', '설치' if ko else 'Install',
        '올린을 설치하고 새 프로젝트를 만듭니다.' if ko else 'Install Ohlryn and create a project.'),
