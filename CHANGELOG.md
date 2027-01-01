@@ -6,6 +6,45 @@ This file records user-facing changes to Ohlryn. It follows
 
 ## [Unreleased]
 
+### Added
+
+- `ohlryn init` creates an editable Python strategy, a config for public market
+  data and a README with commands to download candles and open a report. The
+  synthetic examples and deployment configuration remain available. The first
+  commit can use a fallback identity when Git user details are missing.
+- A GitHub issue form collects feedback from the first run.
+
+### Changed
+
+- The README and bilingual docs introduce Ohlryn with a real report from a
+  synthetic run and a shared four-command PyPI quickstart. The guides cover
+  public prices, editing a strategy and paper trading. CLI help groups commands
+  for getting started, research and operations.
+- The browser report and docs use the new Ohlryn branding, and the console has
+  a matching tab icon. The report uses clearer date and month labels, moves
+  accounting notes to the bottom and puts the JSON download next to the tabs.
+- The starter README identifies the legacy `crossover-spot` file as a long-only
+  synthetic perpetual futures example.
+
+### Fixed
+
+- Terminal backtests use the browser report's net trade PnL, win rate and
+  profit factor. In the synthetic walkthrough, total PnL changes from
+  `+2,912.0` to `+2,767.5` and PF from `410.53` to `233.44` because commission
+  and funding are included. Groups without losing trades show `no loss`.
+- Calmar uses CAGR divided by the close-marked drawdown before display rounding.
+  In the walkthrough it changes from `94.59` to `28.33`. The cost line separates
+  commission (`-23.3`) and slippage (`-7.2`), previously combined as `-30.6`.
+- The win-rate test counts wins from unrounded net results and reports which
+  side of 50% the evidence supports. The CAGR confidence interval warns about
+  small samples. Table headings and month names are in English, and saved runs
+  print a command to open the report. Trades, returns and run artifacts are unchanged.
+- Strategy charts initially fit the available candles and keep the same view
+  when older candles load. The report keeps the asset line visible above the
+  high-water mark, improves Full range button contrast and distinguishes
+  rising and falling candles in the volume chart.
+- The documentation site serves its linked JSON Schemas.
+
 ## [0.1.0a2] - 2027-01-01
 
 ### Added

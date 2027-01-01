@@ -11,6 +11,7 @@ const chartMocks = vi.hoisted(() => ({
   logicalRangeHandlers: [] as Array<(range: { from: number; to: number } | null) => void>,
   rangeHandlers: [] as Array<(range: { from: number; to: number } | null) => void>,
   setVisibleRange: vi.fn(),
+  setVisibleLogicalRange: vi.fn(),
   visibleRange: null as { from: number; to: number } | null,
   clickHandlers: [] as Array<(event: { hoveredObjectId?: string; time?: number }) => void>,
   crosshairHandlers: [] as Array<(event: { time?: number }) => void>,
@@ -57,7 +58,7 @@ vi.mock('lightweight-charts', () => ({
         if (index >= 0) chartMocks.rangeHandlers.splice(index, 1)
       }),
       setVisibleRange: chartMocks.setVisibleRange,
-      setVisibleLogicalRange: chartMocks.setVisibleRange,
+      setVisibleLogicalRange: chartMocks.setVisibleLogicalRange,
       getVisibleLogicalRange: vi.fn(() => null),
       getVisibleRange: vi.fn(() => chartMocks.visibleRange),
     }),
@@ -203,6 +204,7 @@ beforeEach(() => {
   chartMocks.rangeHandlers.length = 0
   chartMocks.logicalRangeHandlers.length = 0
   chartMocks.setVisibleRange.mockClear()
+  chartMocks.setVisibleLogicalRange.mockReset()
   chartMocks.visibleRange = null
   chartMocks.clickHandlers.length = 0
   chartMocks.crosshairHandlers.length = 0
@@ -429,7 +431,7 @@ it('keeps time-axis labels within the chart overlap limit', async () => {
   const formatter = chartMocks.chartOptions.find((options) => options.timeScale?.tickMarkFormatter)?.timeScale?.tickMarkFormatter
 
   expect(formatter).toBeTypeOf('function')
-  expect([0, 1, 2, 3, 4].map((type) => formatter!(1787443200, type))).toEqual(['2026', '08월', '08-23', '00:00', '00:00:00'])
+  expect([0, 1, 2, 3, 4].map((type) => formatter!(1787443200, type))).toEqual(['2026', 'Aug', '08-23', '00:00', '00:00:00'])
   expect([0, 1, 2, 3, 4].every((type) => formatter!(1787443200, type).length <= 8)).toBe(true)
 })
 
@@ -518,7 +520,7 @@ it('shows terminal-style monthly returns for every year and weekly returns as a 
   fireEvent.click(screen.getByRole('button', { name: 'Monthly' }))
   const monthlyTable = await screen.findByRole('table', { name: 'Monthly returns' })
   expect(within(monthlyTable).getByRole('columnheader', { name: 'Annual' })).toBeInTheDocument()
-  expect(within(monthlyTable).getByRole('columnheader', { name: '01월' })).toBeInTheDocument()
+  expect(within(monthlyTable).getByRole('columnheader', { name: 'Jan' })).toBeInTheDocument()
   const rows = within(monthlyTable).getAllByRole('row')
   expect(rows[1]).toHaveTextContent('2020-1.00%10.00%-10.00%')
   expect(rows.at(-1)).toHaveTextContent('20266.00%6.00%')
@@ -681,18 +683,18 @@ it('preserves the visible zoom span while panning and allows wheel zoom to repla
   expect(Number(params.get('to')) - Number(params.get('from'))).toBe(500000)
 })
 
-it('restores the initially fitted range before rebuilding a chart for display changes', async () => {
+it('restores the initial candle range before rebuilding a chart for display changes', async () => {
   window.history.replaceState(null, '', '/?tab=strategy&pairs=BTC%2FUSDT%3AUSDT&strategies=alpha')
-  const fittedRange = { from: 1785542400, to: 1787443200 }
-  chartMocks.visibleRange = fittedRange
+  const initialRange = { from: 1785542400, to: 1785546000 }
+  chartMocks.visibleRange = initialRange
   render(<App />)
   await screen.findByLabelText('BTC/USDT:USDT strategy chart')
-  expect(chartMocks.fitContent).toHaveBeenCalledTimes(1)
+  expect(chartMocks.setVisibleLogicalRange).toHaveBeenCalledExactlyOnceWith({ from: 0, to: 1.08 })
 
   fireEvent.click(screen.getByRole('button', { name: 'Toggle indicator ema' }))
 
-  expect(chartMocks.fitContent).toHaveBeenCalledTimes(1)
-  expect(chartMocks.setVisibleRange).toHaveBeenCalledWith(fittedRange)
+  expect(chartMocks.setVisibleLogicalRange).toHaveBeenCalledTimes(1)
+  expect(chartMocks.setVisibleRange).toHaveBeenCalledWith(initialRange)
 })
 
 it('links the crosshair timestamp across comparison charts without echo loops', async () => {
@@ -835,6 +837,7 @@ it('loads earlier candle pages when a chart reaches its stored left boundary', a
   await waitFor(() => expect(chartMocks.rangeHandlers).toHaveLength(2))
   expect(screen.queryByRole('button', { name: 'Load earlier candles' })).not.toBeInTheDocument()
 
+  fireEvent.pointerDown(screen.getAllByLabelText('BTC/USDT:USDT strategy chart')[0])
   act(() => chartMocks.rangeHandlers[0]({ from: 1785542400, to: 1785546000 }))
 
   await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => new URL(String(input)).searchParams.has('before'))).toBe(true))
@@ -898,13 +901,12 @@ it('bounds the retained candle window while loading earlier pages', async () => 
 
   act(() => { for (let index = 0; index < 10; index += 1) chartMocks.rangeHandlers[0](newerRange) })
   expect(candleRequests).toHaveLength(pages.length + 1)
-  expect(chartMocks.fitContent).toHaveBeenCalledTimes(1)
+  expect(chartMocks.setVisibleLogicalRange.mock.calls.filter(([range]) => range.from === 0 && range.to === 1.08)).toHaveLength(1)
 })
 
-it('does not treat the initial fitContent range as a request for every earlier candle page', async () => {
+it('does not request earlier candle pages while fitting the initial candle range', async () => {
   window.history.replaceState(null, '', '/?tab=strategy&pairs=BTC%2FUSDT%3AUSDT&strategies=alpha')
   const boundary = { from: 1785542400, to: 1785546000 }
-  chartMocks.fitContent.mockImplementation(() => chartMocks.rangeHandlers.at(-1)?.(boundary))
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     const url = new URL(String(input))
     const name = url.pathname.split('/').at(-1) as keyof typeof responses
@@ -918,7 +920,8 @@ it('does not treat the initial fitContent range as a request for every earlier c
   render(<App />)
   await screen.findByText('bt_20260823T093000Z_deadbeef')
   await screen.findByRole('heading', { name: /BTC\/USDT:USDT · alpha/ })
-  await act(async () => { await Promise.resolve() })
+  await waitFor(() => expect(chartMocks.rangeHandlers).toHaveLength(1))
+  await act(async () => { chartMocks.rangeHandlers[0](boundary) })
 
   expect(fetchMock.mock.calls.some(([input]) => new URL(String(input)).searchParams.has('before'))).toBe(false)
 })

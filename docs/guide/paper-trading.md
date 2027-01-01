@@ -6,6 +6,58 @@ purpose: "Follow exchange prices and inspect simulated fills, fees and funding i
 
 # Paper trading
 
+## Run one round from the new project
+
+From `my-project`, copy `configs/my-strategy.jsonc` after [backtesting your revised
+strategy](writing-a-strategy.md).
+
+```bash
+cp configs/my-strategy.jsonc configs/paper.jsonc
+```
+
+In `configs/paper.jsonc`, add this line after `"timeframe": "1h"` in the
+`strategies[0]` object. Add a comma after the timeframe line.
+
+```jsonc
+"live": {"verified_run": "runs/revised-strategy"}
+```
+
+A relative `verified_run` starts one level above the folder containing the
+bot file. For `configs/paper.jsonc`, that is the project root, so
+`runs/revised-strategy` points to the saved backtest. If you backtested with a
+different run ID, use that name here.
+
+Add these three fields at the top level of `configs/paper.jsonc`, before
+`"strategies"`. Keep the existing account, strategy and costs.
+
+```jsonc
+"workspace": {"source": "external", "path": "../strategies", "layout": "direct"},
+"venue": {
+  "exchange": "binance",
+  "market": "futures",
+  "position_mode": "one-way",
+  "paper": {}
+},
+"runtime": {"directory": "../.ohlryn/paper", "orders": "enabled"},
+```
+
+The workspace path and runtime directory are relative to `configs/`.
+`layout: "direct"` loads Python files directly from `strategies/`. The empty
+`venue.paper` object takes the starting balance and trading costs from the
+backtest settings.
+
+```bash
+ohlryn live doctor --config configs/paper.jsonc
+ohlryn live safety re-arm --config configs/paper.jsonc --incident-id uninitialized
+ohlryn live run --config configs/paper.jsonc --rounds 1
+```
+
+Look for `orders: paper` in the doctor output. The safety command allows the
+new local ledger to accept simulated orders. The run reads public Binance
+prices and exits after one round. A round can finish with zero orders when
+there is no signal. The files `trades.db` and `paper_venue.db` are in
+`.ohlryn/paper/`.
+
 ## Set up a paper account
 
 For a public market, replace `venue.credentials` with `venue.paper` and set
@@ -13,7 +65,7 @@ For a public market, replace `venue.credentials` with `venue.paper` and set
 and settled funding rates. The local paper ledger fills the orders. Use a separate
 `runtime.directory` for each paper account.
 
-Only the venue object changes. Paper and live trading share the same order processing,
+Paper and live trading share the same order processing,
 per-strategy ledger in `trades.db`, stops and targets, safety controls, monitor API,
 console and Telegram notifications.
 

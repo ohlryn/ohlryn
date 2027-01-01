@@ -6,9 +6,9 @@ purpose: "실계좌 주문은 손실을 일으킬 수 있습니다. 연결 전�
 
 # 3. 내 계좌에 연결하고 실행하기
 
-[전략 백테스트하기](backtesting.md)에서 사용한
-`examples/trading-workflow/bot.jsonc`를 계속 씁니다.
-검토한 결과를 만든 전략과 데이터 요구사항을 유지하세요.
+이 예제는 소스 저장소의 `examples/trading-workflow/bot.jsonc`를 사용합니다.
+저장소 최상위 폴더에서 실행하세요. `ohlryn init`으로 만든 프로젝트에서 계좌 없이
+따라 하려면 [모의 거래](paper-trading.md)를 참고하세요.
 
 ## 계좌 연결하기
 
@@ -24,13 +24,20 @@ Binance 예제를 계속한다면
 실거래는 실제 계좌 잔고를 사용합니다. `initial_cash`는 백테스트의 시작 자금입니다.
 시작 설정은 주문을 꺼 둡니다.
 
+공개 시세를 받아 백테스트를 실행하고 결과를 검토하세요.
+
+```bash
+ohlryn download --config examples/trading-workflow/bot.jsonc --start 2024-01-01 --end 2024-04-01 --data ./data
+ohlryn backtest --config examples/trading-workflow/bot.jsonc --data ./data --output reports/runs --run-id workflow-backtest
+```
+
 `strategies`의 전략 항목에 검토한 백테스트 경로를 추가합니다.
 
 ```json
-{"live": {"verified_run": "../../reports/runs/first-backtest"}}
+{"live": {"verified_run": "../reports/runs/workflow-backtest"}}
 ```
 
-봇 파일이 있는 폴더를 기준으로 검토한 실행의 경로를 적으세요.
+상대 경로로 적은 `verified_run`은 봇 파일 폴더보다 한 단계 위에서 찾습니다. 이 예제에서는 `examples/`가 기준입니다.
 
 ## 계좌를 확인하고 거래 시작하기
 

@@ -1,6 +1,7 @@
 """The CLI and installed providers share one resolved run and artifact boundary."""
 
 import json
+import shlex
 from importlib.metadata import EntryPoint
 from pathlib import Path
 
@@ -90,8 +91,18 @@ def test_python_cli_keeps_redirected_output_free_of_progress(tmp_path, capsys):
         == 0
     )
     captured = capsys.readouterr()
-    assert captured.err == ""
+    (hint,) = captured.err.splitlines()
+    assert hint.startswith("Open report: ")
+    assert shlex.split(hint.removeprefix("Open report: ")) == [
+        "ohlryn",
+        "report",
+        str(tmp_path / "no-progress-example"),
+        "--open",
+        "--data",
+        str(EXAMPLE / "data"),
+    ]
     assert "artifact:" in captured.out
+    assert "Open report:" not in captured.out
 
 
 def test_candidate_plain_progress_and_summary_period(tmp_path, capsys, monkeypatch):

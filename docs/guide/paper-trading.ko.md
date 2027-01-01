@@ -6,6 +6,56 @@ purpose: "거래소 시세를 사용해 별도 모의 계좌에서 체결과 수
 
 # 모의 거래
 
+## 새 프로젝트에서 한 번 실행하기
+
+[수정한 전략을 백테스트](writing-a-strategy.md)한 뒤 `my-project`에서
+`configs/my-strategy.jsonc`를 복사하세요.
+
+```bash
+cp configs/my-strategy.jsonc configs/paper.jsonc
+```
+
+`configs/paper.jsonc`의 첫 번째 전략(`strategies[0]`)에서
+`"timeframe": "1h"` 줄 끝에 쉼표를 붙이고 바로 아래에 이 줄을 넣으세요.
+
+```jsonc
+"live": {"verified_run": "runs/revised-strategy"}
+```
+
+상대 경로로 적은 `verified_run`은 봇 파일이 든 폴더보다 한 단계 위에서 찾습니다.
+`configs/paper.jsonc`에서는 프로젝트 최상위 폴더가 기준이므로
+`runs/revised-strategy`가 저장한 백테스트를 가리킵니다. 백테스트에 다른
+실행 이름을 썼다면 여기도 그 이름을 적으세요.
+
+`configs/paper.jsonc`의 최상위 객체에서 `"strategies"` 앞에 아래 세 항목을
+추가하세요. 기존 계좌, 전략, 비용 설정은 그대로 둡니다.
+
+```jsonc
+"workspace": {"source": "external", "path": "../strategies", "layout": "direct"},
+"venue": {
+  "exchange": "binance",
+  "market": "futures",
+  "position_mode": "one-way",
+  "paper": {}
+},
+"runtime": {"directory": "../.ohlryn/paper", "orders": "enabled"},
+```
+
+전략 폴더와 실행 폴더의 상대 경로는 `configs/`가 기준입니다.
+`layout: "direct"`는 `strategies/` 바로 아래에서 Python 파일을 불러옵니다.
+`venue.paper`를 빈 객체로 두면 백테스트 설정을 초기 잔고와 거래 비용에 사용합니다.
+
+```bash
+ohlryn live doctor --config configs/paper.jsonc
+ohlryn live safety re-arm --config configs/paper.jsonc --incident-id uninitialized
+ohlryn live run --config configs/paper.jsonc --rounds 1
+```
+
+`doctor` 출력에서 `orders: paper`를 확인하세요. 안전 상태 초기화 명령은
+새 로컬 장부에서 모의 주문을 허용합니다. 실행 명령은 바이낸스 공개 시세를
+읽고 한 차례 처리한 뒤 종료합니다. 신호가 없으면 주문 0건으로 끝날 수
+있습니다. `trades.db`와 `paper_venue.db`는 `.ohlryn/paper/`에 저장됩니다.
+
 ## 모의 계좌 설정
 
 공개 시세를 쓰는 거래소라면 `venue.credentials` 대신 `venue.paper`를 지정하고

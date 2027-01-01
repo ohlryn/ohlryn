@@ -17,7 +17,12 @@ import pandas as pd
 
 from ohlryn.backtest import REPORT_DEFINITIONS, ArtifactReader
 from ohlryn.backtest.artifacts import _thaw_json
-from ohlryn.backtest.report_definitions import _annualized_r_multiple, _r_multiple_distribution
+from ohlryn.backtest.report_definitions import (
+    _annualized_r_multiple,
+    _r_multiple_distribution,
+    calmar_ratio,
+    net_trade_groups,
+)
 from ohlryn.backtest.report_summary import report_payload
 from ohlryn.backtest.reporting import (
     CanonicalReportModel,
@@ -205,7 +210,6 @@ class ReportProjection:
         if key in self.summary_cache:
             return self.summary_cache[key]
         model = self._scope_model(pairs, strategies)
-        selected = self._selected(pairs, strategies)
         trade_context = replace(
             model, equity=self.model.equity, equity_availability=self.model.equity_availability
         )
@@ -249,24 +253,9 @@ class ReportProjection:
         for alias, name in _ALIASES.items():
             summary[alias] = summary.get(name)
             metrics[alias] = metrics[name]
-        # Group tables label their net ledger semantics; no filtered replay.
-        for field, key_name in (("pair", "pair_stats"), ("strategy_id", "strategy_stats")):
-            groups = {}
-            for group in dict.fromkeys(t[field] for t in selected if t[field] is not None):
-                trades = [t for t in selected if t[field] == group and t["pnl"] is not None]
-                winning = sum(t["pnl"] for t in trades if t["pnl"] > 0)
-                losing = -sum(t["pnl"] for t in trades if t["pnl"] < 0)
-                groups[group] = {
-                    "trade_count": len(trades),
-                    "win_rate": sum(t["pnl"] > 0 for t in trades) / len(trades) * 100
-                    if trades
-                    else None,
-                    "pnl": sum(t["pnl"] for t in trades),
-                    "profit_factor": winning / losing if losing else None,
-                    "long_pnl": sum(t["pnl"] for t in trades if t["side"] == "long"),
-                    "short_pnl": sum(t["pnl"] for t in trades if t["side"] == "short"),
-                }
-            summary[key_name] = groups
+        summary["calmar"] = calmar_ratio(summary.get("cagr"), summary["mdd"])
+        summary["pair_stats"] = net_trade_groups(model.trades, "instrument_id")
+        summary["strategy_stats"] = net_trade_groups(model.trades, "strategy_id")
         # Every unavailable UI field carries a reason, including absent legacy fields.
         for name in ("yearly_r_multiple", "mean_r_multiple", "avg_trade_return"):
             if name not in metrics:

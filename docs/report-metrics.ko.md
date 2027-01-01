@@ -18,14 +18,14 @@ purpose: "같은 이름의 지표도 계산 방법이 다를 수 있습니다. �
 Time Range: 2026-01-01T00:00:00.000000Z ~ 2026-06-29T00:00:00.000000Z
   ROI                 13.84% │   MDD                 -1.07%
   CAGR                30.27% │   Trade MDD           -0.32%
-  Win Rate             80.0% │   Calmar               95.27
+  Win Rate             80.0% │   Calmar               28.33
   Market In Time      77.65% │   Underwater             21d
                              │   Trades                   5
   Commission: -23.3 │ Funding: -121.1 │ Slippage: -7.2 │ P&L Impact: -151.7
 
 Monthly Returns
 ----------------------------------------------------------------------------------------------------------------------------
-      | Total  |   01   |   02   |   03   |   04   |   05   |   06   |   07   |   08   |   09   |   10   |   11   |   12   |
+      | Total  |  Jan   |  Feb   |  Mar   |  Apr   |  May   |  Jun   |  Jul   |  Aug   |  Sep   |  Oct   |  Nov   |  Dec   |
 ----------------------------------------------------------------------------------------------------------------------------
 2026  | 13.84% |  0.0%  | 1.22%  | 1.87%  | 4.53%  | 1.77%  | 3.77%  |        |        |        |        |        |        |
 ----------------------------------------------------------------------------------------------------------------------------
@@ -46,11 +46,11 @@ Monthly Returns
 | Market In Time | `market_in_time` | 관측한 equity 기간 중 하나 이상의 거래가 열려 있던 시간의 비율입니다. 거래 구간은 관측 기간으로 자르고, 겹친 시간은 한 번만 셉니다. |
 | MDD | `mtm_mdd` | 종가 MTM equity가 그때까지의 종가 MTM 고점에서 가장 깊게 내려간 signed 낙폭입니다. 0 또는 음수입니다. |
 | Trade MDD | `realized_mdd` | FX 환산을 선언한 런은 기준 통화 `equity` 곡선의 signed 최대 낙폭입니다. 기존 단일 통화 런은 열린 mark를 제거한 `realized_equity`를 사용합니다. 개별 거래의 최대 손실을 뜻하지 않습니다. |
-| Calmar | renderer에서 유도 | 반올림하지 않은 canonical 입력으로 `CAGR / abs(realized_mdd)`를 계산한 뒤 소수 둘째 자리로 반올림합니다. Ohlryn은 의도적으로 **화면의 MDD가 아니라 realized MDD**를 씁니다. realized MDD가 0이거나 unavailable이면 표시하지 않습니다. |
+| Calmar | `cagr`와 `mtm_mdd`에서 계산 | 브라우저 보고서와 같은 원본 값으로 `CAGR / abs(MDD)`를 계산한 뒤 표시용으로 반올림합니다. MDD가 0이거나 측정할 수 없으면 Calmar도 표시할 수 없습니다. |
 | Underwater | `max_underwater_days` | 종가 MTM equity 고점에서 그 고점을 회복할 때까지 가장 길게 걸린 시간입니다. 런이 고점 아래에서 끝나면 회복하지 못한 꼬리도 셉니다. |
 | Trades | `generic-summary.trade_count` | 런의 거래 레코드 수입니다. 다른 definition이 모든 레코드를 채점할 수 있는지와 무관합니다. |
 
-Win Rate를 제외하면 요약은 scalar 0 셀을 그리지 않습니다. `present`인 0과 요약에서
+Win Rate와 Calmar를 제외하면 요약은 scalar 0 셀을 그리지 않습니다. `present`인 0과 요약에서
 생략된 셀을 구분해야 하면 `--renderer plain`이나 `ohlryn report`를 쓰세요.
 
 ## 세 가지 drawdown mark
@@ -125,33 +125,32 @@ CLI가 제공하는 `--renderer` 선택지는 3개입니다.
 
 - `backtest-report`는 캔들 백테스트의 기본입니다. 전략을 판정할 때 보는 리포트를 이 순서로
   그립니다: 요약과 비용 줄, 통계 검증(`render_statistical_validation`), 연간표
-  (`render_yearly_report_table`), 그룹이 둘 이상이면 `gross-attribution`의 종목별·전략별 성적 표
-  (종목이 30개를 넘으면 개수만 표시), 월간 수익률 격자. `summary-grid`와 일부러 다릅니다: 요약에
-  `R Multiple`(`gross-r-multiple.annualized_r_multiple`)이 있고, Win Rate는 gross 기준
-  (`gross-trade-quality.win_rate` — 비용 차감 전 결과의 부호로 승패)이며, Commission은 비용 원장의
-  수수료+슬리피지이고, 모든 값은 소수 둘째 자리로 저장한 수치라 Calmar도 반올림된 CAGR·Trade MDD로
-  계산합니다. 색상은 터미널에서만 쓰고 `--plain`으로 끕니다.
+  (`render_yearly_report_table`), 그룹이 둘 이상이면 종목별·전략별 성적 표
+  (종목이 30개를 넘으면 개수만 표시), 월간 수익률 격자. 요약에
+  `R Multiple`(`gross-r-multiple.annualized_r_multiple`)도 표시합니다.
+  PnL, Win Rate, PF는 수수료와 펀딩을 반영한 거래 순손익을 씁니다.
+  PF는 양수인 순손익 합계를 음수인 순손익 합계의 절댓값으로 나눕니다.
+  순손익이 기록된 거래가 있고 진 거래가 없으면 `no loss`를 표시합니다.
+  비용 줄은 수수료와 슬리피지를 따로 보여 줍니다. 색상은 터미널에서만 쓰고 `--plain`으로 끕니다.
 - `summary-grid`는 할당 백테스트의 기본입니다. 압축 요약, 비용 줄, year-by-month 격자를 그린 뒤
-  값 없는 `--report`로 로컬 브라우저 보고서를 엽니다. 개별 definition은
+  실행을 저장했으면 브라우저 보고서를 여는 `Open report` 명령을 출력합니다.
+  값 없는 `--report`는 보고서를 자동으로 엽니다. 개별 definition은
   `ohlryn report <artifact> --definition <name>`으로 조회합니다.
 - `plain`은 요청한 각 definition의 모든 지표를 출력하고 unavailable state와 reason을
   보존합니다. Plain layout에 필요한 unit은 표시하지만, 값만으로 분명한 scalar unit과
   structured-value unit은 의도적으로 생략합니다. 요청한 definition이 없으면 요약이 쓰는
   definition 4종을 출력합니다.
 
-공개 Python helper 2개가 legacy-compatible 전문 화면을 추가로 그리지만
-`--renderer` 선택지는 아닙니다.
+`backtest-report`는 공개 Python 함수 두 개로 통계와 연간표를 그립니다.
 
 - `render_statistical_validation`은 `H₀=50%`에 대한 양측 binomial Win Rate 검정을
-  그립니다. 진입 시점 equity 대비 gross 거래 수익률을 화면의 소수 둘째 자리로 반올림한
-  뒤 양수인 거래가 승리이고 분모는 전체 거래 레코드 수입니다. Bootstrap `CAGR 95% CI`,
-  그리고 model에 benchmark가 있으면 benchmark 수익률과
-  `Alpha = ROI - benchmark return`도 그립니다. 이 CAGR 구간은
-  gross running-capital 거래 수익률을 resample하므로 point estimate가 끝점 equity 기반
-  `growth-profile.cagr`와 같을 필요는 없습니다.
+  그립니다. 순손익이 기록된 거래를 분모로 삼고, 표시용 반올림 전 순손익이 양수이면 승리입니다.
+  유의한 결과는 50% 위인지 아래인지 함께 알려 줍니다. `CAGR 95% CI`는 거래 시점까지 누적한
+  자본 대비 비용 차감 전 수익률을 복원 추출해 계산하며, 계산에 쓴 거래가 6건 미만이면 그 수를
+  알려 줍니다. 비교 지표를 제공한 실행은 비교 수익률과 `Alpha = ROI - benchmark return`도 표시합니다.
 - `render_yearly_report_table`은 `yearly_returns`에서 `Annual(%)`을,
   세 가지 연도별 drawdown 경로에서 `MDD(%)`·`L.MDD(%)`·`T.MDD(%)`를,
-  거래를 연 해에 귀속한 gross 거래 수·승률을 그립니다. `Long(%)`과 `Short(%)`은
+  거래를 닫은 해에 귀속한 거래 수와 순손익 기준 승률을 그립니다. `Long(%)`과 `Short(%)`은
   다릅니다. 각 기여분은 `price difference × order quantity × side / entry-time equity`이며,
   price difference는 reduce/close order의 requested price와 거래의 entry execution
   price 사이에서 구합니다. 이를 해당 order의 calendar year에 합산합니다.

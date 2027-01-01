@@ -5,21 +5,18 @@ section: "처음 시작하기"
 
 # 사용 가이드 {#가이드}
 
-**저장소 예제**는 시세 다운로드나 계좌 연결 없이 실행할 수 있습니다.
+새 프로젝트를 만들고 공개 시세로 전략을 검증한 뒤 모의 거래를 실행합니다.
+계좌와 API 키 없이 아래 다섯 단계를 따라갈 수 있습니다.
 
-## 예제로 익히기
+1. [올린 설치와 새 프로젝트 만들기](installation.md)
+2. [시장 시세 받기](market-data.md)
+3. [백테스트 실행하고 결과 읽기](backtesting.md)
+4. [전략을 고쳐 다시 실행하기](writing-a-strategy.md)
+5. [모의 거래 한 번 실행하기](paper-trading.md)
 
-1. [설치와 첫 실행](installation.md) · 합성 데이터로 두 전략을 실행합니다.
-2. [결과 읽기](reading-results.md) · 거래 5건 중 첫 거래의 손익과 비용을 확인합니다.
-3. [예제 시세 파일 찾기](data.md) · 첫 거래에 쓴 일봉을 엽니다.
-
-[올린의 설계](../design.md) · 여러 전략이 한 계좌의 자금을 나누는 방식
-
-## 내 데이터로 검증하기
-
-[시세 받기](market-data.md) → [전략 실행하기](backtesting.md) → [전략 바꾸기](writing-a-strategy.md)
-
-시장 데이터 예제는 `examples/trading-workflow/bot.jsonc`를 사용합니다. 첫 실행의 합성 데이터 예제와 다른 설정입니다.
+[합성 예제](installation.md#synthetic-walkthrough)는 저장소에 들어 있는
+데이터로 거래 5건을 재현합니다. [손익 읽기](reading-results.md)와
+[시세 파일 찾기](data.md)를 연습할 때 사용하세요.
 
 ## 실거래를 준비한다면
 

@@ -182,6 +182,8 @@ def test_a_translation_does_not_link_to_the_translated_filename(korean: Path) ->
 def test_every_link_a_translation_makes_resolves(english: Path, korean: Path) -> None:
     for target in _links(korean):
         resolved = (korean.parent / target.split("#")[0]).resolve()
+        if resolved.is_relative_to(_DOCS / "schemas") and resolved.name.endswith(".schema.json"):
+            resolved = _DOCS.parent / "ohlryn" / resolved.relative_to(_DOCS)
         assert resolved.exists(), f"{korean.name} -> {target}"
 
 

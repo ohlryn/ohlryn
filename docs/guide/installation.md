@@ -1,39 +1,47 @@
 ---
-title: "Run your first backtest"
+title: "Install Ohlryn and create a project"
 section: "Get started"
 open_sections: 3
-guide_step: installation
 ---
 
-# Run your first backtest {#install-and-first-run}
+# Install Ohlryn and create a project {#install-and-first-run}
 
-Install Ohlryn 0.1.0a1 from PyPI with Python 3.12 or 3.13. The walkthrough then reproduces five trades on synthetic data without an account or API key.
+Install Git and [uv](https://docs.astral.sh/uv/getting-started/installation/) first.
+Install Ohlryn from PyPI with Python 3.13 and the `live` extra for paper trading.
+Run this from the directory where you want to create your project.
+
+```bash
+uv tool install --python 3.13 'ohlryn[live]'
+uv tool update-shell
+```
+
+Open a new terminal in the same directory so it can find `ohlryn`.
+
+```bash
+ohlryn doctor
+ohlryn init my-project
+cd my-project
+```
+
+The install command selects Python 3.13 explicitly because uv ignores package upper Python bounds.
+
+Look for `status: ok` from `doctor`. The project contains
+`configs/my-strategy.jsonc` and `strategies/my_strategy.py`.
+
+**Next** · [Download market data](market-data.md) from inside `my-project`. The
+rest of the walkthrough uses public prices without an account or API key.
+
+## Try the repository’s synthetic example {#synthetic-walkthrough}
+
+This example reproduces five trades from synthetic data in the repository.
 
 ## 1. Check the installation {#installing-from-source}
 
-=== "macOS / Linux"
+Use the Ohlryn CLI installed above. The sample output shows the current report format. Earlier releases can show different labels or metrics.
 
-    ```bash
-    python3 -m venv .venv
-    source .venv/bin/activate
-    python -m pip install ohlryn==0.1.0a1
-    ohlryn doctor
-    ```
-
-=== "Windows PowerShell"
-
-    ```powershell
-    python -m venv .venv
-    .\.venv\Scripts\Activate.ps1
-    python -m pip install ohlryn==0.1.0a1
-    ohlryn doctor
-    ```
-
-On Python 3.14 or newer, pip reports an incompatible Python version. With uv installed, create a fresh environment with `uv venv --python 3.13 --seed .venv` in place of the first command.
-
-For a standalone CLI with uv, run `uv tool install --python 3.13 ohlryn==0.1.0a1`. Select Python 3.13 explicitly because uv ignores the upper Python limit of packages it installs.
-
-When this alpha is the only compatible release on the index, `python -m pip install ohlryn` can install it without `--pre`. Use the version pin above to install exactly 0.1.0a1. Use `python -m pip install --pre ohlryn` to include pre-releases when letting pip choose a version.
+```bash
+ohlryn doctor
+```
 
 **Installation check** · `status: ok`
 
@@ -41,7 +49,7 @@ When this alpha is the only compatible release on the index, `python -m pip inst
 
 ## 2. Run the example {#running-the-committed-example}
 
-The walkthrough needs the files under `examples/` in the repository. Clone it with Git and keep the virtual environment active. Use the CLI you installed from PyPI.
+Clone the repository with Git to get the files under `examples/`.
 
 ```bash
 git clone https://github.com/ohlryn/ohlryn.git
@@ -78,54 +86,56 @@ artifact: runs/walkthrough
 Time Range: 2026-01-01 00:00:00+00:00 ~ 2026-06-29 00:00:00+00:00
   ROI                 13.84% │   MDD                 -1.07%
   CAGR                30.27% │   Trade MDD           -0.32%
-  R Multiple         795.45R │   Calmar               94.59
+  R Multiple         795.45R │   Calmar               28.33
   Win Rate             80.0% │   Underwater             21d
   Market In Time      77.65% │   Trades                   5
-  Commission: -30.6 │ Funding: -121.1 │ P&L Impact: -151.7
+  Commission: -23.3 │ Slippage: -7.2 │ Funding: -121.1 │ P&L Impact: -151.7
 
-통계적 검증
-  Win Rate 검정: 80.0% vs H₀=50%  p=0.3750  [비유의] — 거래 수 부족 또는 엣지 미약
-  CAGR 95% CI:   [12.2% ~ 55.2%]  점추정: 32.0% — 순서 무관 양의 수익
+Statistical checks
+  Win Rate test: 80.0% vs H₀=50%  p=0.3750  [not significant] — too few trades or a weak edge
+  CAGR 95% CI:   [12.2% ~ 55.2%]  point estimate: 32.0% — above zero, but only 5 trades
 
-연간 수익률
+Yearly returns
 +-------+----------+--------+---------+-------+---------+---------+-------+-------+---------+---------+---------+---------+
 | Year  |Annual(%) |Long(%) |Short(%) |MDD(%) |L.MDD(%) |T.MDD(%) |Trades |Win(%) |L.Trades |L.Win(%) |S.Trades |S.Win(%) |
 +-------+----------+--------+---------+-------+---------+---------+-------+-------+---------+---------+---------+---------+
 | 2026  |     13.8%|   14.0%|     0.0%|  -1.1%|    -1.2%|    -0.3%|      5|  80.0%|        5|    80.0%|        0|     0.0%|
 +-------+----------+--------+---------+-------+---------+---------+-------+-------+---------+---------+---------+---------+
 
-종목별 성적
+By pair, after costs
 +-------------------+---------+---------+---------+---------+---------+----------+---------+---------+
 |       Pair        | Trades  | Win(%)  |   PnL   |   PF    |Long PnL |Short PnL |L.Trades |S.Trades |
 +-------------------+---------+---------+---------+---------+---------+----------+---------+---------+
-|DEMO/USDT          |        3|    66.7%| +1,435.2|   202.84| +1,435.2|      +0.0|        3|        0|
-|DEMOPERP/USDT:USDT |        2|   100.0%| +1,476.8|     0.00| +1,476.8|      +0.0|        2|        0|
+|DEMO/USDT          |        3|    66.7%| +1,419.9|   120.26| +1,419.9|      +0.0|        3|        0|
+|DEMOPERP/USDT:USDT |        2|   100.0%| +1,347.5|  no loss| +1,347.5|      +0.0|        2|        0|
 +-------------------+---------+---------+---------+---------+---------+----------+---------+---------+
-|Total              |        5|    80.0%| +2,912.0|   410.53| +2,912.0|      +0.0|        5|        0|
+|Total              |        5|    80.0%| +2,767.5|   233.44| +2,767.5|      +0.0|        5|        0|
 +-------------------+---------+---------+---------+---------+---------+----------+---------+---------+
 
-전략별 성적
+By strategy, after costs
 +---------------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+
 |   Strategy    |  Trades   |  Win(%)   |    PnL    |    PF     | Long PnL  | Short PnL | L.Trades  | S.Trades  |
 +---------------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+
-|crossover-perp |          2|     100.0%|   +1,476.8|       0.00|   +1,476.8|       +0.0|          2|          0|
-|crossover-spot |          3|      66.7%|   +1,435.2|     202.84|   +1,435.2|       +0.0|          3|          0|
+|crossover-perp |          2|     100.0%|   +1,347.5|    no loss|   +1,347.5|       +0.0|          2|          0|
+|crossover-spot |          3|      66.7%|   +1,419.9|     120.26|   +1,419.9|       +0.0|          3|          0|
 +---------------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+
-|Total          |          5|      80.0%|   +2,912.0|     410.53|   +2,912.0|       +0.0|          5|          0|
+|Total          |          5|      80.0%|   +2,767.5|     233.44|   +2,767.5|       +0.0|          5|          0|
 +---------------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+
 
-월간 수익률
+Monthly returns
 -----------------------------------------------------------------------------------------------------------------------------
-      |  총합  |  01월  |  02월  |  03월  |  04월  |  05월  |  06월  |  07월  |  08월  |  09월  |  10월  |  11월  |  12월  |
+      | Total  |  Jan   |  Feb   |  Mar   |  Apr   |  May   |  Jun   |  Jul   |  Aug   |  Sep   |  Oct   |  Nov   |  Dec   |
 -----------------------------------------------------------------------------------------------------------------------------
-2026년| 13.84% |  0.0%  | 1.22%  | 1.87%  | 4.53%  | 1.77%  | 3.77%  |        |        |        |        |        |        |
+2026  | 13.84% |  0.0%  | 1.22%  | 1.87%  | 4.53%  | 1.77%  | 3.77%  |        |        |        |        |        |        |
 -----------------------------------------------------------------------------------------------------------------------------
+Open report: ohlryn report runs/walkthrough --open --data examples/guide-walkthrough/data
 ```
 
 From another directory, pass the config path to `--config`. Relative paths inside it resolve from its directory.
 
 Read the headline numbers first, then the costs and monthly returns.
-Use bare `--report` to open the local interactive browser viewer. Query a named metric set
+Copy the printed `Open report` command to open the saved run in a browser.
+Pass `--report` to open it as soon as the run finishes. Query a named metric set
 with `ohlryn report <artifact> --definition <name>`; backtest `--report <name>` was removed.
 Use `--no-report` to hide the report. The summary rounds numbers to two decimal
 places. `ohlryn report` reads the saved values. See [Reading results](reading-results.md)
@@ -172,7 +182,7 @@ A different engine version can change the manifest and its fingerprint.
 
 For a project of your own, `ohlryn init` creates a new Git repository with
 synthetic data and makes its first commit. Configure your Git name and email
-first. Run this outside the checkout with the virtual environment active.
+first. Run this outside the checkout with the Ohlryn CLI installed above.
 
 ```bash
 ohlryn init my-project
@@ -180,10 +190,12 @@ cd my-project
 ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
 ```
 
+`crossover-spot.json` is a long-only example on synthetic USDT-settled perpetual futures.
+
 This example uses files bundled in the wheel and saves results at the printed `artifact` path.
 
 Run `uv sync` in the new project to install the same Ohlryn release in its own environment.
 
 ## Tasks that need source
 
-Use the checkout above to contribute or run the other repository examples. To install the Python package from source, run `python -m pip install -e .` in the checkout. Rust backtests need a Rust toolchain and a provider built from matching Ohlryn source. See [Rust providers](../rust-providers.md).
+Use the checkout above to contribute or run the other repository examples. To install the Python package from source, run `python -m pip install -e .` from an activated virtual environment in the checkout. Rust backtests need a Rust toolchain and a provider built from matching Ohlryn source. See [Rust providers](../rust-providers.md).

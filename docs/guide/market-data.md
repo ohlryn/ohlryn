@@ -28,43 +28,23 @@ This table covers data acquisition. **Built-in live connectors support Binance
 USDⓈ-M and Bybit V5 futures, and KIS US stocks**. There are no built-in live
 connectors for crypto spot, OKX or Hyperliquid.
 
-## Data used in the example
+## Download prices for the new project
 
-This guide uses **Binance USDⓈ-M, BTC/USDT:USDT, one-hour candles** as its example
-and keeps the same `examples/trading-workflow/bot.jsonc` through backtesting and
-live execution. Run the commands from the repository root.
-
-If needed, follow [installation](installation.md), then install the extras used
-by the four chapters:
+Run this from `my-project`, created in [Install Ohlryn](installation.md).
+`configs/my-strategy.jsonc` selects Binance USDⓈ-M, BTC/USDT:USDT and one-hour
+candles. The command reads those settings and also fetches the funding rates
+the strategy’s backtest uses.
 
 ```bash
-python -m pip install -e '.[live,server]'
+ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01 --data ./data
 ```
 
-## Download the prices
+The candles are saved to `data/binance/futures/BTC_USDT_USDT-1h-futures.feather`.
+Exit code `0` means the requested data is available. Check any errors or gaps
+before running the backtest.
 
-```bash
-ohlryn download --source binance --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --end 2024-04-01 --data ./data
-```
+The next command will read the same `./data` directory. Downloads merge with
+existing files. To test a different period in isolation, use a fresh directory
+and pass it as `--data` to both commands.
 
-Find the candles in `data/binance/futures/BTC_USDT_USDT-1h-futures.feather`. Exit code `0` means full coverage. Check any gaps or errors before using the file.
-
-The starter reads its sibling `data/` folder and sets `data.exchange` to `binance`.
-
-To use Bybit data, download it with:
-
-```bash
-ohlryn download --source bybit --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --end 2024-04-01 --data ./data
-```
-
-The file is stored at `data/bybit/futures/BTC_USDT_USDT-1h-futures.feather`.
-Change `data.exchange` to `bybit` in the same bot file to read these prices in
-the next chapter. The live exchange is selected separately by `venue.exchange`.
-
-Choose different dates in the command to test another period.
-For another market or timeframe, update the download and bot settings together.
-See [data preparation](data.md) for file paths and missing data.
-[Market data acquisition details](../market-data-acquisition.md) describe
-exchange support and Python APIs for additional data such as funding and open interest.
-
-**Next:** [Backtest the strategy](backtesting.md) using these prices.
+**Next** · [Run the backtest and read the results](backtesting.md).

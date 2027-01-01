@@ -189,29 +189,34 @@ comparable, and they cannot be if each engine computes its own ROI.
 
 Bare `--report` opens the local interactive viewer after publication; it no longer
 accepts a metric definition. It publishes to `./runs` if no output was supplied.
-`--no-report` suppresses the terminal summary only.
+With `--output`, the completed run also prints `Open report: ohlryn report runs/<run-id> --open`
+for a run saved under `runs`. `--no-report` suppresses the terminal summary
+and sends the open command to stderr.
+
+Excerpt from a synthetic equal-weight run:
 
 ```
-strategy: BalancedRotation
-universe: IEF, QQQ, SPY
-rebalances: 23 (monthly, close)
-equity: 9,990.00 -> 11,698.17 USD
-last rebalance: 2024-05-31 -> QQQ 50.0%, SPY 50.0%
-current: QQQ 50.4%, SPY 49.6%
+strategy: EqualWeight
+universe: QQQ, SPY
+rebalances: 13 (monthly, close)
+equity: 9,990.00 -> 10,276.16 USD
+last rebalance: 2025-04-30 -> QQQ 50.0%, SPY 50.0%
+current: QQQ 50.3%, SPY 49.7%
 
-Time Range: 2022-01-01T00:00:00.000000Z ~ 2024-06-18T00:00:00.000000Z
-  ROI                  17.1% │   MDD                 -4.32%
-  CAGR                 6.62% │   Underwater             27d
-  Commission: -483.3 │ P&L Impact: -483.3
+Time Range: 2024-01-01T00:00:00.000000Z ~ 2025-05-14T00:00:00.000000Z
+  ROI                  2.86% │   MDD                 -4.17%
+  CAGR                 2.09% │   Calmar                 0.5
+                             │   Underwater            350d
+  Commission: -10.3 │ P&L Impact: -10.3
 ...
+run_id: allocation
+artifact: runs/allocation
+Open report: ohlryn report runs/allocation --open
 ```
 
-What an allocation run never opened, it declines rather than reporting as zero.
-Trades are not applicable — a rebalance moves weights and closes no round trip,
-so there is no win rate to measure; so are liquidations, for a cash portfolio
-with nothing to force-close, and orders, for a loop that fills a target weight at
-a session price. Commissions are present, because the engine charges them per
-rebalance and comparing two frequencies is comparing exactly that.
+Calmar uses the same close-marked `MDD` shown directly above it. A completed
+round trip contributes its net result to Win Rate. Positions still held at the
+end have no closed-trade result. Commissions are recorded at each rebalance.
 
 ### What it writes
 

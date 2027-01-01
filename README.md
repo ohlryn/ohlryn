@@ -1,14 +1,38 @@
-# Ohlryn
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://docs.ohlryn.dev/assets/logo-en-dark.svg">
+  <img src="https://docs.ohlryn.dev/assets/logo-en-light.svg" alt="Ohlryn" width="186">
+</picture>
+
+**Backtest a Python strategy, then run the same file live.**
+
+For Python traders who already have a strategy and want to know what each trade cost.
+
+[![Performance summary and drawdown chart from a synthetic Ohlryn backtest](https://docs.ohlryn.dev/assets/backtest-preview.png)](https://docs.ohlryn.dev/assets/backtest-preview.png)
+
+Synthetic example · Charts by [TradingView Lightweight Charts](https://www.tradingview.com/lightweight-charts/).
+
+## Get started
+
+With Git and [uv](https://docs.astral.sh/uv/getting-started/installation/) installed:
+
+```bash
+uv tool install --python 3.13 'ohlryn[live]'
+ohlryn init my-project && cd my-project
+ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01 --data ./data
+ohlryn backtest --config configs/my-strategy.jsonc --data ./data --report
+```
+
+Pre-alpha. Supports Python 3.12 and 3.13. Your first run uses public prices and needs no exchange account or API key.
+
+[Installation help](https://docs.ohlryn.dev/guide/installation/) · [Edit your strategy](https://docs.ohlryn.dev/guide/writing-a-strategy/) · [Try paper trading](https://docs.ohlryn.dev/guide/paper-trading/) · [한국어 가이드](https://docs.ohlryn.dev/ko/)
+
+[Share first-run feedback](https://github.com/ohlryn/ohlryn/issues/new?template=first-run.yml)
 
 [![CI](https://github.com/ohlryn/ohlryn/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ohlryn/ohlryn/actions/workflows/ci.yml)
 [![Python 3.12 and 3.13](https://img.shields.io/badge/Python-3.12%20%7C%203.13-306998)](https://github.com/ohlryn/ohlryn/blob/main/pyproject.toml)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-147d70)](https://github.com/ohlryn/ohlryn/blob/main/LICENSE)
 
-**Backtest a Python strategy, run it live, and trace each trade from signal to fill.**
-
 Ohlryn records orders, fills and costs separately. When a live trade differs from a simulation, you can check the signal, the cash available at order time and the fill price.
-
-[Quick start](https://docs.ohlryn.dev/guide/installation/) · [How it works](https://docs.ohlryn.dev/design/) · [Documentation](https://docs.ohlryn.dev/) · [한국어 가이드](https://docs.ohlryn.dev/ko/)
 
 ## From strategy to fill
 
@@ -26,68 +50,15 @@ The same Python strategy can run against historical or live data. A backtest can
 | One candle hits a stop at 95 and a target at 105 | A low of 94 and a high of 106 leave the sequence unknown. The backtest checks the stop before the target. [Event order](https://docs.ohlryn.dev/execution-policy/) |
 | The connection drops after submission | On restart, the bot checks the original order ID and the amount already filled to avoid a duplicate order. [Order recovery](https://docs.ohlryn.dev/live-execution/#order-identity-and-state) |
 
-## Quick start
-
-Install Ohlryn 0.1.0a1 from PyPI with Python 3.12 or 3.13. On macOS or Linux, run the following in a terminal. For Windows, see [installation](https://docs.ohlryn.dev/guide/installation/).
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install ohlryn==0.1.0a1
-ohlryn doctor
-```
-
-On Python 3.14 or newer, pip reports an incompatible Python version. With uv installed, create a fresh environment with `uv venv --python 3.13 --seed .venv` in place of the first command.
-
-For a standalone CLI with uv, run `uv tool install --python 3.13 ohlryn==0.1.0a1`. Select Python 3.13 explicitly because uv ignores the upper Python limit of packages it installs.
-
-When this alpha is the only compatible release on the index, `python -m pip install ohlryn` can install it without `--pre`. Use the version pin above to install exactly 0.1.0a1. Use `python -m pip install --pre ohlryn` to include pre-releases when letting pip choose a version.
-
-### Run the repository walkthrough
-
-The walkthrough uses two strategies and synthetic prices from the repository. It needs Git and runs locally without an exchange account or API keys. Keep the virtual environment active.
-
-```bash
-git clone https://github.com/ohlryn/ohlryn.git
-cd ohlryn
-
-ohlryn doctor --config examples/guide-walkthrough/config.jsonc \
-  --data examples/guide-walkthrough/data
-
-ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
-  --data examples/guide-walkthrough/data --run-id walkthrough --output runs
-```
-
-Look for `status: ok` from `doctor`, then check the first three lines of the backtest output.
-
-```text
-run_id: walkthrough
-trades: 5
-artifact: runs/walkthrough
-```
-
-### Inspect the first trade
-
-The first trade lost **7.11 USDT before costs** and **11.91 USDT after costs**. [Follow the 4.80 USDT difference](https://docs.ohlryn.dev/guide/reading-results/#follow-the-first-trade) in `runs/walkthrough/data/trades.parquet`.
-
-Read the saved run without repeating the backtest.
-
-```bash
-ohlryn report runs/walkthrough --definition generic-summary
-ohlryn report --list
-```
-
-To repeat the backtest, choose a new `--run-id` and pass the printed artifact path to `ohlryn report`.
-
 ## Build your own project
 
-With Git configured and the virtual environment active, run `ohlryn init my-project` outside the checkout. It creates a separate Git repository with sample strategies, data and configuration bundled in the wheel. Run `uv sync` in the new project to install the same Ohlryn release in its own environment.
+Follow the [new project guide](https://docs.ohlryn.dev/guide/) to download public prices, edit your strategy and try paper trading. To run without downloading market data, use the [repository walkthrough](https://docs.ohlryn.dev/guide/installation/#synthetic-walkthrough).
 
 - [Write a strategy](https://docs.ohlryn.dev/guide/writing-a-strategy/) · [Prepare data](https://docs.ohlryn.dev/guide/data/) · [Configure a backtest](https://docs.ohlryn.dev/guide/configuration/)
 - [Check supported markets and limits](https://docs.ohlryn.dev/#current-support) · [Trading calendars](https://docs.ohlryn.dev/trading-calendar/) ([source](https://github.com/ohlryn/ohlryn/blob/main/docs/trading-calendar.md))
 - [Try paper trading](https://docs.ohlryn.dev/guide/paper-trading/) · [Monitor a bot](https://docs.ohlryn.dev/guide/monitoring-and-notifications/)
 
-**Live orders are disabled by default.** Before connecting an account, review the [live trading requirements](https://docs.ohlryn.dev/guide/account-and-trading/). To install the optional connectors for this alpha, run `python -m pip install 'ohlryn[live]==0.1.0a1'`.
+**Live orders are disabled by default.** Before connecting an account, review the [live trading requirements](https://docs.ohlryn.dev/guide/account-and-trading/).
 
 <details>
 <summary>Load a strategy from a trusted Python workspace</summary>

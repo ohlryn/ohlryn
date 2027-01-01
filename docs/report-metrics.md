@@ -18,14 +18,14 @@ The examples below come from the committed `examples/guide-walkthrough` run at
 Time Range: 2026-01-01T00:00:00.000000Z ~ 2026-06-29T00:00:00.000000Z
   ROI                 13.84% │   MDD                 -1.07%
   CAGR                30.27% │   Trade MDD           -0.32%
-  Win Rate             80.0% │   Calmar               95.27
+  Win Rate             80.0% │   Calmar               28.33
   Market In Time      77.65% │   Underwater             21d
                              │   Trades                   5
   Commission: -23.3 │ Funding: -121.1 │ Slippage: -7.2 │ P&L Impact: -151.7
 
 Monthly Returns
 ----------------------------------------------------------------------------------------------------------------------------
-      | Total  |   01   |   02   |   03   |   04   |   05   |   06   |   07   |   08   |   09   |   10   |   11   |   12   |
+      | Total  |  Jan   |  Feb   |  Mar   |  Apr   |  May   |  Jun   |  Jul   |  Aug   |  Sep   |  Oct   |  Nov   |  Dec   |
 ----------------------------------------------------------------------------------------------------------------------------
 2026  | 13.84% |  0.0%  | 1.22%  | 1.87%  | 4.53%  | 1.77%  | 3.77%  |        |        |        |        |        |        |
 ----------------------------------------------------------------------------------------------------------------------------
@@ -46,12 +46,12 @@ for the terminal; `ohlryn report` retains the canonical metric precision.
 | Market In Time | `market_in_time` | Share of the observed equity time span covered by at least one open trade. Trade intervals are clipped to that span and overlapping intervals count once. |
 | MDD | `mtm_mdd` | Worst signed decline of close-marked equity from its running close-marked peak. It is zero or negative. |
 | Trade MDD | `realized_mdd` | For a declared FX conversion, worst signed decline of account-currency `equity` from its running peak. Legacy single-currency runs use `realized_equity`—banked capital with open marks removed. This is not the worst individual trade loss. |
-| Calmar | renderer-derived | `CAGR / abs(realized_mdd)`, computed from the canonical unrounded inputs and then rounded to two decimals. Ohlryn deliberately uses realized MDD here, **not the displayed MDD**. It is omitted when realized MDD is zero or unavailable. |
+| Calmar | derived from `cagr` and `mtm_mdd` | `CAGR / abs(MDD)`, computed from the same canonical inputs as the browser report before display rounding. It is unavailable when MDD is zero or unavailable. |
 | Underwater | `max_underwater_days` | Longest elapsed time from a close-marked equity peak until recovery to that peak. If the run ends below the peak, the unrecovered tail counts. |
 | Trades | `generic-summary.trade_count` | Number of trade records in the run, whether or not every record can be scored by another definition. |
 
-Except for Win Rate, the summary suppresses a scalar zero instead of drawing a
-cell. Use `--renderer plain` or `ohlryn report` when the distinction between a
+Except for Win Rate and Calmar, the summary suppresses a scalar zero instead of
+drawing a cell. Use `--renderer plain` or `ohlryn report` when the distinction between a
 present zero and an omitted summary cell matters.
 
 ## The three drawdown marks
@@ -132,37 +132,37 @@ The CLI exposes three registered `--renderer` choices:
 - `backtest-report` is the default for a candle backtest. It draws the report a
   strategy is judged by, in this order: the summary and cost line, the statistical
   checks (`render_statistical_validation`), the year table
-  (`render_yearly_report_table`), per-instrument and per-strategy tables from
-  `gross-attribution` when there are two or more groups (instruments beyond 30 are
-  counted instead of drawn), and the year-by-month grid. It differs from
-  `summary-grid` on purpose: the summary adds `R Multiple`
-  (`gross-r-multiple.annualized_r_multiple`), its Win Rate is the gross one
-  (`gross-trade-quality.win_rate` — a trade wins by the sign of its result before
-  costs), Commission is commission plus slippage from the cost records, and every
-  value is the two-decimal stored figure, so Calmar is computed from the rounded
-  CAGR and Trade MDD. Colors are drawn only at a terminal (`--plain` turns them off).
+  (`render_yearly_report_table`), per-instrument and per-strategy tables when there
+  are two or more groups (instruments beyond 30 are counted instead of drawn),
+  and the year-by-month grid. The summary adds `R Multiple`
+  (`gross-r-multiple.annualized_r_multiple`). PnL, Win Rate and PF use net trade
+  results, including commission and funding. PF divides the sum of positive net
+  results by the magnitude of the sum of negative results. The table shows
+  `no loss` when a group has scored trades and no negative net result.
+  The cost line lists commission and slippage separately. Colors are drawn only
+  at a terminal (`--plain` turns them off).
 - `summary-grid` is the default for an allocation run. It draws the compact summary,
-  cost line, and year-by-month grid, while bare `--report` opens the local browser viewer. Query named sets with
-  `ohlryn report <artifact> --definition <name>`.
+  cost line, and year-by-month grid. Published runs print an `Open report`
+  command. Use bare `--report` to open the local browser viewer automatically,
+  or query named sets with `ohlryn report <artifact> --definition <name>`.
 - `plain` prints every metric of each requested set and preserves unavailable
   states and reasons. Units are shown where the plain layout needs them; it
   intentionally omits self-evident scalar units and structured-value units.
   With no requested set, it prints the four sets used by the summary.
 
-Two additional public Python helpers draw specialized legacy-compatible views;
-they are not `--renderer` choices:
+The CLI's `backtest-report` renderer calls two public Python helpers.
 
 - `render_statistical_validation` draws a two-sided binomial Win Rate test
-  against `H₀=50%`. A win is a positive gross trade return against entry-time
-  equity after that return is rounded to the displayed two decimals; the
-  denominator is the total number of trade records. It also
-  draws the bootstrap `CAGR 95% CI` and—when the model supplies a benchmark—
-  benchmark return plus `Alpha = ROI - benchmark return`. This CAGR interval
-  comes from resampled gross running-capital trade returns, so its point
-  estimate need not equal endpoint-equity `growth-profile.cagr`.
+  against `H₀=50%`. A win is a strictly positive net result before display
+  rounding. The denominator is the number of trades with a recorded net result.
+  The test reports whether a significant result falls above or below 50%.
+  The helper also draws the bootstrap `CAGR 95% CI` from resampled gross
+  running-capital trade returns, with a small-sample warning for fewer than six
+  scored returns. When the model supplies a benchmark, the helper shows its
+  return and `Alpha = ROI - benchmark return`.
 - `render_yearly_report_table` draws `Annual(%)` from `yearly_returns`;
   `MDD(%)`, `L.MDD(%)`, and `T.MDD(%)` from the three annual drawdown paths;
-  and gross trade counts/win rates attributed to the trade's opening year.
+  and closed trade counts and net wins attributed to the trade's closing year.
   `Long(%)` and `Short(%)` are different: they sum reduce/close order returns in
   the order's calendar year. Each contribution is `price difference × order
   quantity × side / entry-time equity`, with the price difference taken between

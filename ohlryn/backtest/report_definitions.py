@@ -19,7 +19,7 @@ import math
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
-from typing import cast
+from typing import Literal, TypedDict, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -120,6 +120,50 @@ _UNVARYING_R_MULTIPLES_REASON = "r-multiples-do-not-vary"
 
 def _round_metric(value: float) -> float:
     return round(float(value), 10)
+
+
+def calmar_ratio(cagr: float | None, mtm_mdd: float | None) -> float | None:
+    return cagr / abs(mtm_mdd) if cagr is not None and mtm_mdd else None
+
+
+class NetTradeStats(TypedDict):
+    trade_count: int
+    win_rate: float | None
+    pnl: float
+    profit_factor: float | None
+    long_pnl: float
+    short_pnl: float
+    long_trade_count: int
+    short_trade_count: int
+
+
+def net_trade_stats(trades: Sequence[TradeResult]) -> NetTradeStats:
+    scored = [(trade.side, trade.net_pnl) for trade in trades if trade.net_pnl is not None]
+    wins = [pnl for _, pnl in scored if pnl > 0]
+    losses = -sum(pnl for _, pnl in scored if pnl < 0)
+    longs = [pnl for side, pnl in scored if side == "long"]
+    shorts = [pnl for side, pnl in scored if side == "short"]
+    return {
+        "trade_count": len(scored),
+        "win_rate": len(wins) / len(scored) * 100 if scored else None,
+        "pnl": sum(pnl for _, pnl in scored),
+        "profit_factor": sum(wins) / losses if losses else None,
+        "long_pnl": sum(longs),
+        "short_pnl": sum(shorts),
+        "long_trade_count": len(longs),
+        "short_trade_count": len(shorts),
+    }
+
+
+def net_trade_groups(
+    trades: Sequence[TradeResult], field: Literal["instrument_id", "strategy_id"]
+) -> dict[str, NetTradeStats]:
+    groups: dict[str, list[TradeResult]] = {}
+    for trade in trades:
+        group = getattr(trade, field)
+        if group is not None:
+            groups.setdefault(group, []).append(trade)
+    return {group: net_trade_stats(members) for group, members in groups.items()}
 
 
 def _format_utc(value: datetime) -> str:

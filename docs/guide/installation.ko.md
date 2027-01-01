@@ -1,39 +1,47 @@
 ---
-title: "첫 백테스트 실행하기"
+title: "올린 설치와 새 프로젝트 만들기"
 section: "처음 시작하기"
 open_sections: 3
-guide_step: installation
 ---
 
-# 첫 백테스트 실행하기 {#설치와-첫-실행}
+# 올린 설치와 새 프로젝트 만들기 {#설치와-첫-실행}
 
-Python 3.12 또는 3.13으로 PyPI에서 Ohlryn 0.1.0a1을 설치하세요. 이어지는 예제에서는 계좌나 API 키 없이 합성 데이터로 거래 5건을 확인합니다.
+Git과 [uv](https://docs.astral.sh/uv/getting-started/installation/)를 먼저 설치하세요.
+PyPI에서 올린과 모의 거래에 필요한 `live` 추가 패키지를 Python 3.13에 설치합니다.
+새 프로젝트를 만들 폴더에서 실행하세요.
+
+```bash
+uv tool install --python 3.13 'ohlryn[live]'
+uv tool update-shell
+```
+
+같은 폴더에서 새 터미널을 열면 `ohlryn` 명령을 사용할 수 있습니다.
+
+```bash
+ohlryn doctor
+ohlryn init my-project
+cd my-project
+```
+
+uv는 패키지의 Python 상한을 적용하지 않으므로 설치 명령에서 3.13을 지정합니다.
+
+`doctor`의 출력에서 `status: ok`를 확인하세요. 새 프로젝트에는
+`configs/my-strategy.jsonc`와 `strategies/my_strategy.py`가 있습니다.
+
+**다음** · `my-project`에서 [시장 시세 받기](market-data.md)로 이어갑니다.
+모의 거래까지 공개 시세를 사용하며 계좌와 API 키는 필요하지 않습니다.
+
+## 저장소의 합성 예제로 연습하기 {#synthetic-walkthrough}
+
+아래 예제는 저장소의 합성 데이터로 거래 5건을 재현합니다.
 
 ## 1. 설치 확인 {#소스에서-설치하기}
 
-=== "macOS / Linux"
+위에서 설치한 올린 CLI를 사용하세요. 아래 출력은 현재 보고서 형식입니다. 이전 릴리스에서는 항목 이름이나 수치가 다를 수 있습니다.
 
-    ```bash
-    python3 -m venv .venv
-    source .venv/bin/activate
-    python -m pip install ohlryn==0.1.0a1
-    ohlryn doctor
-    ```
-
-=== "Windows PowerShell"
-
-    ```powershell
-    python -m venv .venv
-    .\.venv\Scripts\Activate.ps1
-    python -m pip install ohlryn==0.1.0a1
-    ohlryn doctor
-    ```
-
-Python 3.14 이상에서는 pip가 지원하지 않는 Python 버전이라고 표시합니다. uv가 있다면 첫 명령 대신 `uv venv --python 3.13 --seed .venv`로 새 환경을 만드세요.
-
-uv로 독립 CLI를 설치하려면 `uv tool install --python 3.13 ohlryn==0.1.0a1`을 실행하세요. uv가 패키지의 Python 상한을 적용하지 않으므로 명령에서 3.13을 지정합니다.
-
-색인에서 설치 가능한 판이 이 알파뿐이면 `python -m pip install ohlryn`만으로도 설치할 수 있습니다. 정확히 0.1.0a1을 설치하려면 위처럼 버전을 고정하세요. pip가 사전 릴리스도 후보에 넣어 버전을 고르게 하려면 `python -m pip install --pre ohlryn`을 사용하세요.
+```bash
+ohlryn doctor
+```
 
 **설치 확인** · `status: ok`
 
@@ -41,7 +49,7 @@ uv로 독립 CLI를 설치하려면 `uv tool install --python 3.13 ohlryn==0.1.0
 
 ## 2. 예제 실행 {#커밋된-예제-그대로-돌리기}
 
-이 예제에 필요한 `examples/` 파일은 저장소에 있습니다. Git으로 소스를 받은 뒤 가상 환경을 켠 채 실행하세요. PyPI에서 설치한 CLI를 그대로 씁니다.
+예제에 필요한 `examples/` 파일을 받으려면 Git으로 저장소를 복제하세요.
 
 ```bash
 git clone https://github.com/ohlryn/ohlryn.git
@@ -78,53 +86,55 @@ artifact: runs/walkthrough
 Time Range: 2026-01-01 00:00:00+00:00 ~ 2026-06-29 00:00:00+00:00
   ROI                 13.84% │   MDD                 -1.07%
   CAGR                30.27% │   Trade MDD           -0.32%
-  R Multiple         795.45R │   Calmar               94.59
+  R Multiple         795.45R │   Calmar               28.33
   Win Rate             80.0% │   Underwater             21d
   Market In Time      77.65% │   Trades                   5
-  Commission: -30.6 │ Funding: -121.1 │ P&L Impact: -151.7
+  Commission: -23.3 │ Slippage: -7.2 │ Funding: -121.1 │ P&L Impact: -151.7
 
-통계적 검증
-  Win Rate 검정: 80.0% vs H₀=50%  p=0.3750  [비유의] — 거래 수 부족 또는 엣지 미약
-  CAGR 95% CI:   [12.2% ~ 55.2%]  점추정: 32.0% — 순서 무관 양의 수익
+Statistical checks
+  Win Rate test: 80.0% vs H₀=50%  p=0.3750  [not significant] — too few trades or a weak edge
+  CAGR 95% CI:   [12.2% ~ 55.2%]  point estimate: 32.0% — above zero, but only 5 trades
 
-연간 수익률
+Yearly returns
 +-------+----------+--------+---------+-------+---------+---------+-------+-------+---------+---------+---------+---------+
 | Year  |Annual(%) |Long(%) |Short(%) |MDD(%) |L.MDD(%) |T.MDD(%) |Trades |Win(%) |L.Trades |L.Win(%) |S.Trades |S.Win(%) |
 +-------+----------+--------+---------+-------+---------+---------+-------+-------+---------+---------+---------+---------+
 | 2026  |     13.8%|   14.0%|     0.0%|  -1.1%|    -1.2%|    -0.3%|      5|  80.0%|        5|    80.0%|        0|     0.0%|
 +-------+----------+--------+---------+-------+---------+---------+-------+-------+---------+---------+---------+---------+
 
-종목별 성적
+By pair, after costs
 +-------------------+---------+---------+---------+---------+---------+----------+---------+---------+
 |       Pair        | Trades  | Win(%)  |   PnL   |   PF    |Long PnL |Short PnL |L.Trades |S.Trades |
 +-------------------+---------+---------+---------+---------+---------+----------+---------+---------+
-|DEMO/USDT          |        3|    66.7%| +1,435.2|   202.84| +1,435.2|      +0.0|        3|        0|
-|DEMOPERP/USDT:USDT |        2|   100.0%| +1,476.8|     0.00| +1,476.8|      +0.0|        2|        0|
+|DEMO/USDT          |        3|    66.7%| +1,419.9|   120.26| +1,419.9|      +0.0|        3|        0|
+|DEMOPERP/USDT:USDT |        2|   100.0%| +1,347.5|  no loss| +1,347.5|      +0.0|        2|        0|
 +-------------------+---------+---------+---------+---------+---------+----------+---------+---------+
-|Total              |        5|    80.0%| +2,912.0|   410.53| +2,912.0|      +0.0|        5|        0|
+|Total              |        5|    80.0%| +2,767.5|   233.44| +2,767.5|      +0.0|        5|        0|
 +-------------------+---------+---------+---------+---------+---------+----------+---------+---------+
 
-전략별 성적
+By strategy, after costs
 +---------------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+
 |   Strategy    |  Trades   |  Win(%)   |    PnL    |    PF     | Long PnL  | Short PnL | L.Trades  | S.Trades  |
 +---------------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+
-|crossover-perp |          2|     100.0%|   +1,476.8|       0.00|   +1,476.8|       +0.0|          2|          0|
-|crossover-spot |          3|      66.7%|   +1,435.2|     202.84|   +1,435.2|       +0.0|          3|          0|
+|crossover-perp |          2|     100.0%|   +1,347.5|    no loss|   +1,347.5|       +0.0|          2|          0|
+|crossover-spot |          3|      66.7%|   +1,419.9|     120.26|   +1,419.9|       +0.0|          3|          0|
 +---------------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+
-|Total          |          5|      80.0%|   +2,912.0|     410.53|   +2,912.0|       +0.0|          5|          0|
+|Total          |          5|      80.0%|   +2,767.5|     233.44|   +2,767.5|       +0.0|          5|          0|
 +---------------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+-----------+
 
-월간 수익률
+Monthly returns
 -----------------------------------------------------------------------------------------------------------------------------
-      |  총합  |  01월  |  02월  |  03월  |  04월  |  05월  |  06월  |  07월  |  08월  |  09월  |  10월  |  11월  |  12월  |
+      | Total  |  Jan   |  Feb   |  Mar   |  Apr   |  May   |  Jun   |  Jul   |  Aug   |  Sep   |  Oct   |  Nov   |  Dec   |
 -----------------------------------------------------------------------------------------------------------------------------
-2026년| 13.84% |  0.0%  | 1.22%  | 1.87%  | 4.53%  | 1.77%  | 3.77%  |        |        |        |        |        |        |
+2026  | 13.84% |  0.0%  | 1.22%  | 1.87%  | 4.53%  | 1.77%  | 3.77%  |        |        |        |        |        |        |
 -----------------------------------------------------------------------------------------------------------------------------
+Open report: ohlryn report runs/walkthrough --open --data examples/guide-walkthrough/data
 ```
 
 다른 폴더에서 실행하면 `--config`에 설정 파일 경로를 지정하세요. 파일 안의 상대 경로는 설정 파일 위치가 기준입니다.
 
 먼저 핵심 수치를 보고, 비용과 월별 수익률을 확인하세요.
+출력된 `Open report` 명령으로 저장된 실행을 브라우저에서 열 수 있습니다.
 값 없는 `--report`로 로컬 브라우저 보고서를 엽니다. 개별 지표는
 `ohlryn report <artifact> --definition <name>`으로 조회합니다. 기존 backtest
 `--report <name>` 문법은 제거됐습니다.
@@ -171,7 +181,7 @@ diff -r out/walkthrough/data examples/guide-walkthrough/expected/data && echo ID
 ## 별도 프로젝트 만들기
 
 위 예제와 별개로, `ohlryn init`은 합성 데이터를 담은 새 Git 저장소를 만들고 첫 커밋을 남깁니다.
-Git에 이름과 이메일을 설정한 후 가상 환경을 켠 채 저장소 밖에서 실행하세요.
+Git에 이름과 이메일을 설정한 후 저장소 밖에서 위에 설치한 올린 CLI를 실행하세요.
 
 ```bash
 ohlryn init my-project
@@ -179,10 +189,12 @@ cd my-project
 ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
 ```
 
+`crossover-spot.json`은 이름과 달리 합성 USDT 결제 무기한 선물의 롱 거래 예제입니다.
+
 이 예제는 wheel에 포함된 파일을 사용합니다. 결과는 `artifact`에 표시된 폴더에 저장됩니다.
 
 새 프로젝트에서 `uv sync`를 실행하면 프로젝트 전용 환경에 같은 Ohlryn 릴리스를 설치합니다.
 
 ## 소스가 필요한 작업
 
-기여하거나 다른 저장소 예제를 실행하려면 위에서 받은 소스를 사용하세요. 소스에서 Python 패키지를 설치하려면 저장소 폴더에서 `python -m pip install -e .`을 실행하세요. Rust 백테스트에는 Rust 도구 모음과 Ohlryn 버전에 맞는 소스에서 빌드한 provider가 필요합니다. [Rust provider](../rust-providers.md) 문서를 참고하세요.
+기여하거나 다른 저장소 예제를 실행하려면 위에서 받은 소스를 사용하세요. 소스에서 Python 패키지를 설치하려면 저장소 폴더에서 가상 환경을 활성화하고 `python -m pip install -e .`을 실행하세요. Rust 백테스트에는 Rust 도구 모음과 Ohlryn 버전에 맞는 소스에서 빌드한 provider가 필요합니다. [Rust provider](../rust-providers.md) 문서를 참고하세요.

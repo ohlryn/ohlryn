@@ -445,7 +445,6 @@ def test_public_docs_describe_the_data_layout_the_engine_reads():
     engine_doc = " ".join(
         (repository / "docs" / "backtest-engine.md").read_text(encoding="utf-8").split()
     )
-    readme = " ".join((repository / "README.md").read_text(encoding="utf-8").split())
 
     for statement in (
         "feather for a crypto venue, parquet for an equity one",
@@ -461,14 +460,6 @@ def test_public_docs_describe_the_data_layout_the_engine_reads():
     # A document naming these would be refused, so the contract cannot teach them.
     for withdrawn in ("JSON data adapter", "All four public profiles"):
         assert withdrawn not in engine_doc, withdrawn
-
-    for statement in (
-        "pip install ohlryn",
-        "ohlryn doctor",
-        "ohlryn doctor --config",
-        "ohlryn report --list",
-    ):
-        assert statement in readme, statement
 
 
 def test_public_docs_state_that_the_engine_consumes_the_scheduling_contract():

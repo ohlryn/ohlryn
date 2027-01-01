@@ -23,10 +23,10 @@ order. Ohlryn checks the stop first.
 
 This diagram compares three priorities. The full sequence follows.
 
-Every run must declare `execution_policy.event_order`; there is no implicit
-default. The only public identifier is currently `candle_event_order_v1`, resolved
-as an immutable `ExecutionPolicySpec`. Missing fields, extra fields, and unknown
-policy identifiers fail before execution.
+If you omit `execution_policy.event_order`, the engine uses
+`candle_event_order_v1`. It is the only public identifier and resolves to an
+immutable `ExecutionPolicySpec`. Extra fields and unknown policy identifiers fail
+before execution.
 
 Primary orders use the strategy’s `execution_policy.orders`, then the bot default, then the existing `OrderSpec`. `timeout_seconds` must be positive.
 

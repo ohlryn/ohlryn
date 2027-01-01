@@ -3,26 +3,6 @@ template: home.html
 hide: [navigation, toc, footer]
 ---
 
-# Ohlryn
-
-Ohlryn is a trading framework for strategy research and live trading.
-
-Get the market data you want to test, run a backtest, and connect the strategy
-to your account. Watch the running bot on the monitor and receive notifications
-through Telegram or another provider.
-
-## Start here
-
-Follow the [guide](guide/index.md) in four steps. If you have not installed
-Ohlryn yet, start with [installation](guide/installation.md).
-
-| Chapter | What you do |
-|---|---|
-| [1. Get market data](guide/market-data.md) | Choose market, instrument, timeframe and dates |
-| [2. Backtest the strategy](guide/backtesting.md) | Run on those prices and review trades, profit/loss and costs |
-| [3. Connect your account and run](guide/account-and-trading.md) | Use the same strategy with your account and capital settings |
-| [4. Monitor and receive notifications](guide/monitoring-and-notifications.md) | Watch the bot and connect Telegram or another provider |
-
 ## Current support
 
 Ohlryn is pre-alpha. Research support and live venue support differ:

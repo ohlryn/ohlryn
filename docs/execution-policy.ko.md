@@ -22,10 +22,9 @@ section: "엔진 동작 원리"
 
 위 그림은 세 조건 사이의 상대적 우선순위입니다. 전체 처리 순서는 아래와 같습니다.
 
-모든 런은 `execution_policy.event_order`를 반드시 진술해야 하며 암묵적 기본값은
-없습니다. 현재 공개 식별자는 `candle_event_order_v1` 하나뿐이고, 불변
-`ExecutionPolicySpec`으로 해석됩니다. 빠진 필드, 남는 필드, 알 수 없는 정책
-식별자는 실행 전에 실패합니다.
+`execution_policy.event_order`를 생략하면 엔진은 `candle_event_order_v1`을
+사용합니다. 현재 공개 식별자는 이 값 하나이며, 불변 `ExecutionPolicySpec`으로
+해석됩니다. 알 수 없는 필드나 정책 식별자를 적으면 실행 전에 오류가 납니다.
 
 기본 주문은 전략의 `execution_policy.orders` → 봇의 같은 설정 → 기존 `OrderSpec` 순으로 결정됩니다. `timeout_seconds`는 양수입니다.
 

@@ -16,17 +16,31 @@ from ohlryn.project import find_project
 
 
 def test_init_creates_committed_demo_project(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("GIT_AUTHOR_NAME", "Ohlryn Test")
-    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.invalid")
-    monkeypatch.setenv("GIT_COMMITTER_NAME", "Ohlryn Test")
-    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.invalid")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for key in (
+        "EMAIL",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ):
+        monkeypatch.delenv(key, raising=False)
     project = tmp_path / "sample"
     monkeypatch.chdir(tmp_path)
 
     assert main(["init", "sample"]) == 0
 
+    assert capsys.readouterr().out == (
+        "Created sample\n\n"
+        "Next:\n"
+        "  cd sample\n"
+        "  ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01\n"
+        "  ohlryn backtest --config configs/my-strategy.jsonc --report\n"
+        "Then edit strategies/my_strategy.py\n"
+    )
     assert (project / "strategies/crossover.py").is_file()
     assert (project / "configs/crossover-spot.json").is_file()
     assert (project / "configs/crossover-oi.json").is_file()
@@ -85,11 +99,21 @@ def test_init_creates_committed_demo_project(
     assert "env/demo.env.example" in tracked
     assert "env/demo.env" not in tracked
     assert {
+        "README.md",
+        "strategies/my_strategy.py",
+        "configs/my-strategy.jsonc",
         "pyproject.toml",
         "Cargo.toml",
         "crates/strategies/pyproject.toml",
         "crates/strategies/src/lib.rs",
     } <= set(tracked)
+    assert len((project / "configs/my-strategy.jsonc").read_text().splitlines()) == 24
+    assert (
+        subprocess.check_output(
+            ["git", "-C", str(project), "log", "-1", "--format=%an <%ae>"], text=True
+        ).strip()
+        == "Ohlryn <ohlryn@example.invalid>"
+    )
     assert "data/binance/futures/DEMOPERP_USDT_USDT-1d-futures.feather" in tracked
     assert not subprocess.check_output(
         ["git", "-C", str(project), "status", "--porcelain"], text=True

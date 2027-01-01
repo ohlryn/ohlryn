@@ -49,8 +49,8 @@ cargo test
 
 릴리스 tag를 push하기 전에 저장소 관리자가 공개 `ohlryn/ohlryn` 저장소를 설정합니다.
 
-- GitHub 환경 `pypi`를 만들고 관리자의 승인을 요구합니다. 관리자 우회를 끄고
-  `v*` 패턴에 맞는 태그에서만 배포를 허용합니다.
+- GitHub 환경 `pypi`는 `v*` 패턴에 맞는 태그에서만 배포를 허용합니다.
+  2027-01-01부터 이 환경에 필수 승인자가 없습니다.
 - PyPI의 [게시자 설정](https://pypi.org/manage/account/publishing/)에서 GitHub Actions를
   등록합니다. 프로젝트 이름, 소유자, 저장소는 각각 `ohlryn`, 워크플로 파일 이름은
   `release.yml`, 환경은 `pypi`입니다. [첫 업로드 전](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)에는
@@ -64,22 +64,25 @@ cargo test
 1. 브랜치에서 [변경 로그](https://github.com/ohlryn/ohlryn/blob/main/CHANGELOG.md)를
    준비합니다. 이번 변경 사항을 해당 버전 제목으로 옮기고 릴리스 날짜를 적습니다.
    Python 테스트 전체와 `cargo test`를 실행합니다.
-2. 릴리스 변경이 `main`에 들어가면 검토한 릴리스 커밋에 주석이 있는 태그를 답니다.
-   배포 파일을 빌드하고 확인한 뒤 태그를 push합니다. 두 번째 알파는 그 커밋에서 아래
-   명령을 실행합니다.
+2. 릴리스 변경이 `main`에 들어가면 검토한 릴리스 커밋에 주석이 있는 태그를 달고
+   배포 파일을 빌드합니다. 아래는 두 번째 알파의 예시입니다.
 
    ```bash
    git tag -a v0.1.0a2 -m "Ohlryn 0.1.0a2"
    uv build
+   ```
+
+   배포 파일을 검토하고 출시 승인을 받은 뒤 태그를 올립니다.
+
+   ```bash
    git push origin refs/tags/v0.1.0a2
    ```
 
 3. 태그를 push하면 `release.yml`이 sdist와 wheel의 버전을 태그와 대조하고, wheel의
-   소스 커밋과 두 배포 파일을 검사합니다. 별도 작업에서 소스 코드를 복제하지 않고 검사한 wheel을 새
-   환경에 설치합니다. `ohlryn doctor`와 `ohlryn init`을 실행하고 합성 데이터로
+   소스 커밋과 두 배포 파일을 검사합니다. 별도 작업에서는 소스 코드를 복제하지 않고
+   검사한 wheel을 새 환경에 설치합니다. `ohlryn doctor`와 `ohlryn init`을 실행하고 합성 데이터로
    백테스트한 뒤 저장된 결과에서 요약 보고서를 생성합니다.
-4. 검증이 통과하면 실행 로그와 버전을 확인하고 `pypi` 배포를 승인합니다.
-   Trusted Publishing으로 검사한 sdist와 wheel을 그대로 올립니다. 공개한 태그와
+4. 검사가 통과하면 Trusted Publishing이 검사한 sdist와 wheel을 자동으로 PyPI에 올립니다. 공개한 태그와
    배포 파일 이름은 다시 쓰지 않습니다.
 
 ## 라이브 봇 버전 올리기

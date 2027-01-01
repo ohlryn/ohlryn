@@ -10,13 +10,13 @@ Draft 2020-12 JSON Schema로 `ohlryn.config` 입력을 자동완성하고, 작�
 
 | 입력 표면 | 리소스 | 런타임 진입점 |
 | --- | --- | --- |
-| Complete config | `complete-config.schema.json` | `load_backtest_spec` |
+| Complete config | [`complete-config.schema.json`](schemas/backtest/v1/complete-config.schema.json) | `load_backtest_spec` |
 
 문서 하나가 런을 서술합니다 — 필요한 프로필 필드와 돌릴 전략 전부. 두 번째
 작성 표면이 있었습니다(프로필 문서 하나 + 전략마다 문서 하나를 조합). 제거했습니다.
 전략이 자기 파일에 따로 적히면 그 런이 검증받은 전략과 달라질 수 있기 때문입니다.
 
-`common.schema.json`은 공유 정의를 담고 있으며 작성 루트가 아닙니다. 모든
+[`common.schema.json`](schemas/backtest/v1/common.schema.json)은 공유 정의를 담고 있으며 작성 루트가 아닙니다. 모든
 리소스는 `https://ohlryn.github.io/ohlryn/schemas/backtest/v1/` 아래에 안정적인
 식별자를 갖습니다. 이 식별자는 스키마 정체성과 상대 참조의 기준을 정의하는
 것이지 **가져오기 엔드포인트가 아닙니다.** 문서가 `docs.ohlryn.dev`로 옮겨도
