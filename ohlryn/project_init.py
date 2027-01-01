@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -362,7 +363,7 @@ def init_provider(project: Path, crate: str | None = None, name: str | None = No
 
 
 def init_project(destination: Path) -> int:
-    """Create and commit the bundled demo; refuse to touch an existing path."""
+    """Create and commit the starter project; refuse to touch an existing path."""
     if destination.exists() or destination.is_symlink():
         print(f"init: {destination} already exists", file=sys.stderr)
         return 1
@@ -379,6 +380,7 @@ def init_project(destination: Path) -> int:
     )
     (destination / "deploy.toml").write_bytes(template.joinpath("deploy.toml").read_bytes())
     (destination / ".gitignore").write_bytes(template.joinpath("gitignore.txt").read_bytes())
+    (destination / "README.md").write_bytes(template.joinpath("README.md").read_bytes())
     for name in ("strategies", "configs"):
         shutil.copytree(str(template.joinpath(name)), destination / name)
     provider = _rust_provider_files(destination)
@@ -421,6 +423,7 @@ def init_project(destination: Path) -> int:
             str(destination),
             "add",
             ".gitignore",
+            "README.md",
             "ohlryn.toml",
             "deploy.toml",
             "strategies",
@@ -432,12 +435,30 @@ def init_project(destination: Path) -> int:
         )
         for item in sorted((destination / "data").rglob("*.feather")):
             _run("git", "-C", str(destination), "add", "-f", str(item.relative_to(destination)))
-        _run("git", "-C", str(destination), "commit", "-qm", "Initialize Ohlryn project")
+        git = ("git", "-C", str(destination))
+        identity: list[str] = []
+        for key, default in (("user.name", "Ohlryn"), ("user.email", "ohlryn@example.invalid")):
+            configured = subprocess.run(
+                [*git, "config", "--get", key], capture_output=True, text=True, check=False
+            )
+            if not configured.stdout.strip():
+                identity.extend(("-c", f"{key}={default}"))
+        _run(*git, *identity, "commit", "-qm", "Initialize Ohlryn project")
     except subprocess.CalledProcessError as exc:
         print(f"init: {exc.cmd[0]} failed; inspect {destination} before retrying", file=sys.stderr)
         return 1
 
-    print(f"Created Ohlryn demo project at {destination.resolve()}")
+    directory = str(destination)
+    if directory.startswith("-"):
+        directory = f"./{directory}"
+    print(
+        f"Created {destination}\n\n"
+        "Next:\n"
+        f"  cd {shlex.quote(directory)}\n"
+        "  ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01\n"
+        "  ohlryn backtest --config configs/my-strategy.jsonc --report\n"
+        "Then edit strategies/my_strategy.py"
+    )
     if provider is None:
         print(
             "No Rust provider setup: this Ohlryn was not installed from Git or an editable "
@@ -449,5 +470,4 @@ def init_project(destination: Path) -> int:
             "Run the demo with this Ohlryn environment, or install a published release "
             "and run ohlryn init in a new directory."
         )
-    print("The synthetic credentials and market data are for local verification only.")
     return 0

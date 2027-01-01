@@ -1,0 +1,24 @@
+{
+  // Your class, instrument and candle length.
+  "strategies": [
+    {
+      "id": "my-strategy",
+      "class_name": "MyStrategy",
+      "instruments": ["BTC/USDT:USDT"],
+      "timeframe": "1h"
+    }
+  ],
+
+  // Starting cash and what each trade costs.
+  "account": {
+    "initial_cash": 10000,
+    "settlement_currency": "USDT",
+    "margin": {"policy": "cross"}
+  },
+  "cost_model": {"commission": 0.0005, "slippage": 0.0002, "funding": true},
+  "data": {"exchange": "binance"},
+
+  // How open positions are valued and liquidated. Keep these two to start.
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0.005
+}
