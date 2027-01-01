@@ -3,28 +3,6 @@ template: home.html
 hide: [navigation, toc, footer]
 ---
 
-# Ohlryn
-
-Ohlryn(올린)은 전략 연구부터 실제 투자까지 이어주는 트레이딩 프레임워크입니다.
-
-검증할 시장의 데이터를 받고, 전략을 백테스트한 뒤, 내 계좌에 연결해 실행합니다.
-실행 중에는 모니터 화면으로 상태를 보고 텔레그램 등으로 알림을 받습니다.
-
-## 여기서 시작하세요
-
-계좌와 API 키 없이 [사용 가이드](guide/index.md)를 따라갈 수 있습니다.
-
-| 단계 | 할 일 |
-|---|---|
-| [설치와 새 프로젝트 만들기](guide/installation.md) | 올린을 설치하고 예제 전략 만들기 |
-| [시장 시세 받기](guide/market-data.md) | 새 프로젝트에 공개 시세 받기 |
-| [백테스트 실행하기](guide/backtesting.md) | 거래·손익·비용 확인하기 |
-| [전략 고치기](guide/writing-a-strategy.md) | 매매 규칙을 바꾸고 같은 시세로 검증하기 |
-| [모의 거래 해 보기](guide/paper-trading.md) | 수정한 전략을 현재 시세로 실행해 모의 주문 처리하기 |
-
-실거래를 시작할 때는 [계좌 연결](guide/account-and-trading.md)과
-[모니터링과 알림](guide/monitoring-and-notifications.md)을 참고하세요.
-
 ## 현재 지원 범위
 
 Ohlryn은 pre-alpha 단계입니다. 연구 범위와 실거래 접속 범위는 다릅니다.

@@ -4,7 +4,9 @@
 - `configs/my-strategy.jsonc` selects the strategy and market and sets the trading costs.
 - `ohlryn.toml` sets the project paths.
 - `data/`, the crossover strategy and configs, `deploy.toml`, and `env/` contain the
-  synthetic deployment example for local verification.
+  synthetic deployment example for local verification. The legacy filename
+  `configs/crossover-spot.json` runs a long-only strategy on synthetic USDT-settled
+  perpetual futures.
 
 ## Run on real market data
 

@@ -6,13 +6,12 @@ open_sections: 3
 
 # Install Ohlryn and create a project {#install-and-first-run}
 
-Start with Git and [uv](https://docs.astral.sh/uv/getting-started/installation/)
-installed. This walkthrough uses the current Ohlryn source, Python 3.13 and the
-`live` extra for paper trading. Run this from the directory where you want to
-create your project.
+Install Git and [uv](https://docs.astral.sh/uv/getting-started/installation/) first.
+Install Ohlryn from PyPI with Python 3.13 and the `live` extra for paper trading.
+Run this from the directory where you want to create your project.
 
 ```bash
-uv tool install --python 3.13 'ohlryn[live] @ git+https://github.com/ohlryn/ohlryn.git'
+uv tool install --python 3.13 'ohlryn[live]'
 uv tool update-shell
 ```
 
@@ -23,6 +22,8 @@ ohlryn doctor
 ohlryn init my-project
 cd my-project
 ```
+
+The install command selects Python 3.13 explicitly because uv ignores package upper Python bounds.
 
 Look for `status: ok` from `doctor`. The project contains
 `configs/my-strategy.jsonc` and `strategies/my_strategy.py`.
@@ -57,9 +58,7 @@ It also works with Ohlryn 0.1.0a1 from PyPI and Python 3.12 or 3.13.
 
 On Python 3.14 or newer, pip reports an incompatible Python version. With uv installed, create a fresh environment with `uv venv --python 3.13 --seed .venv` in place of the first command.
 
-For a standalone CLI with uv, run `uv tool install --python 3.13 ohlryn==0.1.0a1`. Select Python 3.13 explicitly because uv ignores the upper Python limit of packages it installs.
-
-When this alpha is the only compatible release on the index, `python -m pip install ohlryn` can install it without `--pre`. Use the version pin above to install exactly 0.1.0a1. Use `python -m pip install --pre ohlryn` to include pre-releases when letting pip choose a version.
+The version pin above is for reproducing the repository example and comparing its output below.
 
 **Installation check** · `status: ok`
 
@@ -207,6 +206,8 @@ ohlryn init my-project
 cd my-project
 ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
 ```
+
+`crossover-spot.json` is a long-only example on synthetic USDT-settled perpetual futures.
 
 This example uses files bundled in the wheel and saves results at the printed `artifact` path.
 

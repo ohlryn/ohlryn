@@ -6,12 +6,12 @@ open_sections: 3
 
 # 올린 설치와 새 프로젝트 만들기 {#설치와-첫-실행}
 
-Git과 [uv](https://docs.astral.sh/uv/getting-started/installation/)를 먼저
-설치하세요. 이 안내에서는 최신 올린 소스를 Python 3.13에 설치하고, 모의 거래에
-필요한 `live` 추가 패키지도 함께 받습니다. 새 프로젝트를 만들 폴더에서 실행하세요.
+Git과 [uv](https://docs.astral.sh/uv/getting-started/installation/)를 먼저 설치하세요.
+PyPI에서 올린과 모의 거래에 필요한 `live` 추가 패키지를 Python 3.13에 설치합니다.
+새 프로젝트를 만들 폴더에서 실행하세요.
 
 ```bash
-uv tool install --python 3.13 'ohlryn[live] @ git+https://github.com/ohlryn/ohlryn.git'
+uv tool install --python 3.13 'ohlryn[live]'
 uv tool update-shell
 ```
 
@@ -22,6 +22,8 @@ ohlryn doctor
 ohlryn init my-project
 cd my-project
 ```
+
+uv는 패키지의 Python 상한을 적용하지 않으므로 설치 명령에서 3.13을 지정합니다.
 
 `doctor`의 출력에서 `status: ok`를 확인하세요. 새 프로젝트에는
 `configs/my-strategy.jsonc`와 `strategies/my_strategy.py`가 있습니다.
@@ -56,9 +58,7 @@ PyPI의 올린 0.1.0a1과 Python 3.12 또는 3.13으로도 실행할 수 있습�
 
 Python 3.14 이상에서는 pip가 지원하지 않는 Python 버전이라고 표시합니다. uv가 있다면 첫 명령 대신 `uv venv --python 3.13 --seed .venv`로 새 환경을 만드세요.
 
-uv로 독립 CLI를 설치하려면 `uv tool install --python 3.13 ohlryn==0.1.0a1`을 실행하세요. uv가 패키지의 Python 상한을 적용하지 않으므로 명령에서 3.13을 지정합니다.
-
-색인에서 설치 가능한 판이 이 알파뿐이면 `python -m pip install ohlryn`만으로도 설치할 수 있습니다. 정확히 0.1.0a1을 설치하려면 위처럼 버전을 고정하세요. pip가 사전 릴리스도 후보에 넣어 버전을 고르게 하려면 `python -m pip install --pre ohlryn`을 사용하세요.
+위 버전 고정은 아래 저장소 예제의 출력과 비교할 때 사용합니다.
 
 **설치 확인** · `status: ok`
 
@@ -205,6 +205,8 @@ ohlryn init my-project
 cd my-project
 ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
 ```
+
+`crossover-spot.json`은 이름과 달리 합성 USDT 결제 무기한 선물의 롱 거래 예제입니다.
 
 이 예제는 wheel에 포함된 파일을 사용합니다. 결과는 `artifact`에 표시된 폴더에 저장됩니다.
 

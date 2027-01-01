@@ -1,8 +1,11 @@
 site_name: Ohlryn
-site_description: A trading framework for strategy research and live trading
+site_description: Backtest a Python strategy, then run the same file live.
 site_url: !ENV [MKDOCS_SITE_URL, 'https://docs.ohlryn.dev/']
 repo_url: https://github.com/ohlryn/ohlryn
 docs_dir: docs
+
+hooks:
+  - overrides/publish_schemas.py
 
 validation:
   links:
@@ -13,6 +16,8 @@ theme:
   font: false
   name: material
   language: en
+  favicon: assets/favicon-16.png
+  logo: assets/mark-dark.svg
   features:
     - navigation.tracking
     # A reader following a journey needs the next step at the bottom of the
@@ -35,8 +40,6 @@ extra_css:
 
 extra_javascript:
   - path: assets/reader.js
-    type: module
-  - path: assets/trade-chart.js
     type: module
 
 markdown_extensions:

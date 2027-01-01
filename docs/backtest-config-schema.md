@@ -11,7 +11,7 @@ offline validation of `ohlryn.config` inputs:
 
 | Input surface | Resource | Runtime entry point |
 | --- | --- | --- |
-| Complete config | `complete-config.schema.json` | `load_backtest_spec` |
+| Complete config | [`complete-config.schema.json`](schemas/backtest/v1/complete-config.schema.json) | `load_backtest_spec` |
 
 One document states the run: the profile fields it needs and every strategy it
 runs. A second authoring surface existed -- a profile document composed with one
@@ -19,7 +19,7 @@ strategy document per strategy -- and was removed, because a strategy stated in
 its own file is a strategy that can differ from the one the run was verified
 against.
 
-`common.schema.json` contains shared definitions and is not an authoring root.
+[`common.schema.json`](schemas/backtest/v1/common.schema.json) contains shared definitions and is not an authoring root.
 Every resource has a stable identifier under
 `https://ohlryn.github.io/ohlryn/schemas/backtest/v1/`. These identifiers define
 schema identity and relative-reference bases; they are not fetch endpoints.
