@@ -118,7 +118,7 @@ class Lab:
             f'#!/bin/sh\necho "$2" | tr "\\n" " " | tail -c 12 >> {self.calls}\n'
             f'echo >> {self.calls}\nexec sh -c "$2"\n',
         )
-        bare = Path(sys.base_prefix) / "bin" / "python3"
+        bare = Path(sys.executable).resolve()
         _executable(root / "bin" / "python3", f'#!/bin/sh\nexec {bare} "$@"\n')
 
     def deploy_a_release(self, *, download: str = "") -> None:
