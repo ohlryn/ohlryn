@@ -123,8 +123,8 @@ def test_the_plain_renderer_falls_back_to_the_summary_sets(model) -> None:
         assert f"{definition_id} (USDT)" in lines
 
 
-def test_the_summary_grid_uses_english_and_numeric_period_labels(model) -> None:
-    """영문 제목과 숫자 월·연도는 승인된 고정폭 셀 경계를 지킨다."""
+def test_the_summary_grid_uses_english_month_labels(model) -> None:
+    """영문 월 이름은 고정폭 셀 경계를 지킨다."""
     lines = list(render("summary-grid", model, []))
     start = lines.index("Monthly Returns")
     grid = lines[start : start + 6]
@@ -132,8 +132,8 @@ def test_the_summary_grid_uses_english_and_numeric_period_labels(model) -> None:
     assert grid == [
         "Monthly Returns",
         "-" * 124,
-        "      | Total  |   01   |   02   |   03   |   04   |   05   |   06   |"
-        "   07   |   08   |   09   |   10   |   11   |   12   |",
+        "      | Total  |  Jan   |  Feb   |  Mar   |  Apr   |  May   |  Jun   |"
+        "  Jul   |  Aug   |  Sep   |  Oct   |  Nov   |  Dec   |",
         "-" * 124,
         "2026  | 13.84% |  0.0%  | 1.22%  | 1.87%  | 4.53%  | 1.77%  | 3.77%  |"
         "        |        |        |        |        |        |",
@@ -152,7 +152,7 @@ def test_only_the_monthly_grid_changes_around_the_existing_output(model) -> None
         "Time Range: 2026-01-01T00:00:00.000000Z ~ 2026-06-29T00:00:00.000000Z",
         "  ROI                 13.84% │   MDD                 -1.07%",
         "  CAGR                30.27% │   Trade MDD           -0.32%",
-        "  Win Rate             80.0% │   Calmar               95.27",
+        "  Win Rate             80.0% │   Calmar               28.33",
         "  Market In Time      77.65% │   Underwater             21d",
         "                             │   Trades                   5",
         "  Commission: -23.3 │ Funding: -121.1 │ Slippage: -7.2 │ P&L Impact: -151.7",
@@ -180,12 +180,13 @@ def test_statistical_validation_draws_only_from_the_canonical_model(model) -> No
 
     assert list(render_statistical_validation(benchmarked)) == [
         "",
-        "\033[1m\033[34m통계적 검증\033[0m",
-        "  Win Rate 검정: 80.0% vs H₀=50%  p=0.3750  [\033[31m비유의\033[0m]"
-        " — 거래 수 부족 또는 엣지 미약",
-        "  CAGR 95% CI:   [\033[32m12.2%\033[0m ~ \033[32m55.2%\033[0m]"
-        "  점추정: 32.0% — 순서 무관 양의 수익",
-        "  Buy & Hold:    \033[32m10.0%\033[0m  Alpha: \033[32m+3.8%\033[0m — 시장 대비 초과 수익",
+        "\033[1m\033[34mStatistical checks\033[0m",
+        "  Win Rate test: 80.0% vs H₀=50%  p=0.3750  [\033[33mnot significant\033[0m]"
+        " — too few trades or a weak edge",
+        "  CAGR 95% CI:   [\033[33m12.2%\033[0m ~ \033[33m55.2%\033[0m]"
+        "  point estimate: 32.0% — above zero, but only 5 trades",
+        "  Buy & Hold:    \033[32m10.0%\033[0m  Alpha: \033[32m+3.8%\033[0m"
+        " — outperformed the benchmark",
     ]
 
 
@@ -205,10 +206,29 @@ def test_statistical_validation_reports_an_unscored_run_without_inventing_values
 
     assert list(render_statistical_validation(unscored)) == [
         "",
-        "\033[1m\033[34m통계적 검증\033[0m",
-        "  Win Rate 검정: \033[33m거래 없음\033[0m",
-        "  CAGR 95% CI:   \033[33m거래 없음\033[0m",
+        "\033[1m\033[34mStatistical checks\033[0m",
+        "  Win Rate test: \033[33mno scored trades\033[0m",
+        "  CAGR 95% CI:   \033[33munavailable\033[0m",
     ]
+
+
+@pytest.mark.parametrize(
+    ("wins", "losses", "expected"),
+    [(1, 0, "not significant"), (7, 0, "above 50%"), (4, 18, "below 50%")],
+)
+def test_win_rate_test_uses_unrounded_net_results_and_reports_direction(
+    model, wins, losses, expected
+) -> None:
+    trades = tuple(
+        replace(model.trades[0], trade_id=f"trade-{index}", gross_pnl=0.001, net_pnl=pnl)
+        for index, pnl in enumerate([0.0001] * wins + [-0.001] * losses)
+    )
+    lines = _plain(render_statistical_validation(replace(model, trades=trades, orders=())))
+
+    assert f"Win Rate test: {wins / (wins + losses):.1%} " in lines[2]
+    assert f"[{expected}]" in lines[2]
+    if len(trades) == 1:
+        assert lines[3].endswith("— only 1 trade")
 
 
 def test_yearly_report_table_is_derived_from_canonical_ledgers(model) -> None:
@@ -217,7 +237,7 @@ def test_yearly_report_table_is_derived_from_canonical_ledgers(model) -> None:
 
     assert lines[:5] == [
         "",
-        "\033[1m\033[34m연간 수익률\033[0m",
+        "\033[1m\033[34mYearly returns\033[0m",
         "+-------+----------+--------+---------+-------+---------+---------+-------+-------+---------+---------+---------+---------+",
         "|\033[1m\033[34m Year  \033[0m|\033[1m\033[34mAnnual(%) \033[0m|"
         "\033[1m\033[34mLong(%) \033[0m|\033[1m\033[34mShort(%) \033[0m|"
@@ -252,6 +272,20 @@ def test_yearly_order_returns_keep_the_requested_price_convention(model) -> None
     )
 
     assert list(render_yearly_report_table(distorted_fills)) == baseline
+
+
+def test_yearly_win_rate_counts_net_results_in_the_closing_year(model) -> None:
+    trade = replace(
+        model.trades[0],
+        opened_at=datetime(2025, 12, 31, tzinfo=UTC),
+        closed_at=datetime(2026, 1, 2, tzinfo=UTC),
+        side="long",
+        gross_pnl=1,
+        net_pnl=-1,
+    )
+    lines = _plain(render_yearly_report_table(replace(model, trades=(trade,), orders=())))
+    row = next(line for line in lines if line.startswith("| 2026"))
+    assert [cell.strip() for cell in row.split("|")[8:12]] == ["1", "0.0%", "1", "0.0%"]
 
 
 @pytest.mark.parametrize(
@@ -326,7 +360,7 @@ def test_the_cli_draws_with_the_renderer_it_was_given(tmp_path: Path, capsys) ->
     out = capsys.readouterr().out
     assert "generic-summary (USDT)" in out
     # summary-grid 레이아웃의 표식은 나오지 않는다.
-    assert "월간 수익률" not in out
+    assert "Monthly returns" not in out
     assert "Monthly Returns" not in out
     assert "Time Range:" not in out
 
@@ -380,39 +414,44 @@ def _regrouped(model, instruments: list[str], strategies: list[str]):
 
 
 def test_backtest_report_draws_the_judged_report_in_order(model) -> None:
-    """요약 → 통계 검증 → 연간표 → 월간 격자. 요약의 승률은 gross, 비용은 수수료+슬리피지 한 줄."""
+    """요약 → 통계 검증 → 연간표 → 월간 격자. 승률은 순손익을 쓰고 비용을 나눈다."""
     from ohlryn.backtest.report_definitions import REPORT_DEFINITIONS
 
     lines = _plain(render("backtest-report", model, []))
     text = "\n".join(lines)
     order = [
-        text.index(title) for title in ("Time Range:", "통계적 검증", "연간 수익률", "월간 수익률")
+        text.index(title)
+        for title in ("Time Range:", "Statistical checks", "Yearly returns", "Monthly returns")
     ]
     assert order == sorted(order)
     assert lines[0] == "Time Range: 2026-01-01 00:00:00+00:00 ~ 2026-06-29 00:00:00+00:00"
 
-    gross = REPORT_DEFINITIONS.build("gross-trade-quality", model).metrics["win_rate"].value
+    net = REPORT_DEFINITIONS.build("trade-quality", model).metrics["win_rate"].value
     r_multiple = (
         REPORT_DEFINITIONS.build("gross-r-multiple", model).metrics["annualized_r_multiple"].value
     )
-    assert f"Win Rate {round(gross, 2)}%".replace(" ", "") in text.replace(" ", "")
+    assert f"Win Rate {round(net, 2)}%".replace(" ", "") in text.replace(" ", "")
     assert f"R Multiple {round(r_multiple, 2)}R".replace(" ", "") in text.replace(" ", "")
 
     costs = {"commission": 0.0, "slippage": 0.0, "funding": 0.0}
     for record in model.costs:
         costs[str(record.component)] += float(record.amount)
-    fills = round(costs["commission"] + costs["slippage"], 2)
-    funding = round(costs["funding"], 2)
-    impact = -fills - funding
-    cost_line = f"  Commission: -{fills:.1f} │ Funding: {-funding:+.1f} │ P&L Impact: {impact:+.1f}"
+    cost_line = (
+        f"  Commission: {-costs['commission']:+.1f} │ Slippage: {-costs['slippage']:+.1f}"
+        f" │ Funding: {-costs['funding']:+.1f} │ P&L Impact: {-sum(costs.values()):+.1f}"
+    )
     assert cost_line in lines
+    assert any(re.search(r"Calmar\s+28\.33$", line) for line in lines)
 
 
 def test_backtest_report_draws_instrument_and_strategy_tables_with_a_total(model) -> None:
     """종목·전략이 둘 이상이면 성적 표와 Total 행을 그린다."""
     regrouped = _regrouped(model, ["AAA/USDT:USDT", "BBB/USDT:USDT"], ["alpha", "beta"])
     lines = _plain(render("backtest-report", regrouped, []))
-    for title, first in (("종목별 성적", "Pair"), ("전략별 성적", "Strategy")):
+    for title, first in (
+        ("By pair, after costs", "Pair"),
+        ("By strategy, after costs", "Strategy"),
+    ):
         start = lines.index(title)
         table = lines[start + 1 : start + 9]
         assert table[1].strip("|").split("|")[0].strip() == first
@@ -425,20 +464,35 @@ def test_backtest_report_draws_instrument_and_strategy_tables_with_a_total(model
         assert total.split("|")[2].strip() == str(len(model.trades))
 
 
+def test_backtest_report_uses_net_pnl_for_group_and_total_profit_factor(model) -> None:
+    lines = _plain(render(BACKTEST_RENDERER, model, []))
+    for title, lossless_name in (
+        ("By pair, after costs", "DEMOPERP/USDT:USDT"),
+        ("By strategy, after costs", "crossover-perp"),
+    ):
+        table = lines[lines.index(title) + 4 :][:4]
+        lossless = next(row for row in table if row.startswith(f"|{lossless_name}"))
+        total = next(row for row in table if row.startswith("|Total"))
+        assert [cell.strip() for cell in lossless.split("|")[3:6]] == [
+            "100.0%",
+            "+1,347.5",
+            "no loss",
+        ]
+        assert [cell.strip() for cell in total.split("|")[3:6]] == ["80.0%", "+2,767.5", "233.44"]
+
+
 def test_backtest_report_names_a_crowded_instrument_table_instead_of_drawing_it(model) -> None:
     """종목이 30개를 넘으면 행을 생략하고 개수만 적는다."""
     many = replace(model, trades=tuple(model.trades) * 7)
     crowded = _regrouped(many, [f"P{index:02d}/USDT:USDT" for index in range(31)], ["alpha"])
-    assert "종목별 성적 (31개 페어 — 개별 행 생략)" in _plain(
+    assert "By pair, after costs (31 pairs — individual rows omitted)" in _plain(
         render("backtest-report", crowded, [])
     )
 
 
-def test_backtest_report_states_an_unbounded_metric_as_inf_and_no_trades_as_zero_win_rate(
+def test_backtest_report_distinguishes_unbounded_growth_and_unavailable_win_rate(
     model,
 ) -> None:
-    """Growth too large for a double and R against capital that reached zero read `inf`;
-    a run without trades still has a win rate, and it reads 0.0%."""
     from types import SimpleNamespace
 
     from ohlryn.backtest.report_render import _stored
@@ -450,4 +504,4 @@ def test_backtest_report_states_an_unbounded_metric_as_inf_and_no_trades_as_zero
 
     lines = _plain(render("backtest-report", replace(model, trades=(), orders=()), []))
     win_rate = next(line for line in lines if "Win Rate" in line.split("│")[0])
-    assert win_rate.split("│")[0].split()[-1] == "0.0%"
+    assert win_rate.split("│")[0].split()[-1] == "—"

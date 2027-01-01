@@ -11,9 +11,17 @@ From the repository root:
 
 ```sh
 uv run ohlryn doctor --config examples/mixed-source-backtest/binance-us.jsonc --data examples/mixed-source-backtest/data
-uv run ohlryn backtest --config examples/mixed-source-backtest/binance-us.jsonc --data examples/mixed-source-backtest/data --output /tmp/ohlryn-mixed-runs
+uv run ohlryn backtest --config examples/mixed-source-backtest/binance-us.jsonc --data examples/mixed-source-backtest/data --output runs --run-id binance-us
 uv run ohlryn doctor --config examples/mixed-source-backtest/bybit-us.jsonc --data examples/mixed-source-backtest/data
-uv run ohlryn backtest --config examples/mixed-source-backtest/bybit-us.jsonc --data examples/mixed-source-backtest/data --output /tmp/ohlryn-mixed-runs
+uv run ohlryn backtest --config examples/mixed-source-backtest/bybit-us.jsonc --data examples/mixed-source-backtest/data --output runs --run-id bybit-us
+```
+
+Both runs close two winning trades. In the `By pair, after costs` and
+`By strategy, after costs` tables, `Total` shows net PnL of `+2.6` and PF shows
+`no loss`. Run the printed `Open report` command to inspect either saved run.
+
+```sh
+uv run ohlryn report runs/binance-us --open --data examples/mixed-source-backtest/data
 ```
 
 The daily stock source labels each NYSE session with its UTC date. The engine

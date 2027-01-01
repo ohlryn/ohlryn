@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -648,21 +649,29 @@ def test_a_finished_run_prints_how_it_did(tmp_path: Path, capsys) -> None:
     assert "trade-quality" not in out
     # 판정에 쓰는 전체 리포트가 순서대로 나온다: 요약, 통계 검증, 연간표, 월간 격자.
     sections = [
-        out.index(title) for title in ("Time Range:", "통계적 검증", "연간 수익률", "월간 수익률")
+        out.index(title)
+        for title in ("Time Range:", "Statistical checks", "Yearly returns", "Monthly returns")
     ]
     assert sections == sorted(sections)
     assert "R Multiple" in out
-    # 거래 비용(수수료+슬리피지)과 펀딩, 순 영향이 한 줄로 나온다.
-    assert "Commission:" in out
+    assert "Commission: -23.3 │ Slippage: -7.2 │ Funding: -121.1" in out
     assert "P&L Impact:" in out
     # 월별 성적은 목록이 아니라 연×월 격자다 -- 나쁜 달을 읽지 않고 보게 한다.
     plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
-    grid = [line for line in plain.splitlines() if line.startswith("2026년|")]
+    grid = [line for line in plain.splitlines() if line.startswith("2026  |")]
     assert len(grid) == 1
     # 총합 + 12개월, 그리고 관측이 없는 달은 값이 아니라 공백이다.
     assert grid[0].count("|") == 14
-    assert grid[0].startswith("2026년| 13.84% |  0.0%  | 1.22%")
+    assert grid[0].startswith("2026  | 13.84% |  0.0%  | 1.22%")
     assert grid[0].endswith("|        |")
+    assert shlex.split(out.splitlines()[-1].removeprefix("Open report: ")) == [
+        "ohlryn",
+        "report",
+        str(tmp_path / "walkthrough"),
+        "--open",
+        "--data",
+        str(_EXAMPLES / "guide-walkthrough" / "data"),
+    ]
 
 
 def test_backtest_report_is_boolean_and_old_named_metric_arguments_are_rejected(capsys) -> None:
@@ -693,9 +702,10 @@ def test_a_run_can_publish_without_printing_a_metric_set(tmp_path: Path, capsys)
         == 0
     )
 
-    out = capsys.readouterr().out
-    assert "generic-summary" not in out
-    assert out.count("\n") == 3
+    captured = capsys.readouterr()
+    assert "generic-summary" not in captured.out
+    assert captured.out.count("\n") == 3
+    assert "Open report: ohlryn report " in captured.err
 
 
 def test_viewer_failure_preserves_finished_artifact_and_prints_reopen_command(
@@ -950,9 +960,9 @@ def test_bare_report_preserves_the_entire_default_terminal_result_table(
     out = capsys.readouterr().out
     for section in (
         "Time Range:",
-        "통계적 검증",
-        "연간 수익률",
-        "월간 수익률",
+        "Statistical checks",
+        "Yearly returns",
+        "Monthly returns",
         "Commission:",
         "P&L Impact:",
     ):

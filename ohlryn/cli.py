@@ -1981,8 +1981,7 @@ def _run_allocation_backtest(args: argparse.Namespace, document: dict) -> int:
         return 2
     print(f"run_id: {published.artifact.manifest.run_id}")
     print(f"artifact: {published.artifact_path}")
-    if args.report:
-        _open_completed_report(published.artifact_path)
+    _finish_backtest_report(args, published.artifact_path)
     return 0
 
 
@@ -2215,9 +2214,31 @@ def run_backtest_command(args: argparse.Namespace) -> int:
                 _print_run(args.renderer or BACKTEST_RENDERER, [], publication.artifact_path)
         except _report_boundary_errors() as exc:
             print(f"report error: {exc}", file=sys.stderr)
-    if args.report:
-        _open_completed_report(publication.artifact_path, data_dir=data_dir)
+    _finish_backtest_report(args, publication.artifact_path, data_dir=data_dir)
     return 0
+
+
+def _finish_backtest_report(
+    args: argparse.Namespace, artifact: Path, *, data_dir: Path | None = None
+) -> None:
+    if args.report:
+        _open_completed_report(artifact, data_dir=data_dir)
+    else:
+        command = _report_open_command(artifact, data_dir=data_dir)
+        print(f"Open report: {command}", file=sys.stderr if args.no_report else sys.stdout)
+
+
+def _report_open_command(
+    artifact: Path, *, data_dir: Path | None = None, workspace: Path | None = None
+) -> str:
+    import shlex
+
+    command = ["ohlryn", "report", str(artifact), "--open"]
+    if data_dir is not None:
+        command.extend(["--data", str(data_dir)])
+    if workspace is not None:
+        command.extend(["--workspace", str(workspace)])
+    return shlex.join(command)
 
 
 def _open_completed_report(
@@ -2227,23 +2248,21 @@ def _open_completed_report(
     no_browser: bool = False,
     workspace: Path | None = None,
 ) -> None:
-    import shlex
-
     from ohlryn.backtest.report_session import open_report_session
 
-    retry = ["ohlryn", "report", str(artifact.resolve()), "--open"]
-    if data_dir is not None:
-        retry.extend(["--data", str(data_dir.resolve())])
-    if workspace is not None:
-        retry.extend(["--workspace", str(workspace.resolve())])
-    print(f"Reopen report: {shlex.join(retry)}", flush=True)
+    retry = _report_open_command(
+        artifact.resolve(),
+        data_dir=data_dir.resolve() if data_dir is not None else None,
+        workspace=workspace.resolve() if workspace is not None else None,
+    )
+    print(f"Reopen report: {retry}", flush=True)
     try:
         open_report_session(artifact, data_dir=data_dir, no_browser=no_browser, workspace=workspace)
     except Exception as exc:  # noqa: BLE001 - viewer failure cannot undo publication
         print(
             f"report viewer error: {exc}; completed artifact: {artifact.resolve()}", file=sys.stderr
         )
-        print(f"Retry: {shlex.join(retry)}", file=sys.stderr)
+        print(f"Retry: {retry}", file=sys.stderr)
 
 
 def _report_colors(args: argparse.Namespace):  # type: ignore[no-untyped-def]

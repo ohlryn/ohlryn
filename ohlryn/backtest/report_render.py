@@ -24,7 +24,8 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MICROSECOND = timedelta(microseconds=1)
 
 if TYPE_CHECKING:
-    from ohlryn.backtest.reporting import CanonicalReportModel, EquityColumns
+    from ohlryn.backtest.report_definitions import NetTradeStats
+    from ohlryn.backtest.reporting import CanonicalReportModel, EquityColumns, TradeResult
 
 # The definitions registry reaches for numeric kernels, and this module is
 # imported to build the CLI parser. Keeping that import inside the calls is what
@@ -191,48 +192,53 @@ def disable_colors() -> None:
 def render_statistical_validation(model: CanonicalReportModel) -> Iterator[str]:
     """Draw significance checks and an optional model-supplied benchmark."""
 
-    from ohlryn.backtest.report_definitions import REPORT_DEFINITIONS
+    from ohlryn.backtest.report_definitions import REPORT_DEFINITIONS, _running_capital_returns
     from ohlryn.validation import binomial_test_p_value
 
-    total = len(model.trades)
-    columns = model.equity_columns()
-    wins = 0
-    for trade in model.trades:
-        if trade.opened_at is None or trade.gross_pnl is None or not len(columns):
-            continue
-        entry_equity = float(columns.equity[_mark_at_or_before(columns, trade.opened_at)])
-        if entry_equity == 0:
-            continue
-        displayed_return = round(float(trade.gross_pnl) / entry_equity * 100, 2)
-        wins += displayed_return > 0
+    results = [trade.net_pnl for trade in model.trades if trade.net_pnl is not None]
+    total = len(results)
+    wins = sum(pnl > 0 for pnl in results)
 
     yield ""
-    yield f"{HEADER}통계적 검증{RESET}"
+    yield f"{HEADER}Statistical checks{RESET}"
     if total:
-        raw_p_value = binomial_test_p_value(wins, total, 0.5)
-        p_value = round(raw_p_value, 6)
-        significant = raw_p_value < 0.05
-        label = f"{GREEN}유의{RESET}" if significant else f"{RED}비유의{RESET}"
-        hint = "승률이 우연이 아님" if significant else "거래 수 부족 또는 엣지 미약"
+        p_value = binomial_test_p_value(wins, total, 0.5)
+        if p_value >= 0.05:
+            label, hint = f"{YELLOW}not significant{RESET}", "too few trades or a weak edge"
+        elif wins * 2 < total:
+            label, hint = f"{RED}below 50%{RESET}", "evidence of a lower win rate"
+        else:
+            label, hint = f"{GREEN}above 50%{RESET}", "evidence of a higher win rate"
         yield (
-            f"  Win Rate 검정: {wins / total:.1%} vs H₀=50%  p={p_value:.4f}  [{label}] — {hint}"
+            f"  Win Rate test: {wins / total:.1%} vs H₀=50%  p={p_value:.4f}  [{label}] — {hint}"
         )
     else:
-        yield f"  Win Rate 검정: {YELLOW}거래 없음{RESET}"
+        yield f"  Win Rate test: {YELLOW}no scored trades{RESET}"
 
     interval = REPORT_DEFINITIONS.build("statistical-validation", model).metrics["cagr_ci"]
     ci = interval.value if str(interval.state) == "present" else None
-    if isinstance(ci, Mapping) and (ci["point_estimate"] != 0.0 or ci["ci_lower"] != 0.0):
-        lower = float(ci["ci_lower"])
-        color = GREEN if lower > 0 else (YELLOW if lower > -10 else RED)
-        hint = "순서 무관 양의 수익" if lower > 0 else "운 좋은 순서에 의존 가능성"
+    if isinstance(ci, Mapping):
+        lower, upper = float(ci["ci_lower"]), float(ci["ci_upper"])
+        sample_size = len(_running_capital_returns(model))
+        if sample_size < 6:
+            count = f"{sample_size} {'trade' if sample_size == 1 else 'trades'}"
+            color = YELLOW
+            hint = f"only {count}"
+            if sample_size > 1 and round(lower, 1) > 0:
+                hint = f"above zero, but {hint}"
+        elif lower > 0:
+            color, hint = GREEN, "bootstrap interval above zero"
+        elif upper < 0:
+            color, hint = RED, "bootstrap interval below zero"
+        else:
+            color, hint = YELLOW, "bootstrap interval includes zero"
         yield (
             f"  CAGR 95% CI:   [{color}{lower:.1f}%{RESET}"
-            f" ~ {color}{float(ci['ci_upper']):.1f}%{RESET}]"
-            f"  점추정: {float(ci['point_estimate']):.1f}% — {hint}"
+            f" ~ {color}{upper:.1f}%{RESET}]"
+            f"  point estimate: {float(ci['point_estimate']):.1f}% — {hint}"
         )
     else:
-        yield f"  CAGR 95% CI:   {YELLOW}거래 없음{RESET}"
+        yield f"  CAGR 95% CI:   {YELLOW}unavailable{RESET}"
 
     if model.benchmark is not None:
         summary = REPORT_DEFINITIONS.build("generic-summary", model).metrics
@@ -244,7 +250,9 @@ def render_statistical_validation(model: CanonicalReportModel) -> Iterator[str]:
         alpha = roi - benchmark
         alpha_color = GREEN if alpha > 0 else RED
         benchmark_color = GREEN if benchmark > 0 else RED
-        hint = "시장 대비 초과 수익" if alpha > 0 else "시장 대비 열등"
+        hint = "outperformed the benchmark" if alpha > 0 else "underperformed the benchmark"
+        if alpha == 0:
+            hint = "matched the benchmark"
         yield (
             f"  {model.benchmark.label}:    {benchmark_color}{benchmark:.1f}%{RESET}"
             f"  Alpha: {alpha_color}{alpha:+.1f}%{RESET} — {hint}"
@@ -299,7 +307,7 @@ def render_yearly_report_table(model: CanonicalReportModel) -> Iterator[str]:
 
     separator = "+" + "+".join("-" * (width + 1) for width in widths) + "+"
     yield ""
-    yield f"{HEADER}연간 수익률{RESET}"
+    yield f"{HEADER}Yearly returns{RESET}"
     yield separator
     yield (
         "|"
@@ -355,37 +363,28 @@ def _yearly_rows(model: CanonicalReportModel) -> dict[str, dict[str, float | int
                     value = float("nan")
             rows.setdefault(year, _empty_yearly_row())[row_name] = round(float(value), 2)
 
-    annual = REPORT_DEFINITIONS.build("gross-annual-attribution", model).metrics["annual_stats"]
-    if str(annual.state) == "present":
-        annual_value = annual.value
-        if not isinstance(annual_value, Mapping):
-            raise ValueError("canonical annual attribution is not grouped")
-        for year, stats in annual_value.items():
-            if not isinstance(stats, Mapping):
-                raise ValueError("canonical annual attribution row is not a mapping")
-            row = rows.setdefault(str(year), _empty_yearly_row())
-            row.update(
-                total_trades=int(stats["trade_count"]),
-                long_trades=int(stats["long_trade_count"]),
-                short_trades=int(stats["short_trade_count"]),
-                win_rate=round(float(stats["win_rate"]), 2),
-                long_win_rate=(
-                    0.0
-                    if stats["long_win_rate"] is None
-                    else round(float(stats["long_win_rate"]), 2)
-                ),
-                short_win_rate=(
-                    0.0
-                    if stats["short_win_rate"] is None
-                    else round(float(stats["short_win_rate"]), 2)
-                ),
-            )
+    trades_by_year: dict[str, list[TradeResult]] = {}
+    for trade in model.trades:
+        if trade.closed_at is not None:
+            trades_by_year.setdefault(str(trade.closed_at.year), []).append(trade)
+    for year, trades in trades_by_year.items():
+        row = rows.setdefault(year, _empty_yearly_row())
+        row["total_trades"] = len(trades)
+        row["win_rate"] = _closed_trade_win_rate(trades)
+        for side in ("long", "short"):
+            side_trades = [trade for trade in trades if trade.side == side]
+            row[f"{side}_trades"] = len(side_trades)
+            row[f"{side}_win_rate"] = _closed_trade_win_rate(side_trades)
 
     for year, returns in _annual_order_returns(model).items():
         rows.setdefault(year, _empty_yearly_row()).update(
             {name: round(value, 2) for name, value in returns.items()}
         )
     return rows
+
+
+def _closed_trade_win_rate(trades: Sequence[TradeResult]) -> float:
+    return sum((trade.net_pnl or 0) > 0 for trade in trades) / len(trades) * 100 if trades else 0.0
 
 
 def _empty_yearly_row(annual_return: float = 0.0) -> dict[str, float | int]:
@@ -535,12 +534,14 @@ def _summary(pool: dict[str, object], model: CanonicalReportModel) -> Iterator[s
     cost with no result beside it is a number without the question it answers.
     """
 
+    from ohlryn.backtest.report_definitions import calmar_ratio
+
     values: dict[str, float | int] = {}
     for name, metric in pool.items():
         value = _scalar(metric)
         if value is not None:
             values[name] = value
-    calmar = _calmar(values)
+    calmar = calmar_ratio(values.get("cagr"), values.get("mtm_mdd"))
     if calmar is not None:
         values["calmar"] = calmar
 
@@ -587,26 +588,9 @@ def _scalar(metric: object) -> float | int | None:
     return value
 
 
-def _calmar(values: dict[str, float | int]) -> float | None:
-    """CAGR carried per unit of realized drawdown."""
-
-    cagr, drawdown = values.get("cagr"), values.get("realized_mdd")
-    if cagr is None or not drawdown:
-        return None
-    return round(cagr / abs(drawdown), 2)
-
-
 def _cell_line(label: str, name: str, values: dict[str, float | int]) -> str:
-    """One `label   value` cell, or empty when the run has nothing to say.
-
-    A zero here signals that the metric never applied to this run --
-    no trades scored, nothing underwater -- and it draws nothing rather than a
-    zero that reads like a measurement. Win rate is exempt: a strategy that won
-    nothing has a real zero.
-    """
-
     value = values.get(name)
-    if value is None or (value == 0 and name != "win_rate"):
+    if value is None or (value == 0 and name not in {"win_rate", "calmar"}):
         return ""
     return f"  {label:<{_LABEL_WIDTH}}{_suffixed(name, value).rjust(_VALUE_WIDTH)}"
 
@@ -634,6 +618,23 @@ def _cost_line(model: CanonicalReportModel) -> str | None:
     return " │ ".join(parts)
 
 
+_MONTH_LABELS = (
+    "Total",
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+
+
 def _returns_grid(monthly: dict[str, float], yearly: dict[str, float]) -> Iterator[str]:
     """The year-by-month grid in a fixed-width, locale-neutral layout."""
 
@@ -645,9 +646,8 @@ def _returns_grid(monthly: dict[str, float], yearly: dict[str, float]) -> Iterat
     yield ""
     yield "Monthly Returns"
     yield "-" * _TABLE_WIDTH
-    labels = ("Total", *(f"{number_:02d}" for number_ in range(1, 13)))
     header = " " * _GRID_LABEL_WIDTH + "|"
-    header += "".join(f"{label:^{_GRID_CELL_WIDTH}}|" for label in labels)
+    header += "".join(f"{label:^{_GRID_CELL_WIDTH}}|" for label in _MONTH_LABELS)
     yield header
     yield "-" * _TABLE_WIDTH
     for year in sorted(years):
@@ -674,11 +674,6 @@ def _grid_cell(value: float | None) -> str:
 # its cost line, the statistical checks, the year table, the per-instrument and
 # per-strategy tables when there is more than one, and the month grid last.
 #
-# Every value is rounded the way it is stored for comparison (two decimals, win
-# rates of a group one) and then written as that stored number, so the text is the
-# same whichever tool printed it. Win rate is the gross one: a trade wins by the
-# sign of its result before costs.
-
 _REPORT_LEFT: tuple[tuple[str, str], ...] = (
     ("ROI", "roi"),
     ("CAGR", "cagr"),
@@ -701,7 +696,7 @@ _REPORT_SOURCES: dict[str, tuple[str, str, int]] = {
     "market_in_time": ("trade-quality", "market_in_time", 2),
     "cagr": ("growth-profile", "cagr", 2),
     "max_underwater_days": ("growth-profile", "max_underwater_days", 1),
-    "win_rate": ("gross-trade-quality", "win_rate", 2),
+    "win_rate": ("trade-quality", "win_rate", 2),
     "realized_mdd": ("drawdown-profile", "realized_mdd", 2),
     "annualized_r_multiple": ("gross-r-multiple", "annualized_r_multiple", 2),
 }
@@ -717,7 +712,11 @@ _GROUP_HEADERS = ("Trades", "Win(%)", "PnL", "PF", "Long PnL", "Short PnL", "L.T
 def render_backtest_report(model: CanonicalReportModel, requested: Sequence[str]) -> Iterator[str]:
     """The full report of a candle backtest, then any set the caller named."""
 
-    from ohlryn.backtest.report_definitions import REPORT_DEFINITIONS
+    from ohlryn.backtest.report_definitions import (
+        REPORT_DEFINITIONS,
+        net_trade_groups,
+        net_trade_stats,
+    )
 
     built: dict[str, Mapping[str, object]] = {}
 
@@ -729,11 +728,23 @@ def render_backtest_report(model: CanonicalReportModel, requested: Sequence[str]
     yield from _report_summary(model, metric)
     yield from render_statistical_validation(model)
     yield from render_yearly_report_table(model)
-    attribution = REPORT_DEFINITIONS.build("gross-attribution", model).metrics
+    totals = net_trade_stats(model.trades)
     yield from _group_table(
-        "종목별 성적", "Pair", attribution["instrument_stats"], 8, _GROUP_TABLE_LIMIT
+        "By pair, after costs",
+        "Pair",
+        net_trade_groups(model.trades, "instrument_id"),
+        totals,
+        8,
+        _GROUP_TABLE_LIMIT,
     )
-    yield from _group_table("전략별 성적", "Strategy", attribution["strategy_stats"], 10, None)
+    yield from _group_table(
+        "By strategy, after costs",
+        "Strategy",
+        net_trade_groups(model.trades, "strategy_id"),
+        totals,
+        10,
+        None,
+    )
     growth = REPORT_DEFINITIONS.build("growth-profile", model).metrics
     yield from _month_table(
         _stored_periods(growth["monthly_returns"]), _stored_periods(growth["yearly_returns"])
@@ -761,13 +772,19 @@ def _stored(metric: object, decimals: int) -> float | int | None:
 
 
 def _report_summary(model: CanonicalReportModel, metric) -> Iterator[str]:  # type: ignore[no-untyped-def]
+    from ohlryn.backtest.report_definitions import calmar_ratio
+
     values: dict[str, float | int] = {}
     for name, (definition_id, source, decimals) in _REPORT_SOURCES.items():
         value = _stored(metric(definition_id, source), decimals)
         if value is not None:
             values[name] = value
-    cagr, drawdown = values.get("cagr", 0), values.get("realized_mdd", 0)
-    values["calmar"] = round(cagr / abs(drawdown), 2) if drawdown != 0 else 0
+    calmar = calmar_ratio(
+        _scalar(metric("growth-profile", "cagr")),
+        _scalar(metric("generic-summary", "mtm_mdd")),
+    )
+    if calmar is not None:
+        values["calmar"] = round(calmar, 2)
 
     columns = model.equity_columns()
     if len(columns):
@@ -785,35 +802,23 @@ def _report_summary(model: CanonicalReportModel, metric) -> Iterator[str]:  # ty
         padded = _pad_colored(cell, _COLUMN_WIDTH) if cell else " " * _COLUMN_WIDTH
         yield f"{padded}{separator}{pair}"
 
-    commission = round(_cost_total(model, ("commission", "slippage")), 2)
-    funding = _stored(metric("cost-breakdown", "funding_cost_total"), 2) or 0.0
-    if commission != 0 or funding != 0:
-        parts = []
-        if commission != 0:
-            parts.append(f"Commission: -{commission:.1f}")
-        if funding != 0:
-            # A funding cost is positive when paid; the line shows what it did to PnL.
-            parts.append(f"Funding: {-funding:+.1f}")
-        parts.append(f"P&L Impact: {-commission - funding:+.1f}")
+    costs = (
+        ("Commission", _scalar(metric("cost-breakdown", "commission_cost_total"))),
+        ("Slippage", _scalar(metric("cost-breakdown", "slippage_cost_total"))),
+        ("Funding", _scalar(metric("cost-breakdown", "funding_cost_total"))),
+    )
+    charged = [(name, amount) for name, amount in costs if amount]
+    if charged:
+        parts = [f"{name}: {-amount:+.1f}" for name, amount in charged]
+        parts.append(f"P&L Impact: {-sum(amount for _, amount in charged):+.1f}")
         yield "  " + " │ ".join(parts)
 
 
-def _cost_total(model: CanonicalReportModel, components: tuple[str, ...]) -> float:
-    """What the run paid in the named cost components, from its cost records."""
-
-    return sum(
-        float(record.amount)
-        for record in getattr(model, "costs", ()) or ()
-        if str(getattr(record, "component", "")) in components
-    )
-
-
 def _report_cell(label: str, name: str, values: dict[str, float | int]) -> str:
-    """One `label   value` cell; a zero draws nothing, except a win rate that is really zero."""
-
-    # A win rate is a rate even when nothing traded: it reads 0.0%, not a count of 0.
-    value = values.get(name, 0.0 if name == "win_rate" else 0)
-    if value == 0 and name != "win_rate":
+    value = values.get(name)
+    if name == "win_rate" and value is None:
+        return f"  {label:<{_LABEL_WIDTH}}{'—':>{_VALUE_WIDTH}}"
+    if value is None or (value == 0 and name not in {"win_rate", "calmar"}):
         return ""
     value_text = _pad_colored(_report_value(name, value), _VALUE_WIDTH, "right")
     return f"  {label:<{_LABEL_WIDTH}}{value_text}"
@@ -858,16 +863,17 @@ def _month_table(
         year, _, month_label = period.partition("-")
         years.setdefault(year, {})[month_label] = value
     yield ""
-    yield f"{HEADER}월간 수익률{RESET}"
+    yield f"{HEADER}Monthly returns{RESET}"
     yield "-" * _MONTH_TABLE_WIDTH
-    header = "      |" + "  총합  |" + "".join(f"  {month:02d}월  |" for month in range(1, 13))
+    header = "      |" + "".join(f"{label:^{_MONTH_CELL_WIDTH}}|" for label in _MONTH_LABELS)
     yield f"{HEADER}{header}{RESET}"
     yield "-" * _MONTH_TABLE_WIDTH
+    annual_returns = dict(yearly)
     for year in sorted(years):
-        row = f"{year}년|"
-        for period, value in yearly:
-            if period == year:
-                row += f"{_pad_colored(_year_cell(value), _MONTH_CELL_WIDTH, 'center')}|"
+        row = f"{year:<6}|"
+        annual = annual_returns.get(year)
+        cell = _year_cell(annual) if annual is not None else ""
+        row += f"{_pad_colored(cell, _MONTH_CELL_WIDTH, 'center')}|"
         for month in range(1, 13):
             value_ = years[year].get(f"{month:02d}")
             if value_ is None:
@@ -910,73 +916,24 @@ def _month_cell(value: float) -> str:
 
 
 def _group_table(
-    title: str, label: str, metric: object, min_width: int, limit: int | None
+    title: str,
+    label: str,
+    groups: Mapping[str, NetTradeStats],
+    totals: NetTradeStats,
+    min_width: int,
+    limit: int | None,
 ) -> Iterator[str]:
     """One row per instrument or strategy and a Total row, when there are at least two groups."""
 
-    if str(metric.state) != "present" or not metric.value:  # type: ignore[attr-defined]
+    if len(groups) < 2:
         return
-    groups: Mapping[str, Mapping[str, object]] = metric.value  # type: ignore[attr-defined]
     if limit is not None and len(groups) > limit:
         yield ""
-        yield f"{HEADER}{title}{RESET} ({len(groups)}개 페어 — 개별 행 생략)"
+        yield f"{HEADER}{title}{RESET} ({len(groups)} pairs — individual rows omitted)"
         return
 
-    totals = dict.fromkeys(
-        ("trades", "wins", "pnl", "profit", "loss", "long", "short", "l_trades", "s_trades"), 0.0
-    )
-    rows: list[list[str]] = []
-    for group_id in sorted(groups):
-        stats = groups[group_id]
-        trades = int(stats["trade_count"])  # type: ignore[call-overload]
-        win_rate = round(float(stats["win_rate"]), 1)  # type: ignore[arg-type]
-        pnl = round(float(stats["gross_pnl_total"]), 2)  # type: ignore[arg-type]
-        long_pnl = round(float(stats["long_pnl_total"]), 2)  # type: ignore[arg-type]
-        short_pnl = round(float(stats["short_pnl_total"]), 2)  # type: ignore[arg-type]
-        factor = stats["profit_factor"]
-        profit_factor = 0.0 if factor is None else round(float(factor), 2)  # type: ignore[arg-type]
-        long_trades, short_trades = int(stats["long_trade_count"]), int(stats["short_trade_count"])  # type: ignore[call-overload]
-        totals["trades"] += trades
-        totals["wins"] += round(win_rate / 100 * trades)
-        totals["pnl"] += pnl
-        totals["profit"] += float(stats["winning_pnl_total"])  # type: ignore[arg-type]
-        totals["loss"] += float(stats["losing_pnl_total"])  # type: ignore[arg-type]
-        totals["long"] += long_pnl
-        totals["short"] += short_pnl
-        totals["l_trades"] += long_trades
-        totals["s_trades"] += short_trades
-        rows.append(
-            [
-                group_id,
-                *_group_cells(
-                    trades,
-                    win_rate,
-                    pnl,
-                    profit_factor,
-                    long_pnl,
-                    short_pnl,
-                    long_trades,
-                    short_trades,
-                ),
-            ]
-        )
-
-    count = int(totals["trades"])
-    total_win_rate = round(totals["wins"] / count * 100, 1) if count else 0.0
-    total_factor = round(totals["profit"] / totals["loss"], 2) if totals["loss"] > 0 else 0.0
-    total = [
-        BOLD + "Total" + RESET,
-        *_group_cells(
-            count,
-            total_win_rate,
-            totals["pnl"],
-            total_factor,
-            totals["long"],
-            totals["short"],
-            int(totals["l_trades"]),
-            int(totals["s_trades"]),
-        ),
-    ]
+    rows = [[name, *_group_cells(stats)] for name, stats in sorted(groups.items())]
+    total = [BOLD + "Total" + RESET, *_group_cells(totals)]
     headers = (label, *_GROUP_HEADERS)
     widths = [max(len(header), min_width) for header in headers]
     for row in (*rows, total):
@@ -1004,26 +961,23 @@ def _group_table(
     yield separator
 
 
-def _group_cells(
-    trades: int,
-    win_rate: float,
-    pnl: float,
-    profit_factor: float,
-    long_pnl: float,
-    short_pnl: float,
-    long_trades: int,
-    short_trades: int,
-) -> list[str]:
-    factor_color = GREEN if profit_factor >= 1.5 else (YELLOW if profit_factor >= 1.0 else RED)
+def _group_cells(stats: NetTradeStats) -> list[str]:
+    trades = stats["trade_count"]
+    win_rate, profit_factor = stats["win_rate"], stats["profit_factor"]
+    if profit_factor is None:
+        factor_text = "no loss" if trades else "—"
+    else:
+        color = GREEN if profit_factor >= 1.5 else YELLOW if profit_factor >= 1.0 else RED
+        factor_text = f"{color}{profit_factor:.2f}{RESET}"
     return [
         CYAN + str(trades) + RESET,
-        _group_win_rate(win_rate),
-        _pnl_amount(pnl),
-        factor_color + f"{profit_factor:.2f}" + RESET,
-        _pnl_amount(long_pnl),
-        _pnl_amount(short_pnl),
-        CYAN + str(long_trades) + RESET,
-        CYAN + str(short_trades) + RESET,
+        _group_win_rate(win_rate) if win_rate is not None else "—",
+        _pnl_amount(stats["pnl"]),
+        factor_text,
+        _pnl_amount(stats["long_pnl"]),
+        _pnl_amount(stats["short_pnl"]),
+        CYAN + str(stats["long_trade_count"]) + RESET,
+        CYAN + str(stats["short_trade_count"]) + RESET,
     ]
 
 

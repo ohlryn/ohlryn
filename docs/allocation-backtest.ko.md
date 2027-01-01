@@ -175,29 +175,34 @@ config는 그대로 돕니다. 둘 다 가진 문서는 우선순위를 매기�
 엔진마다 자기 ROI를 계산하면 비교가 안 됩니다.
 
 값 없는 `--report`는 발행 후 로컬 브라우저 보고서를 엽니다. 지표 이름은 받지
-않으며 output이 없으면 `./runs`에 발행합니다. `--no-report`는 터미널 요약만 끕니다.
+않으며 output이 없으면 `./runs`에 발행합니다. `--output`으로 `runs`에 저장한 실행은
+`Open report: ohlryn report runs/<run-id> --open`을 출력합니다. `--no-report`를 쓰면
+터미널 요약을 끄고 보고서 열기 명령은 stderr로 보냅니다.
+
+같은 비중으로 투자하는 합성 예제의 출력 일부입니다.
 
 ```
-strategy: BalancedRotation
-universe: IEF, QQQ, SPY
-rebalances: 23 (monthly, close)
-equity: 9,990.00 -> 11,698.17 USD
-last rebalance: 2024-05-31 -> QQQ 50.0%, SPY 50.0%
-current: QQQ 50.4%, SPY 49.6%
+strategy: EqualWeight
+universe: QQQ, SPY
+rebalances: 13 (monthly, close)
+equity: 9,990.00 -> 10,276.16 USD
+last rebalance: 2025-04-30 -> QQQ 50.0%, SPY 50.0%
+current: QQQ 50.3%, SPY 49.7%
 
-Time Range: 2022-01-01T00:00:00.000000Z ~ 2024-06-18T00:00:00.000000Z
-  ROI                  17.1% │   MDD                 -4.32%
-  CAGR                 6.62% │   Underwater             27d
-  Commission: -483.3 │ P&L Impact: -483.3
+Time Range: 2024-01-01T00:00:00.000000Z ~ 2025-05-14T00:00:00.000000Z
+  ROI                  2.86% │   MDD                 -4.17%
+  CAGR                 2.09% │   Calmar                 0.5
+                             │   Underwater            350d
+  Commission: -10.3 │ P&L Impact: -10.3
 ...
+run_id: allocation
+artifact: runs/allocation
+Open report: ohlryn report runs/allocation --open
 ```
 
-allocation 런이 열지 않은 축은 0이 아니라 "해당 없음"으로 말합니다. 체결은 해당
-없음입니다 — 리밸런스는 비중을 옮길 뿐 왕복 거래를 닫지 않으므로 승률이라는 것이
-없습니다. 강제청산도, 강제로 닫을 것이 없는 현금 포트폴리오이므로 해당 없음이고,
-주문도, 세션 가격에 목표 비중을 채우는 루프이므로 해당 없음입니다. 수수료는
-있습니다 — 엔진이 리밸런스마다 실제로 물리고, 두 주기를 비교한다는 것이 바로
-그것을 비교하는 일이기 때문입니다.
+Calmar는 바로 위에 표시된 종가 평가 기준 `MDD`로 계산합니다. 왕복 거래를 닫으면 순손익을
+Win Rate에 반영합니다. 실행이 끝날 때까지 보유한 포지션은 청산 손익이 없습니다.
+수수료는 리밸런스마다 기록합니다.
 
 ### 무엇을 쓰는가
 
