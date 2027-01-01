@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import tomllib
+from importlib.metadata import metadata, version
 from pathlib import Path
 
 import pytest
@@ -164,7 +165,14 @@ def test_init_without_a_pinnable_ohlryn_leaves_out_the_rust_provider(
 
     assert main(["init", str(tmp_path / "sample")]) == 0
 
-    assert not (tmp_path / "sample" / "pyproject.toml").exists()
+    project = tmp_path / "sample"
+    pyproject = tomllib.loads((project / "pyproject.toml").read_text())
+    assert pyproject["project"]["requires-python"] == metadata("ohlryn")["Requires-Python"]
+    assert pyproject["project"]["dependencies"] == [f"ohlryn[deploy]=={version('ohlryn')}"]
+    assert pyproject["tool"]["uv"] == {"package": False}
+    assert subprocess.check_output(
+        ["git", "-C", str(project), "ls-files", "pyproject.toml"], text=True
+    ).strip() == "pyproject.toml"
     assert not (tmp_path / "sample" / "crates").exists()
     assert "No Rust provider setup" in capsys.readouterr().out
 

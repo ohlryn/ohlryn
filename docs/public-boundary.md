@@ -14,7 +14,7 @@ Use synthetic strategies and fixtures when reproducing bugs here.
 
 ## Set up the maintainer hook
 
-Install Python 3.12 or newer, uv, and Gitleaks. Run these commands from a
+Install Python 3.12 or 3.13, uv, and Gitleaks. Run these commands from a
 checkout of Ohlryn.
 
 ```sh

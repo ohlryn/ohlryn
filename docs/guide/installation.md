@@ -7,7 +7,7 @@ guide_step: installation
 
 # Run your first backtest {#install-and-first-run}
 
-Install Ohlryn 0.1.0a1 from PyPI with Python 3.12 or later. The walkthrough then reproduces five trades on synthetic data without an account or API key.
+Install Ohlryn 0.1.0a1 from PyPI with Python 3.12 or 3.13. The walkthrough then reproduces five trades on synthetic data without an account or API key.
 
 ## 1. Check the installation {#installing-from-source}
 
@@ -28,6 +28,8 @@ Install Ohlryn 0.1.0a1 from PyPI with Python 3.12 or later. The walkthrough then
     python -m pip install ohlryn==0.1.0a1
     ohlryn doctor
     ```
+
+On Python 3.14 or newer, pip reports an incompatible Python version. With uv installed, create a fresh environment with `uv venv --python 3.13 --seed .venv` in place of the first command.
 
 When this alpha is the only compatible release on the index, `python -m pip install ohlryn` can install it without `--pre`. Use the version pin above to install exactly 0.1.0a1. Use `python -m pip install --pre ohlryn` to include pre-releases when letting pip choose a version.
 
@@ -177,6 +179,8 @@ ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
 ```
 
 This example uses files bundled in the wheel and saves results at the printed `artifact` path.
+
+Run `uv sync` in the new project to install the same Ohlryn release in its own environment.
 
 ## Tasks that need source
 

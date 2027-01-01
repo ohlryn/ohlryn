@@ -13,7 +13,7 @@ purpose: "공개할 파일과 이력에 포함되지 않아야 하는 항목을 
 
 ## 관리자 훅 설치
 
-Python 3.12 이상, uv, Gitleaks를 설치합니다. Ohlryn checkout에서 실행합니다.
+Python 3.12 또는 3.13, uv, Gitleaks를 설치합니다. Ohlryn checkout에서 실행합니다.
 
 ```sh
 uv sync --all-extras --group dev

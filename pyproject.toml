@@ -10,7 +10,7 @@ license-files = ["LICENSE", "CLA.md", "NOTICE", "LICENSES/*.txt"]
 keywords = ["trading", "backtesting", "quantitative finance"]
 description = "A trading framework for strategy research and live trading"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.14"
 authors = [
   { name = "zeroam" },
 ]

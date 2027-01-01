@@ -18,7 +18,7 @@ covers the standalone deployment boundary.
 
 Install the CLI and run `ohlryn init` to create a demo with two strategies and their
 documents, a local deployment manifest, synthetic candles and fixture-only credentials.
-The initializer creates the first Git commit. Use Python 3.12+, `uv`, Git and a configured
+The initializer creates the first Git commit. Use Python 3.12 or 3.13, `uv`, Git and a configured
 Git author.
 
 ```bash

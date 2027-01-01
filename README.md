@@ -1,7 +1,7 @@
 # Ohlryn
 
 [![CI](https://github.com/ohlryn/ohlryn/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ohlryn/ohlryn/actions/workflows/ci.yml)
-[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-306998)](https://github.com/ohlryn/ohlryn/blob/main/pyproject.toml)
+[![Python 3.12 and 3.13](https://img.shields.io/badge/Python-3.12%20%7C%203.13-306998)](https://github.com/ohlryn/ohlryn/blob/main/pyproject.toml)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-147d70)](https://github.com/ohlryn/ohlryn/blob/main/LICENSE)
 
 **Backtest a Python strategy, run it live, and trace each trade from signal to fill.**
@@ -12,14 +12,11 @@ Ohlryn records orders, fills and costs separately. When a live trade differs fro
 
 ## From strategy to fill
 
-```mermaid
-flowchart LR
-    S[Python strategy] --> B[Backtest]
-    S --> L[Live run]
-    B --> H[Simulated fills]
-    L --> P[Paper fills]
-    L --> E[Exchange fills]
-```
+| Run a Python strategy in | Fills come from |
+| --- | --- |
+| Backtest | Simulation on historical data |
+| Live run in paper mode | Simulation on live data |
+| Live run with orders enabled | The exchange |
 
 The same Python strategy can run against historical or live data. A backtest can also use a [Rust port](https://docs.ohlryn.dev/rust-providers/) of the strategy. Shared test scenarios compare the Python and Rust engines.
 
@@ -31,7 +28,7 @@ The same Python strategy can run against historical or live data. A backtest can
 
 ## Quick start
 
-Install Ohlryn 0.1.0a1 from PyPI with Python 3.12 or later. On macOS or Linux, run the following in a terminal. For Windows, see [installation](https://docs.ohlryn.dev/guide/installation/).
+Install Ohlryn 0.1.0a1 from PyPI with Python 3.12 or 3.13. On macOS or Linux, run the following in a terminal. For Windows, see [installation](https://docs.ohlryn.dev/guide/installation/).
 
 ```bash
 python3 -m venv .venv
@@ -39,6 +36,8 @@ source .venv/bin/activate
 python -m pip install ohlryn==0.1.0a1
 ohlryn doctor
 ```
+
+On Python 3.14 or newer, pip reports an incompatible Python version. With uv installed, create a fresh environment with `uv venv --python 3.13 --seed .venv` in place of the first command.
 
 When this alpha is the only compatible release on the index, `python -m pip install ohlryn` can install it without `--pre`. Use the version pin above to install exactly 0.1.0a1. Use `python -m pip install --pre ohlryn` to include pre-releases when letting pip choose a version.
 
@@ -80,7 +79,7 @@ To repeat the backtest, choose a new `--run-id` and pass the printed artifact pa
 
 ## Build your own project
 
-With Git configured and the virtual environment active, run `ohlryn init my-project` outside the checkout. It creates a separate Git repository with sample strategies, data and configuration bundled in the wheel.
+With Git configured and the virtual environment active, run `ohlryn init my-project` outside the checkout. It creates a separate Git repository with sample strategies, data and configuration bundled in the wheel. Run `uv sync` in the new project to install the same Ohlryn release in its own environment.
 
 - [Write a strategy](https://docs.ohlryn.dev/guide/writing-a-strategy/) · [Prepare data](https://docs.ohlryn.dev/guide/data/) · [Configure a backtest](https://docs.ohlryn.dev/guide/configuration/)
 - [Check supported markets and limits](https://docs.ohlryn.dev/#current-support) · [Trading calendars](https://docs.ohlryn.dev/trading-calendar/) ([source](https://github.com/ohlryn/ohlryn/blob/main/docs/trading-calendar.md))

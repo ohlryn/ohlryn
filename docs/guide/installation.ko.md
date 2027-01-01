@@ -7,7 +7,7 @@ guide_step: installation
 
 # 첫 백테스트 실행하기 {#설치와-첫-실행}
 
-Python 3.12 이상으로 PyPI에서 Ohlryn 0.1.0a1을 설치하세요. 이어지는 예제에서는 계좌나 API 키 없이 합성 데이터로 거래 5건을 확인합니다.
+Python 3.12 또는 3.13으로 PyPI에서 Ohlryn 0.1.0a1을 설치하세요. 이어지는 예제에서는 계좌나 API 키 없이 합성 데이터로 거래 5건을 확인합니다.
 
 ## 1. 설치 확인 {#소스에서-설치하기}
 
@@ -28,6 +28,8 @@ Python 3.12 이상으로 PyPI에서 Ohlryn 0.1.0a1을 설치하세요. 이어지
     python -m pip install ohlryn==0.1.0a1
     ohlryn doctor
     ```
+
+Python 3.14 이상에서는 pip가 지원하지 않는 Python 버전이라고 표시합니다. uv가 있다면 첫 명령 대신 `uv venv --python 3.13 --seed .venv`로 새 환경을 만드세요.
 
 색인에서 설치 가능한 판이 이 알파뿐이면 `python -m pip install ohlryn`만으로도 설치할 수 있습니다. 정확히 0.1.0a1을 설치하려면 위처럼 버전을 고정하세요. pip가 사전 릴리스도 후보에 넣어 버전을 고르게 하려면 `python -m pip install --pre ohlryn`을 사용하세요.
 
@@ -176,6 +178,8 @@ ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
 ```
 
 이 예제는 wheel에 포함된 파일을 사용합니다. 결과는 `artifact`에 표시된 폴더에 저장됩니다.
+
+새 프로젝트에서 `uv sync`를 실행하면 프로젝트 전용 환경에 같은 Ohlryn 릴리스를 설치합니다.
 
 ## 소스가 필요한 작업
 

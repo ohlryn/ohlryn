@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
+from ohlryn import __version__
 from ohlryn.project import DEFAULT_RUST_CRATE, ProjectSettingsError, find_project
 
 
@@ -112,7 +113,7 @@ def provider_crate_pyproject(
 [project]
 name = {_toml_string(project)}
 version = "0.1.0"
-requires-python = ">=3.12"
+requires-python = {_toml_string(metadata.metadata("ohlryn")["Requires-Python"])}
 dependencies = ["ohlryn"]
 
 # Without a Rust toolchain the package installs a provider that only says what
@@ -131,6 +132,19 @@ name = {_toml_string(provider)}
 cache-keys = [
 {cache_keys}
 ]
+"""
+
+
+def _python_project(destination: Path, *dependencies: str) -> str:
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", destination.name).strip("-._") or "strategies"
+    return f"""[project]
+name = {_toml_string(name)}
+version = "0.1.0"
+requires-python = {_toml_string(metadata.metadata("ohlryn")["Requires-Python"])}
+dependencies = {json.dumps(dependencies)}
+
+[tool.uv]
+package = false
 """
 
 
@@ -157,19 +171,8 @@ def _rust_provider_files(destination: Path) -> dict[str, str] | None:
         return None
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", destination.resolve().name).strip("-._") or "strategies"
     package = f"{name}-strategies"
-    pyproject = f"""[project]
-name = {_toml_string(name)}
-version = "0.1.0"
-requires-python = ">=3.12"
-# crates/strategies is the `rust` backtest provider: installing the project
-# (`uv sync`) compiles its Rust strategies, and `uv run` recompiles them after
-# an edit. `ohlryn[deploy]` puts what a deployed bot runs in this project's
-# uv.lock, whose versions `ohlryn build-candidate` seals.
-dependencies = ["ohlryn[deploy]", {_toml_string(package)}]
-
-[tool.uv]
-package = false
-
+    pyproject = _python_project(destination.resolve(), "ohlryn[deploy]", package)
+    pyproject += f"""
 [tool.uv.workspace]
 members = ["crates/strategies"]
 
@@ -377,7 +380,12 @@ def init_project(destination: Path) -> int:
     for name in ("strategies", "configs"):
         shutil.copytree(str(template.joinpath(name)), destination / name)
     provider = _rust_provider_files(destination)
-    if provider is not None:
+    if provider is None:
+        (destination / "pyproject.toml").write_text(
+            _python_project(destination.resolve(), f"ohlryn[deploy]=={__version__}"),
+            encoding="utf-8",
+        )
+    else:
         settings = settings.replace(
             'strategies = "strategies"\n',
             'strategies = "strategies"\n'
@@ -413,7 +421,8 @@ def init_project(destination: Path) -> int:
             "strategies",
             "configs",
             "env/demo.env.example",
-            *(["pyproject.toml", "Cargo.toml", "crates"] if provider is not None else []),
+            "pyproject.toml",
+            *(["Cargo.toml", "crates"] if provider is not None else []),
             *(["Cargo.lock"] if (destination / "Cargo.lock").is_file() else []),
         )
         for item in sorted((destination / "data").rglob("*.feather")):

@@ -137,7 +137,7 @@ git add pyproject.toml uv.lock
 | `uv.lock` does not match `pyproject.toml` | Stops. Run `uv lock` and test again. |
 | A locked version is outside the engine's supported range | Stops. Pin the project's Ohlryn to the CLI's commit and run `uv lock`. |
 | A package comes from Git or a local path | Stops if the candidate needs it. Use a published version. |
-| The server's or local Python is outside `requires-python` | Stops. Widen the range and run `uv lock`. |
+| The server's or local Python is outside `requires-python` | Stops. Use a Python version supported by both the project and Ohlryn, then run `uv lock`. |
 | No `uv.lock` | Chooses versions afresh on every build and says `package versions newly chosen` in stage 1. |
 
 The environment you backtest in installs
