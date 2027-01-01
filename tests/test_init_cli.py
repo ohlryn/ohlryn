@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import tomllib
-from importlib.metadata import metadata, version
+from importlib.metadata import metadata
 from pathlib import Path
 
 import pytest
@@ -163,18 +163,44 @@ def test_init_without_a_pinnable_ohlryn_leaves_out_the_rust_provider(
     monkeypatch.setattr(project_init, "installed_engine", lambda: None)
     monkeypatch.setattr(project_init, "installed_editable_checkout", lambda: None)
 
+    monkeypatch.setattr(project_init, "__version__", "0.1.0a1")
+
     assert main(["init", str(tmp_path / "sample")]) == 0
 
     project = tmp_path / "sample"
     pyproject = tomllib.loads((project / "pyproject.toml").read_text())
     assert pyproject["project"]["requires-python"] == metadata("ohlryn")["Requires-Python"]
-    assert pyproject["project"]["dependencies"] == [f"ohlryn[deploy]=={version('ohlryn')}"]
+    assert pyproject["project"]["dependencies"] == ["ohlryn[deploy]==0.1.0a1"]
     assert pyproject["tool"]["uv"] == {"package": False}
-    assert subprocess.check_output(
-        ["git", "-C", str(project), "ls-files", "pyproject.toml"], text=True
-    ).strip() == "pyproject.toml"
+    assert (
+        subprocess.check_output(
+            ["git", "-C", str(project), "ls-files", "pyproject.toml"], text=True
+        ).strip()
+        == "pyproject.toml"
+    )
     assert not (tmp_path / "sample" / "crates").exists()
     assert "No Rust provider setup" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("version", ["0.1.0.dev1", "0.1.0a1+local", "0.1.0.dev1+local"])
+def test_init_without_source_pin_skips_pyproject_for_unpublished_builds(
+    version: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from ohlryn import project_init
+
+    _commit_as_tester(monkeypatch)
+    monkeypatch.setattr(project_init, "installed_engine", lambda: None)
+    monkeypatch.setattr(project_init, "installed_editable_checkout", lambda: None)
+    monkeypatch.setattr(project_init, "__version__", version)
+    project = tmp_path / "sample"
+
+    assert main(["init", str(project)]) == 0
+
+    assert not (project / "pyproject.toml").exists()
+    assert (project / "configs/crossover-spot.json").is_file()
+    output = capsys.readouterr().out
+    assert f"No pyproject.toml: Ohlryn {version}" in output
+    assert "Run the demo with this Ohlryn environment" in output
 
 
 def test_the_starter_rust_port_is_the_shipped_example_port() -> None:

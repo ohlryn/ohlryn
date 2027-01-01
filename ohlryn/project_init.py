@@ -13,6 +13,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
+from packaging.version import Version
+
 from ohlryn import __version__
 from ohlryn.project import DEFAULT_RUST_CRATE, ProjectSettingsError, find_project
 
@@ -380,12 +382,8 @@ def init_project(destination: Path) -> int:
     for name in ("strategies", "configs"):
         shutil.copytree(str(template.joinpath(name)), destination / name)
     provider = _rust_provider_files(destination)
-    if provider is None:
-        (destination / "pyproject.toml").write_text(
-            _python_project(destination.resolve(), f"ohlryn[deploy]=={__version__}"),
-            encoding="utf-8",
-        )
-    else:
+    pyproject = destination / "pyproject.toml"
+    if provider is not None:
         settings = settings.replace(
             'strategies = "strategies"\n',
             'strategies = "strategies"\n'
@@ -399,6 +397,13 @@ def init_project(destination: Path) -> int:
         for relative, text in provider.items():
             (destination / relative).write_text(text, encoding="utf-8")
         _lock_crates(destination)
+    else:
+        version = Version(__version__)
+        if not version.is_devrelease and version.local is None:
+            pyproject.write_text(
+                _python_project(destination.resolve(), f"ohlryn[deploy]=={version}"),
+                encoding="utf-8",
+            )
     env = destination / "env"
     env.mkdir()
     env_example = template.joinpath("demo.env.example").read_bytes()
@@ -421,7 +426,7 @@ def init_project(destination: Path) -> int:
             "strategies",
             "configs",
             "env/demo.env.example",
-            "pyproject.toml",
+            *(["pyproject.toml"] if pyproject.is_file() else []),
             *(["Cargo.toml", "crates"] if provider is not None else []),
             *(["Cargo.lock"] if (destination / "Cargo.lock").is_file() else []),
         )
@@ -437,6 +442,12 @@ def init_project(destination: Path) -> int:
         print(
             "No Rust provider setup: this Ohlryn was not installed from Git or an editable "
             "checkout, so there is no commit to pin it to."
+        )
+    if not pyproject.is_file():
+        print(
+            f"No pyproject.toml: Ohlryn {__version__} is a development or local build. "
+            "Run the demo with this Ohlryn environment, or install a published release "
+            "and run ohlryn init in a new directory."
         )
     print("The synthetic credentials and market data are for local verification only.")
     return 0

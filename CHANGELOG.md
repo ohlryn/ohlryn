@@ -6,7 +6,7 @@ This file records user-facing changes to Ohlryn. It follows
 
 ## [Unreleased]
 
-## [0.1.0a1] - YYYY-MM-DD
+## [0.1.0a1] - 2027-01-01
 
 ### Added
 
