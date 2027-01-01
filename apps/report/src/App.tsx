@@ -644,8 +644,6 @@ function ChartWidthHandle({ label, span, columns, onSpan }: { label: string; spa
   />
 }
 
-const DEFAULT_INDICATOR_COLOR = '#8CC8FF'
-
 function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier, onNeedNewer, hasNewer, timezone, hiddenIndicators, comparison }: {
   payload: ChartPayload
   chartId: string
@@ -742,7 +740,7 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
         return time === null || typeof point.volume !== 'number' ? [] : [{
           time,
           value: point.volume,
-          color: 'rgba(140, 200, 255, .28)',
+          color: point.close >= point.open ? 'rgba(74, 222, 128, .28)' : 'rgba(251, 113, 133, .28)',
         }]
       }))
     }
@@ -765,7 +763,7 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
         lineVisible: kind !== 'scatter',
         pointMarkersVisible: kind === 'scatter',
         pointMarkersRadius: width,
-        color: config.color ?? DEFAULT_INDICATOR_COLOR,
+        color: config.color ?? '#ef4444',
         lineWidth: width,
         title: name,
         lastValueVisible: true,
@@ -822,14 +820,13 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
           : trade.pnl_pct
         const common = { id: `order-${tradeIndex}-${orderIndex}`, time, trade, tradeIndex, order }
         if (effect === 'ADD') {
-          pending.push({ ...common, position: side === 'long' ? 'belowBar' : 'aboveBar', shape: 'circle', color: side === 'long' ? '#7dd3fc' : '#fdba74', text: `+${priceLabel}${ratioLabel}` })
+          pending.push({ ...common, position: side === 'long' ? 'belowBar' : 'aboveBar', shape: 'circle', color: side === 'long' ? '#7dd3fc' : '#fca5a5', text: `+${priceLabel}${ratioLabel}` })
         } else if (effect === 'REDUCE') {
           const pnlLabel = realizedPct === null ? '' : ` ${realizedPct >= 0 ? '+' : ''}${realizedPct.toFixed(2)}%`
-          const color = realizedPct === null || realizedPct === 0 ? '#8CC8FF' : realizedPct > 0 ? '#86efac' : '#f87171'
-          pending.push({ ...common, position: side === 'long' ? 'aboveBar' : 'belowBar', shape: 'circle', color, text: `-${priceLabel}${ratioLabel}${pnlLabel}` })
+          pending.push({ ...common, position: side === 'long' ? 'aboveBar' : 'belowBar', shape: 'circle', color: side === 'long' ? '#86efac' : '#f87171', text: `-${priceLabel}${ratioLabel}${pnlLabel}` })
         } else if (effect === 'CLOSE') {
           const pnlLabel = tradePct === undefined ? '' : ` ${tradePct >= 0 ? '+' : ''}${tradePct.toFixed(2)}%`
-          pending.push({ ...common, position: side === 'long' ? 'aboveBar' : 'belowBar', shape: side === 'long' ? 'arrowDown' : 'arrowUp', color: trade.pnl === undefined || trade.pnl === 0 ? '#8CC8FF' : trade.pnl > 0 ? '#22c55e' : '#ef4444', text: `${label}${priceLabel}${ratioLabel}${pnlLabel}` })
+          pending.push({ ...common, position: side === 'long' ? 'aboveBar' : 'belowBar', shape: side === 'long' ? 'arrowDown' : 'arrowUp', color: (trade.pnl ?? 0) > 0 ? '#22c55e' : '#ef4444', text: `${label}${priceLabel}${ratioLabel}${pnlLabel}` })
         } else {
           pending.push({ ...common, position: side === 'long' ? 'belowBar' : 'aboveBar', shape: side === 'long' ? 'arrowUp' : 'arrowDown', color: side === 'long' ? '#3b82f6' : '#f97316', text: `${label}${priceLabel}${ratioLabel}` })
         }
@@ -1197,7 +1194,7 @@ function CandlePanel({ pair, strategy, syncGroup, timezone, hiddenIndicators, on
           <div className="chart-stats">{payload.trade_summary.trade_count.toLocaleString()} {payload.trade_summary.trade_count === 1 ? 'trade' : 'trades'} · {valueText(payload.trade_summary.win_rate_pct, '%')} win · {valueText(payload.trade_summary.total_pnl)} PnL ({valueText(payload.trade_summary.total_pnl_pct, '%')})</div>
           {indicatorNames.length > 0 && <div className="indicator-toggles" aria-label={`${pair} indicators`}>{indicatorNames.map((name) => {
             const visible = !strategyHiddenIndicators.has(name)
-            const color = indicatorConfigs.get(name)?.color ?? DEFAULT_INDICATOR_COLOR
+            const color = indicatorConfigs.get(name)?.color ?? '#ef4444'
             return <button type="button" title={payload.indicator_unavailable?.[name]} disabled={Boolean(payload.indicator_unavailable?.[name])} aria-label={`Toggle indicator ${name}`} aria-pressed={visible} className={visible ? 'active' : ''} onClick={() => onToggleIndicator(strategy, name)} key={name}><span style={{ backgroundColor: color }} />{name}</button>
           })}</div>}
         </div>
@@ -1549,7 +1546,7 @@ export default function App() {
   const data = { manifest, summary, trades, tradeTotal, periods: periodResult.rows, yearlyPeriods }
   const tabs: Array<[Tab, string]> = [['overview', 'Overview'], ['strategy', 'Strategy Chart']]
   return <div className="app-shell">
-    <header><div className="brand"><img className="logo" src={reportLogo} alt="" /><span>Ohlryn Report</span></div><div className="run-identity"><div><span>Run</span><strong>{manifest.run_id}</strong></div><div><span>Engine</span><strong>{manifest.engine}</strong></div><div><span>Period</span><strong>{compactTimestamp(manifest.start_date, timezone)} — {compactTimestamp(manifest.end_date, timezone)}</strong></div></div></header>
+    <header><div className="brand"><img className="logo" src={reportLogo} alt="ohlryn" /></div><div className="run-identity"><div><span>Run</span><strong>{manifest.run_id}</strong></div><div><span>Engine</span><strong>{manifest.engine}</strong></div><div><span>Period</span><strong>{compactTimestamp(manifest.start_date, timezone)} — {compactTimestamp(manifest.end_date, timezone)}</strong></div></div></header>
     <nav className="tabs" role="tablist">{tabs.map(([value, label]) => <button type="button" role="tab" aria-selected={tab === value} className={tab === value ? 'active' : ''} onClick={() => setTab(value)} key={value}>{label}</button>)}<a className="export" href={apiUrl('export', filterParams(pairs, strategies))} download>Export report JSON</a></nav>
     <div className="filter-bar"><FilterGroup label="Pairs" options={manifest.pairs ?? []} selected={pairs} onChange={(next) => { setUpdating(true); setError(null); setTradePage(0); setPairs(next) }} /><FilterGroup label="Strategies" options={manifest.strategies ?? []} selected={strategies} onChange={(next) => { setUpdating(true); setError(null); setTradePage(0); setStrategies(next) }} /><label className="timezone-control">Timezone<select aria-label="Display timezone" value={timezone} onChange={(event) => setTimezone(event.target.value as DisplayTimezone)}><option value="UTC">UTC</option><option value="Asia/Seoul">KST</option></select></label></div>
     {tab === 'overview' && <>
