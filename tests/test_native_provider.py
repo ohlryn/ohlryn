@@ -496,6 +496,12 @@ def test_the_running_ohlryn_is_its_capsule_then_its_git_commit_then_its_checkout
     assert provider_build.running_ohlryn_build() == provider_build.checkout_build(checkout)
     monkeypatch.setattr(project_init, "installed_editable_checkout", lambda: None)
     assert provider_build.running_ohlryn_build() is None
+    monkeypatch.setattr(project_init, "__file__", str(tmp_path / "project_init.py"))
+    marker = tmp_path / project_init.SOURCE_COMMIT_FILE
+    marker.write_text("0.1.0a2\n")
+    assert provider_build.running_ohlryn_build() is None
+    marker.write_text("e" * 40 + "\n")
+    assert provider_build.running_ohlryn_build() == "git:" + "e" * 40
 
 
 def test_the_provider_extra_carries_the_maturin_the_build_generates_for():
@@ -596,6 +602,28 @@ def test_the_shipped_example_pins_one_ohlryn_in_both_languages():
 
     example = ROOT / "examples" / "rust-provider"
     assert provider_pin_problems(example, example / "strategies") == []
+
+
+@pytest.mark.parametrize("rust, expected", [("f" * 40, 0), ("b" * 40, 1)])
+def test_doctor_compares_a_packaged_commit_with_the_rust_pin(
+    tmp_path, monkeypatch, capsys, rust, expected
+):
+    from ohlryn import project_init
+    from ohlryn.cli import main
+
+    commit = RUNNING.removeprefix("git:")
+    project = _pinned_project(tmp_path, GIT % commit, "ohlryn-provider = " + GIT % rust)
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(pyproject.read_text().replace(f"ohlryn = {GIT % commit}\n", ""))
+    monkeypatch.setattr(project_init, "installed_wheel_commit", lambda: commit)
+    monkeypatch.chdir(project)
+
+    assert main(["doctor"]) == expected
+    output = capsys.readouterr().out
+    assert f"source commit: {commit}" in output
+    if expected:
+        assert f"pins Ohlryn commit {rust[:12]}" in output
+        assert f"installed wheel pins commit {commit[:12]}" in output
 
 
 def test_the_provider_crate_is_found_from_the_project_or_inside_the_crate(tmp_path):

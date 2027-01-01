@@ -140,13 +140,18 @@ git_describe_command = "git describe --dirty --tags --long --match 'v[0-9]*'"
 [tool.uv]
 cache-keys = [{ file = "pyproject.toml" }, { git = { commit = true, tags = true } }]
 
+[tool.hatch.build]
+exclude = ["/ohlryn/_source_commit.txt"]
+
+[tool.hatch.build.hooks.custom]
+
 [tool.hatch.build.targets.wheel]
 # The repository ignores generated strategy_configs directories; these two
 # authored demo documents must still ship with the init template.
 artifacts = ["/ohlryn/templates/deploy_starter/configs/*.json"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/ohlryn", "/README.md", "/CHANGELOG.md", "/pyproject.toml", "/LICENSE", "/CLA.md", "/NOTICE", "/LICENSES"]
+include = ["/ohlryn", "/hatch_build.py", "/README.md", "/CHANGELOG.md", "/pyproject.toml", "/LICENSE", "/CLA.md", "/NOTICE", "/LICENSES"]
 artifacts = ["/ohlryn/templates/deploy_starter/configs/*.json"]
 
 [tool.ruff]

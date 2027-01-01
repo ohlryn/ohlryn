@@ -433,6 +433,7 @@ def _inspect_graph(
         "dependency_environment": str(venv),
         "dependency_site": str(_dependency_site(venv)),
         "engine_site": str(wheel / "site"),
+        "engine_git_ref": capsule["engine"]["git_ref"],
         "target": capsule["dependencies"]["target"],
         "packages": capsule["dependencies"]["packages"],
         "strategy_site": str(strategy / "site") if strategy else None,
