@@ -981,9 +981,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     width = max(map(len, command_help))
     parser.epilog = "\n\n".join(
-        heading + "\n" + "\n".join(
-            f"  {name:<{width}}  {command_help[name]}" for name in names
-        )
+        heading + "\n" + "\n".join(f"  {name:<{width}}  {command_help[name]}" for name in names)
         for heading, names in command_groups
     )
     parser.epilog += "\n\nRun ohlryn COMMAND --help for command options."
