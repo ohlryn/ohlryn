@@ -117,8 +117,8 @@ the demo connector is removed:
 }
 ```
 
-Install the live extra with `python -m pip install 'ohlryn[live]==0.1.0a1'`. Provide testnet credentials
-through the named environment variables. Choose a dedicated testnet runtime
+The [first-run installation](installation.md) already includes the `live` extra.
+Provide testnet credentials through the named environment variables. Choose a dedicated testnet runtime
 folder, review account margin and sizing, and keep `runtime.orders` disabled.
 
 ```bash

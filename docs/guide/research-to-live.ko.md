@@ -115,8 +115,8 @@ python examples/research-to-live/research.py --config /path/to/research-bot.json
 }
 ```
 
-`python -m pip install 'ohlryn[live]==0.1.0a1'`로 라이브 추가 패키지를 설치합니다. 적어 둔 환경 변수로
-testnet 인증 정보를 제공하세요. testnet 전용 runtime 폴더를 지정하고 계좌
+[첫 실행 안내](installation.md)의 설치에 `live` 추가 패키지가 포함되어 있습니다.
+적어 둔 환경 변수로 testnet 인증 정보를 제공하세요. testnet 전용 runtime 폴더를 지정하고 계좌
 마진과 주문 크기를 검토합니다. `runtime.orders`는 꺼 둡니다.
 
 ```bash

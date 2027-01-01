@@ -65,17 +65,18 @@ cargo test
    준비합니다. 이번 변경 사항을 해당 버전 제목으로 옮기고 릴리스 날짜를 적습니다.
    Python 테스트 전체와 `cargo test`를 실행합니다.
 2. 릴리스 변경이 `main`에 들어가면 검토한 릴리스 커밋에 주석이 있는 태그를 달고
-   배포 파일을 빌드합니다. 아래는 두 번째 알파의 예시입니다.
+   배포 파일을 빌드합니다. 아래는 세 번째 알파의 예시입니다. `version`에 출시할 버전을 적습니다.
 
    ```bash
-   git tag -a v0.1.0a2 -m "Ohlryn 0.1.0a2"
+   version=0.1.0a3
+   git tag -a "v${version}" -m "Ohlryn ${version}"
    uv build
    ```
 
    배포 파일을 검토하고 출시 승인을 받은 뒤 태그를 올립니다.
 
    ```bash
-   git push origin refs/tags/v0.1.0a2
+   git push origin "refs/tags/v${version}"
    ```
 
 3. 태그를 push하면 `release.yml`이 sdist와 wheel의 버전을 태그와 대조하고, wheel의
@@ -87,7 +88,7 @@ cargo test
 
 ## 라이브 봇 버전 올리기
 
-라이브 봇의 엔진은 `ohlryn[deploy]==0.1.0a2`처럼 정확한 PyPI 버전으로 고정합니다. 봇
+라이브 봇의 엔진은 `ohlryn[deploy]==<version>` 형식으로 배포할 PyPI 버전에 정확히 고정합니다. 봇
 저장소마다 PR을 열어 고정 버전과 잠금 파일을 갱신합니다.
 
 봇 프로젝트에서 `uv run --locked ohlryn build-candidate --bot NAME`을 실행합니다.

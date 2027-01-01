@@ -107,15 +107,16 @@ fn crossover(params: &serde_json::Value) -> Box<dyn IStrategy> {
 ## PyPI 릴리스 사용
 
 `0.1.0a2`부터 `ohlryn doctor`가 설치한 릴리스의 전체 소스 커밋을 표시합니다.
-Rust를 설치하고 Python 예제 프로젝트를 만든 뒤 Rust provider 뼈대를 추가합니다.
+Rust와 [PyPI에서 올린](guide/installation.md)을 설치하세요. 설치한 CLI로
+Python 예제 프로젝트를 만든 뒤 Rust provider 뼈대를 추가합니다.
 
 ```bash
-uvx --from 'ohlryn==0.1.0a2' ohlryn init demo
+ohlryn init demo
 cd demo
-uvx --from 'ohlryn==0.1.0a2' ohlryn provider init
+ohlryn provider init
 ```
 
-프로젝트 의존성의 `ohlryn[deploy]==0.1.0a2`를 유지하고 `demo-strategies`를 추가합니다.
+프로젝트 의존성에 생성된 `ohlryn[deploy]`의 정확한 버전을 유지하고 `demo-strategies`를 추가합니다.
 `[tool.uv.workspace]`에 `crates/strategies`를 멤버로 적고, `[tool.uv.sources]`에
 `demo-strategies = { workspace = true }`를 넣습니다. `ohlryn.toml`의 `[paths]` 아래
 `rust = "crates/strategies"`를 넣고 프로젝트 루트에 다음 `Cargo.toml`을 추가합니다.
@@ -126,8 +127,8 @@ members = ["crates/strategies"]
 resolver = "3"
 ```
 
-생성된 설정은 `ohlryn-provider`를 소스 커밋에, Python 빌드 의존성을
-`ohlryn[provider]==0.1.0a2`에 고정합니다. 기존 프로젝트를 올릴 때는 두 Python
+생성된 설정은 `ohlryn-provider`를 소스 커밋에, Python 빌드 의존성
+`ohlryn[provider]`를 같은 릴리스 버전에 고정합니다. 기존 프로젝트를 올릴 때는 두 Python
 의존성에 새 릴리스 버전을 쓰고, `[tool.uv.sources]`에서 `ohlryn`의 Git이나
 로컬 경로 지정을 지웁니다. 새 릴리스의 `ohlryn doctor`가 보여 주는 전체 커밋을
 `ohlryn-provider`와 직접 의존하는 `ohlryn-engine`의 `rev`에 적습니다.

@@ -6,6 +6,8 @@ This file records user-facing changes to Ohlryn. It follows
 
 ## [Unreleased]
 
+## [0.1.0a3] - 2027-01-01
+
 ### Added
 
 - `ohlryn init` creates an editable Python strategy, a config for public market
@@ -155,6 +157,7 @@ This file records user-facing changes to Ohlryn. It follows
 - Two first candidate builds started at once against a new store no longer fail
   with `refuse unmanaged runtime root`; one waits for the other.
 
-[Unreleased]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a2...HEAD
+[Unreleased]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a3...HEAD
+[0.1.0a3]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a2...v0.1.0a3
 [0.1.0a2]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a1...v0.1.0a2
 [0.1.0a1]: https://github.com/ohlryn/ohlryn/releases/tag/v0.1.0a1
