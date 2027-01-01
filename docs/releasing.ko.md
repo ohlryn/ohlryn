@@ -24,6 +24,10 @@ Python 배포 버전의 정본은 Git 릴리스 태그입니다. 예를 들어 `
 빌드한 배포 버전은 `0.1.0a1`입니다. 태그 없는 빌드에는 개발 버전을 붙입니다.
 `ohlryn.__version__`과 `ohlryn --version`은 설치된 배포 메타데이터를 읽습니다.
 
+`0.1.0a2`부터 깨끗한 체크아웃에서 빌드한 배포 파일은 전체 소스 커밋을 기록합니다.
+sdist에서 다시 만든 wheel에도 같은 커밋이 들어갑니다. 커밋하지 않은 변경이 있는
+체크아웃에서 빌드하면 커밋 기록을 생략합니다.
+
 Rust crate인 `ohlryn-engine`의 버전은 공개 Rust API에 대해 SemVer를 따르며
 `crates/ohlryn-engine/Cargo.toml`에 선언합니다. Provider 호환성은
 [Rust provider와 Ohlryn 변경](#rust-provider와-ohlryn-변경)을 참고하세요.
@@ -61,17 +65,17 @@ cargo test
    준비합니다. 이번 변경 사항을 해당 버전 제목으로 옮기고 릴리스 날짜를 적습니다.
    Python 테스트 전체와 `cargo test`를 실행합니다.
 2. 릴리스 변경이 `main`에 들어가면 검토한 릴리스 커밋에 주석이 있는 태그를 답니다.
-   배포 파일을 빌드하고 확인한 뒤 태그를 push합니다. 첫 알파는 그 커밋에서 아래
+   배포 파일을 빌드하고 확인한 뒤 태그를 push합니다. 두 번째 알파는 그 커밋에서 아래
    명령을 실행합니다.
 
    ```bash
-   git tag -a v0.1.0a1 -m "Ohlryn 0.1.0a1"
+   git tag -a v0.1.0a2 -m "Ohlryn 0.1.0a2"
    uv build
-   git push origin refs/tags/v0.1.0a1
+   git push origin refs/tags/v0.1.0a2
    ```
 
-3. 태그를 push하면 `release.yml`이 sdist와 wheel의 버전을 태그와 대조한 뒤 두
-   파일을 검사합니다. 별도 작업에서 소스 코드를 복제하지 않고 검사한 wheel을 새
+3. 태그를 push하면 `release.yml`이 sdist와 wheel의 버전을 태그와 대조하고, wheel의
+   소스 커밋과 두 배포 파일을 검사합니다. 별도 작업에서 소스 코드를 복제하지 않고 검사한 wheel을 새
    환경에 설치합니다. `ohlryn doctor`와 `ohlryn init`을 실행하고 합성 데이터로
    백테스트한 뒤 저장된 결과에서 요약 보고서를 생성합니다.
 4. 검증이 통과하면 실행 로그와 버전을 확인하고 `pypi` 배포를 승인합니다.
@@ -80,8 +84,12 @@ cargo test
 
 ## 라이브 봇 버전 올리기
 
-라이브 봇의 엔진은 `ohlryn==0.1.0a1`처럼 정확한 PyPI 버전으로 고정합니다. 봇
+라이브 봇의 엔진은 `ohlryn[deploy]==0.1.0a2`처럼 정확한 PyPI 버전으로 고정합니다. 봇
 저장소마다 PR을 열어 고정 버전과 잠금 파일을 갱신합니다.
+
+봇 프로젝트에서 `uv run --locked ohlryn build-candidate --bot NAME`을 실행합니다.
+빌더는 내려받은 wheel의 SHA-256을 `uv.lock`과 대조하고, 설치된 패키지 파일을 잠긴
+wheel과 비교합니다. 배포 후보에는 그 wheel과 소스 커밋이 들어갑니다.
 
 Run manifest는 Python 배포 버전을 `engine_version`으로 기록합니다. 라이브
 주문 게이트는 전략을 검증한 실행과 현재 봇의 엔진 버전이 같아야 통과합니다. 봇
@@ -89,7 +97,7 @@ Run manifest는 Python 배포 버전을 `engine_version`으로 기록합니다. 
 
 ## Rust provider 빌드
 
-wheel에는 Python 엔진과 보고서 뷰어가 들어 있습니다. Rust provider 개발과 운영
-콘솔에는 소스 checkout을 사용합니다. provider crate와 Python checkout은 같은
-커밋으로 고정하고, provider를 빌드할 때 해당 checkout을 editable로 설치합니다.
-설치 절차는 [Rust provider](rust-providers.md)를 참고하세요.
+wheel에는 Python 엔진과 보고서 뷰어가 들어 있습니다. Rust provider crate는 PyPI
+wheel의 소스 커밋이나 Git 설치에서 지정한 커밋으로 고정합니다. editable 설치는
+로컬 crate 체크아웃과 함께 씁니다. 설치 절차는 [Rust provider](rust-providers.md)를
+참고하세요.

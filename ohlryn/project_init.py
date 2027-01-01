@@ -18,6 +18,16 @@ from packaging.version import Version
 from ohlryn import __version__
 from ohlryn.project import DEFAULT_RUST_CRATE, ProjectSettingsError, find_project
 
+SOURCE_COMMIT_FILE = "_source_commit.txt"
+
+
+def packaged_source_commit() -> str | None:
+    try:
+        commit = Path(__file__).with_name(SOURCE_COMMIT_FILE).read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    return commit if re.fullmatch(r"[0-9a-f]{40}", commit) else None
+
 
 def installed_engine() -> str | None:
     """Return the exact Git source recorded by a VCS installation, if any."""
@@ -60,6 +70,12 @@ def installed_editable_checkout() -> Path | None:
         return None
 
 
+def installed_wheel_commit() -> str | None:
+    if installed_engine() is None and installed_editable_checkout() is None:
+        return packaged_source_commit()
+    return None
+
+
 def _valid_engine(engine: str) -> bool:
     if not engine.startswith("git+") or "@" not in engine:
         return False
@@ -87,7 +103,12 @@ GENERATED_HEADER = "# Written by Ohlryn"
 
 
 def provider_crate_pyproject(
-    project: str, provider: str, *, root: str = "../..", crates: str = "crates"
+    project: str,
+    provider: str,
+    *,
+    root: str = "../..",
+    crates: str = "crates",
+    wheel_version: str | None = None,
 ) -> str:
     """The provider package a strategy crate folder holds, written once by Ohlryn.
 
@@ -109,6 +130,9 @@ def provider_crate_pyproject(
         f"{root}/{crates}/**/src/**",
     ]
     cache_keys = "\n".join(f"  {{ file = {_toml_string(key)} }}," for key in keys)
+    provider_requirement = (
+        "ohlryn[provider]" if wheel_version is None else (f"ohlryn[provider]=={wheel_version}")
+    )
     return f"""{GENERATED_HEADER} (`ohlryn init` or `ohlryn provider init`): this folder's Rust
 # strategies, built into the `rust` backtest provider. Write strategies in src/;
 # leave this file as is.
@@ -121,7 +145,7 @@ dependencies = ["ohlryn"]
 # Without a Rust toolchain the package installs a provider that only says what
 # is missing.
 [build-system]
-requires = ["ohlryn[provider]"]
+requires = [{_toml_string(provider_requirement)}]
 build-backend = "ohlryn.provider_backend"
 
 [tool.ohlryn.provider]
@@ -253,6 +277,9 @@ def _provider_dependency(root: Path, document: dict, crate_dir: Path) -> str | N
     checkout = installed_editable_checkout()
     if checkout is not None:
         return f"{{ path = {_toml_string(str(checkout / 'crates' / 'ohlryn-provider'))} }}"
+    commit = packaged_source_commit()
+    if commit is not None:
+        return f'{{ git = "https://github.com/ohlryn/ohlryn.git", rev = "{commit}" }}'
     return None
 
 
@@ -304,8 +331,8 @@ def init_provider(project: Path, crate: str | None = None, name: str | None = No
         dependency = _provider_dependency(root, document, crate_dir)
         if dependency is None:
             print(
-                "provider init: no Ohlryn pin to give ohlryn-provider; add "
-                "[tool.uv.sources] ohlryn to pyproject.toml first",
+                "provider init: no Ohlryn pin to give ohlryn-provider; use a wheel with "
+                "a source commit or add [tool.uv.sources] ohlryn to pyproject.toml",
                 file=sys.stderr,
             )
             return 1
@@ -326,8 +353,14 @@ def init_provider(project: Path, crate: str | None = None, name: str | None = No
             written.append(crate_dir / "src" / "lib.rs")
     relative_root = Path(os.path.relpath(root, crate_dir)).as_posix()
     crates = Path(os.path.relpath(crate_dir.parent, root)).as_posix()
+    uv = document.get("tool", {}).get("uv", {})
+    wheel_version = (
+        __version__ if "ohlryn" not in uv.get("sources", {}) and installed_wheel_commit() else None
+    )
     settings.write_text(
-        provider_crate_pyproject(package, name, root=relative_root, crates=crates),
+        provider_crate_pyproject(
+            package, name, root=relative_root, crates=crates, wheel_version=wheel_version
+        ),
         encoding="utf-8",
     )
     written.append(settings)
@@ -337,7 +370,6 @@ def init_provider(project: Path, crate: str | None = None, name: str | None = No
     member = crate_dir.relative_to(root).as_posix()
     if settings_project is not None and settings_project.rust != crate_dir:
         print(f'ohlryn.toml [paths] still needs rust = "{member}"')
-    uv = document.get("tool", {}).get("uv", {})
     needed = []
     if member not in uv.get("workspace", {}).get("members", ()):
         needed.append(f'[tool.uv.workspace]\nmembers = ["{member}"]')
@@ -345,7 +377,7 @@ def init_provider(project: Path, crate: str | None = None, name: str | None = No
         needed.append(f'[project] dependencies: add "{package}"')
     if package not in uv.get("sources", {}):
         needed.append(f"[tool.uv.sources]\n{package} = {{ workspace = true }}")
-    if "ohlryn" not in uv.get("sources", {}):
+    if "ohlryn" not in uv.get("sources", {}) and wheel_version is None:
         needed.append(
             '[tool.uv.sources]\nohlryn = { git = "<Ohlryn repository>", rev = "<commit>" }'
         )

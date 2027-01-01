@@ -108,6 +108,48 @@ fn crossover(params: &serde_json::Value) -> Box<dyn IStrategy> {
 - `ohlryn init` also pins `ohlryn-provider` in `Cargo.toml` to the CLI commit or editable checkout path. Run `ohlryn doctor` to compare both pins and the CLI.
 - `name` in `[tool.ohlryn.provider]` determines `<name>.rust`. Implement `IStrategy` using `ohlryn_engine` re-exported by `ohlryn-provider`.
 
+## Use a PyPI release
+
+Starting with `0.1.0a2`, `ohlryn doctor` prints the full source commit of the
+installed release. Install Rust, then create the Python demo and add the Rust
+provider scaffold.
+
+```bash
+uvx --from 'ohlryn==0.1.0a2' ohlryn init demo
+cd demo
+uvx --from 'ohlryn==0.1.0a2' ohlryn provider init
+```
+
+Keep `ohlryn[deploy]==0.1.0a2` in the project's dependencies and add
+`demo-strategies`. List `crates/strategies` under `[tool.uv.workspace]` and
+set `demo-strategies = { workspace = true }` under `[tool.uv.sources]`.
+In `ohlryn.toml`, set `rust = "crates/strategies"` under `[paths]`. Add
+this `Cargo.toml` at the project root.
+
+```toml
+[workspace]
+members = ["crates/strategies"]
+resolver = "3"
+```
+
+The scaffold pins `ohlryn-provider` to the source commit and its Python
+build requirement to `ohlryn[provider]==0.1.0a2`. When updating an existing
+project, use the new release version in both Python requirements, remove any
+Git or path override for `ohlryn` in `[tool.uv.sources]`, and set `rev` for
+`ohlryn-provider` and any direct `ohlryn-engine` dependency to the full
+commit printed by the new release's `ohlryn doctor`.
+
+```bash
+cargo generate-lockfile
+uv sync
+uv run --locked ohlryn doctor
+```
+
+Commit the project settings, strategy sources, `uv.lock` and `Cargo.lock`.
+`uv run --locked ohlryn build-candidate --bot demo --engine rust` uses the
+locked Python wheel and the installed Rust provider for its verification
+backtest. Doctor and the loader report both builds when the commits differ.
+
 ## Build and run
 
 ```bash
@@ -247,7 +289,7 @@ working on Ohlryn itself from an editable checkout, an engine edit is a new
 build too: the provider refuses until `uv sync --reinstall-package` rebuilds it.
 
 `ohlryn build-candidate --engine rust` copies the installed provider beside the
-candidate's own Ohlryn (`--engine-source`), so that must be the Ohlryn the
+candidate's own Ohlryn (from `uv.lock` or a Git `--engine-source`), so that must be the Ohlryn the
 provider was compiled against -- the same Git commit; otherwise the provider
 refuses to load there and the build stops.
 

@@ -1579,7 +1579,12 @@ def _import_module(name: str) -> ModuleType:
 
 
 def run_doctor(args: argparse.Namespace) -> int:
+    from ohlryn.project_init import installed_wheel_commit
+
+    wheel_commit = installed_wheel_commit()
     print(f"Ohlryn {__version__}")
+    if wheel_commit:
+        print(f"source commit: {wheel_commit}")
     print(f"Python {sys.version.split()[0]}")
 
     missing: list[str] = []
@@ -1602,7 +1607,11 @@ def run_doctor(args: argparse.Namespace) -> int:
         return 1
 
     _report_runtime_dependencies(Path.cwd())
-    _report_provider_pins(Path.cwd())
+    if not _report_provider_pins(Path.cwd(), wheel_commit=wheel_commit) or (
+        wheel_commit and not _check_installed_rust_provider()
+    ):
+        print("status: error")
+        return 1
     print("status: ok")
     return 0
 
@@ -1649,13 +1658,8 @@ def _report_runtime_dependencies(start: Path) -> None:
             )
 
 
-def _report_provider_pins(start: Path) -> None:
-    """Warn when a provider project's settings disagree: where its crate is, or
-    which Ohlryn its Python and Rust halves pin.
-
-    The run itself is protected: a provider compiled against another Ohlryn is
-    refused at load. This only names the cause before a build.
-    """
+def _report_provider_pins(start: Path, *, wheel_commit: str | None = None) -> bool:
+    """Report the project's provider pins and refuse a mismatch with an installed wheel."""
 
     import tomllib
 
@@ -1665,6 +1669,7 @@ def _report_provider_pins(start: Path) -> None:
         find_provider_workspace,
         provider_layout_problems,
         provider_pin_problems,
+        running_ohlryn_build,
         running_pin_problem,
     )
 
@@ -1672,16 +1677,20 @@ def _report_provider_pins(start: Path) -> None:
         found = find_provider_workspace(start)
     except ProjectSettingsError as exc:
         print(f"  warning: {exc}")
-        return
+        return True
     if found is None:
-        return
+        return True
     root, members = found
+    if running_ohlryn_build() is None:
+        print("  error: cannot verify Rust provider compatibility without an Ohlryn source commit")
+        return False
     try:
         running = running_pin_problem(root)
     except (OSError, tomllib.TOMLDecodeError):
         running = None
     if running is not None:
         print(f"  warning: {running}")
+    compatible = running is None
     for member in members:
         print(f"provider crate: {member}")
         try:
@@ -1691,15 +1700,30 @@ def _report_provider_pins(start: Path) -> None:
         for problem in layout:
             print(f"  warning: {problem}")
         try:
-            problems = provider_pin_problems(root, member)
+            problems = provider_pin_problems(root, member, wheel_commit=wheel_commit)
         except (ProviderBuildError, OSError, tomllib.TOMLDecodeError) as exc:
             if not layout:
                 print(f"  warning: cannot read the provider pins: {exc}")
+            compatible = False
             continue
         for problem in problems:
-            print(f"  warning: {problem}")
+            print(f"  {'error' if wheel_commit else 'warning'}: {problem}")
+        compatible = compatible and not problems
         if not problems:
             print("  pins: the project and its Rust strategies use the same Ohlryn")
+    return wheel_commit is None or compatible
+
+
+def _check_installed_rust_provider() -> bool:
+    from ohlryn.backtest.backends import BackendError, load_backend
+
+    try:
+        load_backend("rust")
+    except BackendError as exc:
+        if exc.code != "unavailable":
+            print(f"  error: {exc}")
+            return False
+    return True
 
 
 def _check_config(path: Path, data_override: Path | None = None) -> bool:

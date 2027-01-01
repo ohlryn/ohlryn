@@ -6,6 +6,17 @@ This file records user-facing changes to Ohlryn. It follows
 
 ## [Unreleased]
 
+## [0.1.0a2] - 2027-01-01
+
+### Added
+
+- Clean Python distributions record their source commit, including wheels
+  rebuilt from the source distribution. Rust providers load when their source
+  commit matches, and `ohlryn doctor` reports a mismatch.
+- `build-candidate` can use the Ohlryn wheel pinned by version and SHA-256 in
+  `uv.lock`. It checks the installed engine against that wheel before sealing
+  the candidate.
+
 ## [0.1.0a1] - 2027-01-01
 
 ### Added
@@ -105,5 +116,6 @@ This file records user-facing changes to Ohlryn. It follows
 - Two first candidate builds started at once against a new store no longer fail
   with `refuse unmanaged runtime root`; one waits for the other.
 
-[Unreleased]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a1...HEAD
+[Unreleased]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a2...HEAD
+[0.1.0a2]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a1...v0.1.0a2
 [0.1.0a1]: https://github.com/ohlryn/ohlryn/releases/tag/v0.1.0a1
