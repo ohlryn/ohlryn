@@ -5,3 +5,12 @@ The Ohlryn report viewer and operator console use Lightweight Charts. The
 library is licensed under Apache-2.0 and incorporates parts of tslib under
 0BSD. See LICENSES/Apache-2.0.txt and LICENSES/0BSD.txt for the license texts.
 Upstream notice: https://github.com/tradingview/lightweight-charts/blob/v5.2.0/NOTICE
+
+The bundled report viewer includes these MIT-licensed libraries:
+
+- React 19.2.8, React DOM 19.2.8, and Scheduler 0.27.0.
+  Copyright (c) Meta Platforms, Inc. and affiliates.
+  See LICENSES/MIT-react.txt.
+- Fancy Canvas 2.1.0. See LICENSES/MIT-fancy-canvas.txt for the copyright
+  notice and license from the upstream 2.1.0 source.
+  https://github.com/tradingview/fancy-canvas/blob/2.1.0/LICENSE

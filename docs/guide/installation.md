@@ -7,31 +7,33 @@ guide_step: installation
 
 # Run your first backtest {#install-and-first-run}
 
-Use Git and Python 3.12 or later to reproduce five trades on synthetic data. No account or API key is needed.
+Install Ohlryn 0.1.0a1 from PyPI with Python 3.12 or 3.13. The walkthrough then reproduces five trades on synthetic data without an account or API key.
 
 ## 1. Check the installation {#installing-from-source}
 
 === "macOS / Linux"
 
     ```bash
-    git clone https://github.com/ohlryn/ohlryn.git
-    cd ohlryn
     python3 -m venv .venv
     source .venv/bin/activate
-    python -m pip install -e .
+    python -m pip install ohlryn==0.1.0a1
     ohlryn doctor
     ```
 
 === "Windows PowerShell"
 
     ```powershell
-    git clone https://github.com/ohlryn/ohlryn.git
-    cd ohlryn
     python -m venv .venv
     .\.venv\Scripts\Activate.ps1
-    python -m pip install -e .
+    python -m pip install ohlryn==0.1.0a1
     ohlryn doctor
     ```
+
+On Python 3.14 or newer, pip reports an incompatible Python version. With uv installed, create a fresh environment with `uv venv --python 3.13 --seed .venv` in place of the first command.
+
+For a standalone CLI with uv, run `uv tool install --python 3.13 ohlryn==0.1.0a1`. Select Python 3.13 explicitly because uv ignores the upper Python limit of packages it installs.
+
+When this alpha is the only compatible release on the index, `python -m pip install ohlryn` can install it without `--pre`. Use the version pin above to install exactly 0.1.0a1. Use `python -m pip install --pre ohlryn` to include pre-releases when letting pip choose a version.
 
 **Installation check** · `status: ok`
 
@@ -39,9 +41,11 @@ Use Git and Python 3.12 or later to reproduce five trades on synthetic data. No 
 
 ## 2. Run the example {#running-the-committed-example}
 
-Run this from the repository directory.
+The walkthrough needs the files under `examples/` in the repository. Clone it with Git and keep the virtual environment active. Use the CLI you installed from PyPI.
 
 ```bash
+git clone https://github.com/ohlryn/ohlryn.git
+cd ohlryn
 ohlryn backtest --config examples/guide-walkthrough/config.jsonc --data examples/guide-walkthrough/data --run-id walkthrough --output runs
 ```
 
@@ -176,7 +180,10 @@ cd my-project
 ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
 ```
 
-This example saves its own results at the printed `artifact` path. It uses
-different inputs from `runs/walkthrough`. Once a release is available on PyPI,
-you can also install the CLI for this project with `python -m pip install ohlryn`.
-If only pre-releases are available, use `python -m pip install --pre ohlryn`.
+This example uses files bundled in the wheel and saves results at the printed `artifact` path.
+
+Run `uv sync` in the new project to install the same Ohlryn release in its own environment.
+
+## Tasks that need source
+
+Use the checkout above to contribute or run the other repository examples. To install the Python package from source, run `python -m pip install -e .` in the checkout. Rust backtests need a Rust toolchain and a provider built from matching Ohlryn source. See [Rust providers](../rust-providers.md).

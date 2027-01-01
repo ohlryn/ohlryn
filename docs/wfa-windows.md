@@ -11,7 +11,7 @@ them on the stretch that follows, then slides forward and repeats. Which
 stretches those are is this contract. It names windows; it does not search,
 score or select.
 
-Pass a `WalkForwardWindowSpec` to `generate_windows`. Runtime code enforces the same rules as the [published JSON Schema](https://ohlryn.github.io/ohlryn/schemas/shared/v1/walk-forward-windows.schema.json).
+Pass a `WalkForwardWindowSpec` to `generate_windows`. Runtime code enforces the same rules as the [published JSON Schema](https://github.com/ohlryn/ohlryn/blob/main/ohlryn/schemas/shared/v1/walk-forward-windows.schema.json).
 
 ```jsonc
 {

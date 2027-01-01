@@ -132,7 +132,7 @@ git add pyproject.toml uv.lock
 | `uv.lock`이 `pyproject.toml`과 맞지 않음 | 멈춘다. `uv lock`을 실행하고 다시 시험한다. |
 | 적힌 버전이 후보 엔진의 요구 범위를 벗어남 | 멈춘다. 프로젝트의 Ohlryn을 CLI와 같은 커밋으로 맞추고 `uv lock`을 실행한다. |
 | 패키지를 Git이나 로컬 경로에서 가져옴 | 후보에 필요한 패키지면 멈춘다. 공개된 버전으로 바꾼다. |
-| 서버나 로컬 Python이 `requires-python` 밖 | 멈춘다. 범위를 넓히고 `uv lock`을 실행한다. |
+| 서버나 로컬 Python이 `requires-python` 밖 | 멈춘다. 프로젝트와 Ohlryn이 모두 지원하는 Python으로 `uv lock`을 실행한다. |
 | `uv.lock`이 없음 | 만들 때마다 버전을 새로 고르고, 1단계 출력에 `package versions newly chosen`으로 표시한다. |
 
 백테스트하는 환경은 `pyproject.toml`로 설치하므로
@@ -140,6 +140,9 @@ git add pyproject.toml uv.lock
 실행 환경을 해석하지 않는다. 설치된 CLI를 업데이트해도 기존 후보는 바뀌지 않는다.
 
 ## Rust 전략
+
+Git이나 editable 체크아웃에서 설치한 Ohlryn은 `ohlryn init`으로 아래 Rust 구조를
+만듭니다. PyPI wheel은 Python 예제를 만들고 Rust 설정은 생략합니다.
 
 `[paths] rust`가 가리키는 폴더 `crates/strategies`가 프로젝트의 `rust` 백테스트
 엔진이다. 생성된 `pyproject.toml`이 `src/`의 Rust 포트를 provider 패키지로 빌드하고,

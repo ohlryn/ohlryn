@@ -10,12 +10,12 @@ license-files = ["LICENSE", "CLA.md", "NOTICE", "LICENSES/*.txt"]
 keywords = ["trading", "backtesting", "quantitative finance"]
 description = "A trading framework for strategy research and live trading"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.14"
 authors = [
   { name = "zeroam" },
 ]
 classifiers = [
-  "Development Status :: 2 - Pre-Alpha",
+  "Development Status :: 3 - Alpha",
   "Intended Audience :: Financial and Insurance Industry",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
@@ -123,7 +123,7 @@ docs = [
 [project.urls]
 Homepage = "https://github.com/ohlryn/ohlryn"
 Repository = "https://github.com/ohlryn/ohlryn"
-Documentation = "https://github.com/ohlryn/ohlryn/tree/main/docs"
+Documentation = "https://docs.ohlryn.dev/"
 Issues = "https://github.com/ohlryn/ohlryn/issues"
 Changelog = "https://github.com/ohlryn/ohlryn/blob/main/CHANGELOG.md"
 

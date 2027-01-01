@@ -13,6 +13,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
+from packaging.version import Version
+
+from ohlryn import __version__
 from ohlryn.project import DEFAULT_RUST_CRATE, ProjectSettingsError, find_project
 
 
@@ -112,7 +115,7 @@ def provider_crate_pyproject(
 [project]
 name = {_toml_string(project)}
 version = "0.1.0"
-requires-python = ">=3.12"
+requires-python = {_toml_string(metadata.metadata("ohlryn")["Requires-Python"])}
 dependencies = ["ohlryn"]
 
 # Without a Rust toolchain the package installs a provider that only says what
@@ -131,6 +134,19 @@ name = {_toml_string(provider)}
 cache-keys = [
 {cache_keys}
 ]
+"""
+
+
+def _python_project(destination: Path, *dependencies: str) -> str:
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", destination.name).strip("-._") or "strategies"
+    return f"""[project]
+name = {_toml_string(name)}
+version = "0.1.0"
+requires-python = {_toml_string(metadata.metadata("ohlryn")["Requires-Python"])}
+dependencies = {json.dumps(dependencies)}
+
+[tool.uv]
+package = false
 """
 
 
@@ -157,19 +173,8 @@ def _rust_provider_files(destination: Path) -> dict[str, str] | None:
         return None
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", destination.resolve().name).strip("-._") or "strategies"
     package = f"{name}-strategies"
-    pyproject = f"""[project]
-name = {_toml_string(name)}
-version = "0.1.0"
-requires-python = ">=3.12"
-# crates/strategies is the `rust` backtest provider: installing the project
-# (`uv sync`) compiles its Rust strategies, and `uv run` recompiles them after
-# an edit. `ohlryn[deploy]` puts what a deployed bot runs in this project's
-# uv.lock, whose versions `ohlryn build-candidate` seals.
-dependencies = ["ohlryn[deploy]", {_toml_string(package)}]
-
-[tool.uv]
-package = false
-
+    pyproject = _python_project(destination.resolve(), "ohlryn[deploy]", package)
+    pyproject += f"""
 [tool.uv.workspace]
 members = ["crates/strategies"]
 
@@ -377,6 +382,7 @@ def init_project(destination: Path) -> int:
     for name in ("strategies", "configs"):
         shutil.copytree(str(template.joinpath(name)), destination / name)
     provider = _rust_provider_files(destination)
+    pyproject = destination / "pyproject.toml"
     if provider is not None:
         settings = settings.replace(
             'strategies = "strategies"\n',
@@ -391,6 +397,13 @@ def init_project(destination: Path) -> int:
         for relative, text in provider.items():
             (destination / relative).write_text(text, encoding="utf-8")
         _lock_crates(destination)
+    else:
+        version = Version(__version__)
+        if not version.is_devrelease and version.local is None:
+            pyproject.write_text(
+                _python_project(destination.resolve(), f"ohlryn[deploy]=={version}"),
+                encoding="utf-8",
+            )
     env = destination / "env"
     env.mkdir()
     env_example = template.joinpath("demo.env.example").read_bytes()
@@ -413,7 +426,8 @@ def init_project(destination: Path) -> int:
             "strategies",
             "configs",
             "env/demo.env.example",
-            *(["pyproject.toml", "Cargo.toml", "crates"] if provider is not None else []),
+            *(["pyproject.toml"] if pyproject.is_file() else []),
+            *(["Cargo.toml", "crates"] if provider is not None else []),
             *(["Cargo.lock"] if (destination / "Cargo.lock").is_file() else []),
         )
         for item in sorted((destination / "data").rglob("*.feather")):
@@ -428,6 +442,12 @@ def init_project(destination: Path) -> int:
         print(
             "No Rust provider setup: this Ohlryn was not installed from Git or an editable "
             "checkout, so there is no commit to pin it to."
+        )
+    if not pyproject.is_file():
+        print(
+            f"No pyproject.toml: Ohlryn {__version__} is a development or local build. "
+            "Run the demo with this Ohlryn environment, or install a published release "
+            "and run ohlryn init in a new directory."
         )
     print("The synthetic credentials and market data are for local verification only.")
     return 0

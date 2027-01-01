@@ -7,31 +7,33 @@ guide_step: installation
 
 # 첫 백테스트 실행하기 {#설치와-첫-실행}
 
-Git과 Python 3.12 이상을 준비하세요. 계좌나 API 키 없이 합성 데이터로 거래 5건을 확인합니다.
+Python 3.12 또는 3.13으로 PyPI에서 Ohlryn 0.1.0a1을 설치하세요. 이어지는 예제에서는 계좌나 API 키 없이 합성 데이터로 거래 5건을 확인합니다.
 
 ## 1. 설치 확인 {#소스에서-설치하기}
 
 === "macOS / Linux"
 
     ```bash
-    git clone https://github.com/ohlryn/ohlryn.git
-    cd ohlryn
     python3 -m venv .venv
     source .venv/bin/activate
-    python -m pip install -e .
+    python -m pip install ohlryn==0.1.0a1
     ohlryn doctor
     ```
 
 === "Windows PowerShell"
 
     ```powershell
-    git clone https://github.com/ohlryn/ohlryn.git
-    cd ohlryn
     python -m venv .venv
     .\.venv\Scripts\Activate.ps1
-    python -m pip install -e .
+    python -m pip install ohlryn==0.1.0a1
     ohlryn doctor
     ```
+
+Python 3.14 이상에서는 pip가 지원하지 않는 Python 버전이라고 표시합니다. uv가 있다면 첫 명령 대신 `uv venv --python 3.13 --seed .venv`로 새 환경을 만드세요.
+
+uv로 독립 CLI를 설치하려면 `uv tool install --python 3.13 ohlryn==0.1.0a1`을 실행하세요. uv가 패키지의 Python 상한을 적용하지 않으므로 명령에서 3.13을 지정합니다.
+
+색인에서 설치 가능한 판이 이 알파뿐이면 `python -m pip install ohlryn`만으로도 설치할 수 있습니다. 정확히 0.1.0a1을 설치하려면 위처럼 버전을 고정하세요. pip가 사전 릴리스도 후보에 넣어 버전을 고르게 하려면 `python -m pip install --pre ohlryn`을 사용하세요.
 
 **설치 확인** · `status: ok`
 
@@ -39,9 +41,11 @@ Git과 Python 3.12 이상을 준비하세요. 계좌나 API 키 없이 합성 �
 
 ## 2. 예제 실행 {#커밋된-예제-그대로-돌리기}
 
-저장소 폴더에서 실행하세요.
+이 예제에 필요한 `examples/` 파일은 저장소에 있습니다. Git으로 소스를 받은 뒤 가상 환경을 켠 채 실행하세요. PyPI에서 설치한 CLI를 그대로 씁니다.
 
 ```bash
+git clone https://github.com/ohlryn/ohlryn.git
+cd ohlryn
 ohlryn backtest --config examples/guide-walkthrough/config.jsonc --data examples/guide-walkthrough/data --run-id walkthrough --output runs
 ```
 
@@ -175,6 +179,10 @@ cd my-project
 ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
 ```
 
-이 예제는 `artifact`에 표시된 폴더에 결과를 저장합니다. 앞에서 실행한 `runs/walkthrough`와는
-다른 예제입니다. PyPI에 버전이 게시되면 별도 프로젝트용 CLI는 `python -m pip install ohlryn`으로도
-설치할 수 있습니다. 사전 릴리스만 게시된 경우에는 `python -m pip install --pre ohlryn`을 사용하세요.
+이 예제는 wheel에 포함된 파일을 사용합니다. 결과는 `artifact`에 표시된 폴더에 저장됩니다.
+
+새 프로젝트에서 `uv sync`를 실행하면 프로젝트 전용 환경에 같은 Ohlryn 릴리스를 설치합니다.
+
+## 소스가 필요한 작업
+
+기여하거나 다른 저장소 예제를 실행하려면 위에서 받은 소스를 사용하세요. 소스에서 Python 패키지를 설치하려면 저장소 폴더에서 `python -m pip install -e .`을 실행하세요. Rust 백테스트에는 Rust 도구 모음과 Ohlryn 버전에 맞는 소스에서 빌드한 provider가 필요합니다. [Rust provider](../rust-providers.md) 문서를 참고하세요.

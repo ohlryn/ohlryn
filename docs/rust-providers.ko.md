@@ -24,8 +24,9 @@ Rust 전략은 crate 폴더 하나에 있고, 이 폴더가 곧 provider의 Pyth
 `ohlryn doctor`가 확인합니다.
 
 `ohlryn.toml`이 없는 저장소는 uv workspace 멤버에서 찾고,
-`ohlryn provider init`에는 `--crate`로 폴더를 알려 줍니다. 새 저장소의 빌드 설정은 `ohlryn init`이 쓰고, 기존 저장소에는
-`ohlryn provider init`이 이미 있는 crate에, 또는 시작 전략과 함께 설정을 더하며 저장소
+`ohlryn provider init`에는 `--crate`로 폴더를 알려 줍니다. Git이나 editable 체크아웃에서
+설치한 Ohlryn은 `ohlryn init`으로 새 저장소에 Rust 빌드 설정을 씁니다. PyPI wheel은
+Python 예제를 만들고 Rust 설정은 생략합니다. 기존 저장소에는 `ohlryn provider init`이 이미 있는 crate에, 또는 시작 전략과 함께 설정을 더하며 저장소
 자체의 `pyproject.toml`과 Cargo workspace에 더 필요한 것을 알려 줍니다.
 
 그 파일들은

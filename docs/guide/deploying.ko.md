@@ -15,7 +15,7 @@ purpose: "배포할 설정과 실행 환경을 확인하고 이전 버전으로 
 ## 새 프로젝트에서 시작하기
 
 CLI를 설치하고 `ohlryn init`을 실행하면 전략 두 개와 문서, 로컬 배포 manifest, 합성 봉, 시험용 자격 증명이 든 데모와 첫 Git 커밋을
-만든다. Python 3.12 이상, `uv`, Git과 작성자 설정이 필요하다.
+만든다. Python 3.12 또는 3.13, `uv`, Git과 작성자 설정이 필요하다.
 
 ```bash
 uv tool install "ohlryn @ git+https://github.com/ohlryn/ohlryn.git"

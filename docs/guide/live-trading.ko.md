@@ -39,17 +39,14 @@ Ohlryn은 투자 조언을 제공하지 않습니다. 실계좌 주문은 금전
 
 ## 설치
 
-[설치와 첫 실행](installation.md)을 마친 뒤 거래소 연결 패키지를 추가하세요.
+[설치와 첫 실행](installation.md)을 마친 뒤 PyPI에서 거래소 연결 패키지를 추가하세요.
 
 ```bash
-uv sync --extra live
+python -m pip install 'ohlryn[live]==0.1.0a1'
 ```
 
-uv를 사용하지 않는다면 다음 명령으로 설치하세요.
-
-```bash
-python -m pip install -e '.[live]'
-```
+아래 오프라인 예제에 필요한 `examples/live-walkthrough/` 파일은 저장소에 있습니다.
+저장소 폴더에서 가상 환경을 켠 채 예제를 실행하세요.
 
 ## 오프라인 예제 실행
 
