@@ -31,6 +31,8 @@ Python 3.12 또는 3.13으로 PyPI에서 Ohlryn 0.1.0a1을 설치하세요. 이�
 
 Python 3.14 이상에서는 pip가 지원하지 않는 Python 버전이라고 표시합니다. uv가 있다면 첫 명령 대신 `uv venv --python 3.13 --seed .venv`로 새 환경을 만드세요.
 
+uv로 독립 CLI를 설치하려면 `uv tool install --python 3.13 ohlryn==0.1.0a1`을 실행하세요. uv가 패키지의 Python 상한을 적용하지 않으므로 명령에서 3.13을 지정합니다.
+
 색인에서 설치 가능한 판이 이 알파뿐이면 `python -m pip install ohlryn`만으로도 설치할 수 있습니다. 정확히 0.1.0a1을 설치하려면 위처럼 버전을 고정하세요. pip가 사전 릴리스도 후보에 넣어 버전을 고르게 하려면 `python -m pip install --pre ohlryn`을 사용하세요.
 
 **설치 확인** · `status: ok`
