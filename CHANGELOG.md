@@ -6,6 +6,26 @@ This file records user-facing changes to Ohlryn. It follows
 
 ## [Unreleased]
 
+### Added
+
+- `ohlryn init` creates an editable Python strategy, a config for public market
+  data and a README with commands to download candles and open a report. The
+  synthetic examples and deployment configuration remain available. The first
+  commit can use a fallback identity when Git user details are missing.
+- A GitHub issue form collects feedback from the first run.
+
+### Changed
+
+- The README and bilingual docs introduce Ohlryn with a real report from a
+  synthetic run and a shared four-command PyPI quickstart. The guides cover
+  public prices, editing a strategy and paper trading. CLI help groups commands
+  for getting started, research and operations.
+- The browser report and docs use the new Ohlryn branding, and the console has
+  a matching tab icon. The report uses clearer date and month labels, moves
+  accounting notes to the bottom and puts the JSON download next to the tabs.
+- The starter README identifies the legacy `crossover-spot` file as a long-only
+  synthetic perpetual futures example.
+
 ### Fixed
 
 - Terminal backtests use the browser report's net trade PnL, win rate and
@@ -19,6 +39,22 @@ This file records user-facing changes to Ohlryn. It follows
   side of 50% the evidence supports. The CAGR confidence interval warns about
   small samples. Table headings and month names are in English, and saved runs
   print a command to open the report. Trades, returns and run artifacts are unchanged.
+- Strategy charts initially fit the available candles and keep the same view
+  when older candles load. The report keeps the asset line visible above the
+  high-water mark, improves Full range button contrast and distinguishes
+  rising and falling candles in the volume chart.
+- The documentation site serves its linked JSON Schemas.
+
+## [0.1.0a2] - 2027-01-01
+
+### Added
+
+- Clean Python distributions record their source commit, including wheels
+  rebuilt from the source distribution. Rust providers load when their source
+  commit matches, and `ohlryn doctor` reports a mismatch.
+- `build-candidate` can use the Ohlryn wheel pinned by version and SHA-256 in
+  `uv.lock`. It checks the installed engine against that wheel before sealing
+  the candidate.
 
 ## [0.1.0a1] - 2027-01-01
 
@@ -119,5 +155,6 @@ This file records user-facing changes to Ohlryn. It follows
 - Two first candidate builds started at once against a new store no longer fail
   with `refuse unmanaged runtime root`; one waits for the other.
 
-[Unreleased]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a1...HEAD
+[Unreleased]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a2...HEAD
+[0.1.0a2]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a1...v0.1.0a2
 [0.1.0a1]: https://github.com/ohlryn/ohlryn/releases/tag/v0.1.0a1

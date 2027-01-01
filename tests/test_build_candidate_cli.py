@@ -179,6 +179,23 @@ def test_resolve_project_engine_requires_a_full_commit_pin(tmp_path: Path) -> No
         _resolve_project_engine(tmp_path, tmp_path / "built", tmp_path / "store")
 
 
+def test_resolve_project_engine_refuses_a_wheel_with_a_different_locked_hash(
+    tmp_path: Path,
+) -> None:
+    artifact = wheel(tmp_path / "index")
+    (tmp_path / "uv.lock").write_text(
+        '[[package]]\nname = "ohlryn"\nversion = "0.0.1a0"\n'
+        'source = { registry = "https://example.invalid/simple" }\n'
+        f'wheels = [{{ url = "{artifact.as_uri()}", hash = "sha256:{"0" * 64}" }}]\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="wheel SHA-256 differs from uv.lock"):
+        _resolve_project_engine(tmp_path, tmp_path / "built", tmp_path / "store")
+
+    assert not (tmp_path / "built").exists()
+
+
 def test_editable_install_builds_the_local_commit_without_a_remote(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

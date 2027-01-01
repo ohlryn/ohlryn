@@ -51,4 +51,7 @@ for name, dist in actual.items():
 engine = importlib.import_module("ohlryn")
 if not engine.__file__ or not Path(engine.__file__).resolve().is_relative_to(engine_site):
     raise ValueError("Ohlryn imported outside the exact wheel layer")
+commit = engine_site / "ohlryn" / "_source_commit.txt"
+if commit.is_file() and commit.read_text(encoding="ascii").strip() != request["engine_git_ref"]:
+    raise ValueError("installed Ohlryn source commit differs from the capsule")
 print(json.dumps([expected[name] for name in sorted(expected)]))

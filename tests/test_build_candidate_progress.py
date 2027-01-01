@@ -62,7 +62,7 @@ def _stand_ins(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, kept: bool) -
         "find_project": lambda _root: SimpleNamespace(
             root=tmp_path, dependencies=(), manifest=tmp_path / "ohlryn.toml"
         ),
-        "_resolve_installed_engine": lambda *_args: (
+        "_resolve_installed_engine": lambda *_args, **_kwargs: (
             engine,
             "git+https://example.invalid/ohlryn@" + "f" * 40,
             "reused" if kept else "built",

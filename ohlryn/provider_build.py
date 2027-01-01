@@ -305,12 +305,16 @@ def running_ohlryn_build() -> str | None:
     """Which Ohlryn this process runs, in the form ``package_build`` records.
 
     The commit a candidate capsule attests, else the commit a Git install
-    records, else the crate sources of the editable checkout it runs from. Any
-    other installation cannot say, and gets None.
+    records, else the crate sources of the editable checkout it runs from,
+    else the commit recorded when its distribution was built.
     """
 
     from ohlryn.backtest.artifacts import current_build_attestation
-    from ohlryn.project_init import installed_editable_checkout, installed_engine
+    from ohlryn.project_init import (
+        installed_editable_checkout,
+        installed_engine,
+        packaged_source_commit,
+    )
 
     attestation = current_build_attestation()
     if attestation is not None:
@@ -319,9 +323,12 @@ def running_ohlryn_build() -> str | None:
     if engine is not None:
         return f"git:{engine.rsplit('@', 1)[1]}"
     checkout = installed_editable_checkout()
-    if checkout is not None and (checkout / "crates" / "ohlryn-engine").is_dir():
-        return checkout_build(checkout)
-    return None
+    if checkout is not None:
+        return (
+            checkout_build(checkout) if (checkout / "crates" / "ohlryn-engine").is_dir() else None
+        )
+    commit = packaged_source_commit()
+    return f"git:{commit}" if commit else None
 
 
 def describe_build(build: str | None) -> str:
@@ -799,7 +806,9 @@ def running_pin_problem(root: Path) -> str | None:
     )
 
 
-def provider_pin_problems(root: Path, provider: Path) -> list[str]:
+def provider_pin_problems(
+    root: Path, provider: Path, *, wheel_commit: str | None = None
+) -> list[str]:
     """Where a project and its provider crate pin different Ohlryns.
 
     A provider compiled against another Ohlryn is refused at load; this names
@@ -810,17 +819,18 @@ def provider_pin_problems(root: Path, provider: Path) -> list[str]:
     """
 
     settings = read_settings(provider)
-    python = _python_pin(root)
+    python = Pin("git", wheel_commit) if wheel_commit else _python_pin(root)
     rust = _rust_pins(settings.crate)
     if python is None:
         return ["pyproject.toml pins no Ohlryn commit in [tool.uv.sources] ohlryn"]
     if not rust:
         return [f"{settings.crate / 'Cargo.toml'} does not depend on ohlryn-provider"]
     problems = []
+    python_source = "the installed wheel" if wheel_commit else "[tool.uv.sources] ohlryn"
     for name, pin in sorted(rust.items()):
         if not _same_pin(pin, python):
             problems.append(
                 f"crate dependency {name} pins Ohlryn {pin.describe()}, but "
-                f"[tool.uv.sources] ohlryn pins {python.describe()}"
+                f"{python_source} pins {python.describe()}"
             )
     return problems

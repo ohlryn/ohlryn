@@ -27,6 +27,10 @@ from `v0.1.0a1` has distribution version `0.1.0a1`. Untagged builds get a
 development version. The installed distribution metadata supplies both
 `ohlryn.__version__` and `ohlryn --version`.
 
+Starting with `0.1.0a2`, a distribution built from a clean checkout records
+the full source commit. A wheel rebuilt from the sdist keeps that commit.
+Builds from a checkout with uncommitted changes omit the commit.
+
 The Rust crate `ohlryn-engine` follows SemVer for its public Rust API. Its
 version is declared in `crates/ohlryn-engine/Cargo.toml`. See
 [Rust providers and Ohlryn changes](#rust-providers-and-ohlryn-changes) for
@@ -68,25 +72,25 @@ Cut releases manually as needed.
 1. Prepare the [changelog](https://github.com/ohlryn/ohlryn/blob/main/CHANGELOG.md) on a branch. Move the release's
    changes into a version heading and add the release date. Run the Python
    test suite and `cargo test`.
-2. Once the release changes are on `main`, create an annotated tag at the
-   reviewed release commit. Build and inspect the distributions and get
-   approval for the release before pushing the tag. For the first alpha, build
-   from that commit:
+2. Once the release changes are on `main`, use the reviewed release commit
+   to create an annotated tag and build the distributions. The following
+   example uses the second alpha:
 
    ```bash
-   git tag -a v0.1.0a1 -m "Ohlryn 0.1.0a1"
+   git tag -a v0.1.0a2 -m "Ohlryn 0.1.0a2"
    uv build
    ```
 
-   Push the tag after review and approval.
+   Inspect the distributions and obtain release approval before pushing the tag.
 
    ```bash
-   git push origin refs/tags/v0.1.0a1
+   git push origin refs/tags/v0.1.0a2
    ```
 
 3. The tag push runs `release.yml`, which checks the sdist and wheel versions
-   against the tag and scans both files. A separate job installs that wheel
-   in a clean environment without a source checkout. It runs `ohlryn doctor`
+   against the tag, checks the wheel's source commit and scans both files. A
+   separate job installs that wheel in a clean environment without a source
+   checkout. It runs `ohlryn doctor`
    and `ohlryn init`, backtests synthetic data and reads a summary from the
    saved run.
 4. When the checks pass, Trusted Publishing automatically uploads the same
@@ -94,8 +98,13 @@ Cut releases manually as needed.
 
 ## Updating live bots
 
-Pin the engine to an exact PyPI version, for example `ohlryn==0.1.0a1`.
+Pin the engine to an exact PyPI version, for example `ohlryn[deploy]==0.1.0a2`.
 Open a PR in each bot's repository to change the pin and update its lockfile.
+
+Run `uv run --locked ohlryn build-candidate --bot NAME` from the bot project.
+The builder checks the downloaded wheel's SHA-256 against `uv.lock` and
+compares the installed package files with the locked wheel. The candidate
+carries that wheel and its source commit.
 
 The Python distribution version is recorded as `engine_version` in run
 manifests. The live order gate requires a strategy's verified run to use the
@@ -104,8 +113,7 @@ candidate with the new pin before deploying the bot update.
 
 ## Building a Rust provider
 
-The wheel includes the Python engine and its report viewer. Use a source
-checkout for development with a Rust provider or the operator console. Pin
-the provider crate and the Python checkout to the same commit. Use an editable
-Python install of that checkout while building the provider. See
-[Rust providers](rust-providers.md) for the full setup.
+The wheel includes the Python engine and its report viewer. Pin the Rust
+provider crate to the PyPI wheel's source commit or to the commit named by
+your Git installation. An editable install still pairs with a local crate
+checkout. See [Rust providers](rust-providers.md) for the full setup.

@@ -35,6 +35,7 @@ from ohlryn.application.live.candidate_data import (
     universe_membership,
 )
 from ohlryn.application.live.candidate_lock import (
+    ProjectLock,
     lock_candidate_runtime,
     read_project_lock,
     require_project_versions,
@@ -61,6 +62,7 @@ from ohlryn.deployment import (
     seal_capsule_only_candidate,
 )
 from ohlryn.deployment.contract import require_same_code, verify_market_inputs
+from ohlryn.deployment.index_engine import locked_index_engine
 from ohlryn.deployment.target import runtime_target
 from ohlryn.project import find_project
 
@@ -226,7 +228,7 @@ def _build_candidate_for_bot(
                 print("candidate: resolving the installed engine", file=sys.stderr, flush=True)
             if engine_source is None:
                 engine, source, engine_wheel = _resolve_installed_engine(
-                    scratch / "engine", candidate_root
+                    scratch / "engine", candidate_root, project_lock=project_lock
                 )
             else:
                 engine, engine_wheel = _resolve_source_engine(
@@ -555,6 +557,7 @@ _ENGINE_WHEEL = {
     "reused": "wheel reused from the store",
     "built": "wheel built (a commit new to the store)",
     "built-editable": "wheel built from the editable checkout (rebuilt every build)",
+    "locked-wheel": "wheel verified against uv.lock",
 }
 
 #: How stage 1 says the package versions were chosen.
@@ -665,7 +668,9 @@ def _require_backend(run_directory: Path, provider: _Provider | None) -> None:
         )
 
 
-def _resolve_installed_engine(output: Path, cache: Path) -> tuple[EngineWheel, str, str]:
+def _resolve_installed_engine(
+    output: Path, cache: Path, *, project_lock: ProjectLock | None = None
+) -> tuple[EngineWheel, str, str]:
     """Freeze the installed engine, including a clean editable checkout.
 
     Also says how its wheel was had: ``reused`` from the store, ``built``
@@ -683,10 +688,17 @@ def _resolve_installed_engine(output: Path, cache: Path) -> tuple[EngineWheel, s
 
     checkout = installed_editable_checkout()
     if checkout is None:
-        raise LiveConfigError(
-            "candidate build needs a Git-installed or editable Ohlryn CLI, "
-            "or --engine-source git+URL@FULL_40_CHARACTER_COMMIT"
-        )
+        if project_lock is None:
+            raise LiveConfigError(
+                "candidate build needs an index wheel pinned in uv.lock, "
+                "a Git-installed or editable Ohlryn CLI, "
+                "or --engine-source git+URL@FULL_40_CHARACTER_COMMIT"
+            )
+        package = _locked_engine_package(project_lock.project)
+        if "registry" not in package["source"]:
+            raise LiveConfigError("project uv.lock must pin the installed Ohlryn index wheel")
+        engine = locked_index_engine(package, output)
+        return engine, engine.path.as_uri(), "locked-wheel"
     top = subprocess.check_output(
         ["git", "-C", str(checkout), "rev-parse", "--show-toplevel"], text=True
     ).strip()
@@ -712,9 +724,7 @@ def _resolve_installed_engine(output: Path, cache: Path) -> tuple[EngineWheel, s
     return engine, engine.path.as_uri(), "built-editable"
 
 
-def _resolve_project_engine(project: Path, output: Path, cache: Path) -> tuple[EngineWheel, str]:
-    """Build the exact Ohlryn revision the strategy project's lock pins."""
-
+def _locked_engine_package(project: Path) -> dict:
     try:
         lock = tomllib.loads((project / "uv.lock").read_text(encoding="utf-8"))
     except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
@@ -722,10 +732,19 @@ def _resolve_project_engine(project: Path, output: Path, cache: Path) -> tuple[E
     packages = [item for item in lock.get("package", []) if item.get("name") == "ohlryn"]
     if len(packages) != 1:
         raise LiveConfigError("project uv.lock must pin exactly one ohlryn package")
-    source = packages[0].get("source", {})
+    return packages[0]
+
+
+def _resolve_project_engine(project: Path, output: Path, cache: Path) -> tuple[EngineWheel, str]:
+    package = _locked_engine_package(project)
+    source = package.get("source", {})
+    if "registry" in source:
+        return locked_index_engine(package, output), "locked-wheel"
     git = source.get("git") if isinstance(source, dict) else None
     if not isinstance(git, str) or "#" not in git:
-        raise LiveConfigError("project uv.lock must pin ohlryn to an exact Git revision")
+        raise LiveConfigError(
+            "project uv.lock must pin an Ohlryn index wheel or exact Git revision"
+        )
     repository_url, revision = git.rsplit("#", 1)
     repository_url = repository_url.split("?", 1)[0]
     if re.fullmatch(r"[0-9a-f]{40}", revision) is None:

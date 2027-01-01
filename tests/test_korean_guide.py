@@ -171,6 +171,10 @@ def _anchor(heading: str) -> str:
     hand-rolled slug that collapses whitespace never produces.
     """
 
+    explicit = re.search(r"\s+\{#([^}\s]+)\}$", heading)
+    if explicit:
+        return explicit.group(1)
+
     from pymdownx.slugs import slugify
 
     return slugify(case="lower")(heading, "-")
@@ -207,14 +211,21 @@ def test_the_guide_walks_one_example_end_to_end(guide: str) -> None:
 
 
 def test_the_install_step_covers_pypi_and_source_checkout() -> None:
+    readme = (_REPOSITORY / "README.md").read_text(encoding="utf-8")
+    home = (_REPOSITORY / "overrides" / "home.html").read_text(encoding="utf-8")
+    command = "uv tool install --python 3.13 'ohlryn[live]'"
+    assert readme.split("```bash\n", 1)[1].splitlines()[0] == command
+    assert home.split("<pre><code>", 1)[1].splitlines()[0] == command
+
     for locale in ("en", "ko"):
         pages = _pages(locale)
         installation = pages["installation"]
-        pypi_install = installation.split("```bash", 1)[1].split("```", 1)[0]
-        assert "python -m pip install ohlryn==0.1.0a1\n" in pypi_install
-        assert "ohlryn doctor\n" in pypi_install
-        assert "git clone" not in pypi_install
-        assert "python -m pip install --pre ohlryn" in installation
+        setup, walkthrough = installation.split("{#synthetic-walkthrough}", 1)
+        pypi_install = setup.split("```bash\n", 1)[1].split("```", 1)[0]
+        assert pypi_install.splitlines()[0] == command
+        assert "ohlryn doctor\n" in setup
+        assert "git clone" not in setup
+        assert "python -m pip install ohlryn==0.1.0a1\n" in walkthrough
         assert "git clone https://github.com/ohlryn/ohlryn.git" in installation
         assert "python -m pip install -e ." in installation
         assert "--extra download" not in pages["data"]

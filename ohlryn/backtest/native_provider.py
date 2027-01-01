@@ -201,8 +201,8 @@ def _require_built_ohlryn(built: str | None) -> None:
     running = running_ohlryn_build()
     if running is None:
         raise RuntimeError(
-            "cannot tell which Ohlryn is running (it is not a Git, editable or capsule "
-            "install), so a provider compiled against Ohlryn cannot be checked against it"
+            "cannot tell which Ohlryn is running (no source commit or editable crate sources), "
+            "so a provider compiled against Ohlryn cannot be checked against it"
         )
     if built != running:
         raise RuntimeError(

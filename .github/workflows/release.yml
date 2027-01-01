@@ -34,6 +34,15 @@ jobs:
             echo "::error::Expected an Ohlryn sdist and wheel for tag $GITHUB_REF_NAME"
             exit 1
           fi
+          uv run --no-project python - "${wheels[0]}" "$(git rev-parse HEAD)" <<'PY'
+          import sys
+          from zipfile import ZipFile
+
+          with ZipFile(sys.argv[1]) as wheel:
+              commit = wheel.read("ohlryn/_source_commit.txt").decode("ascii").strip()
+          if commit != sys.argv[2]:
+              raise SystemExit(f"Wheel source commit {commit} differs from release commit {sys.argv[2]}")
+          PY
       - uses: ./.github/actions/install-gitleaks
       - uses: ./.github/actions/private-name-lists
         with:
