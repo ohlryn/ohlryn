@@ -111,16 +111,16 @@ fn crossover(params: &serde_json::Value) -> Box<dyn IStrategy> {
 ## Use a PyPI release
 
 Starting with `0.1.0a2`, `ohlryn doctor` prints the full source commit of the
-installed release. Install Rust, then create the Python demo and add the Rust
-provider scaffold.
+installed release. Install Rust and [install Ohlryn from PyPI](guide/installation.md),
+then use that CLI to create the Python demo and add the Rust provider scaffold.
 
 ```bash
-uvx --from 'ohlryn==0.1.0a2' ohlryn init demo
+ohlryn init demo
 cd demo
-uvx --from 'ohlryn==0.1.0a2' ohlryn provider init
+ohlryn provider init
 ```
 
-Keep `ohlryn[deploy]==0.1.0a2` in the project's dependencies and add
+Keep the exact `ohlryn[deploy]` version generated in the project's dependencies and add
 `demo-strategies`. List `crates/strategies` under `[tool.uv.workspace]` and
 set `demo-strategies = { workspace = true }` under `[tool.uv.sources]`.
 In `ohlryn.toml`, set `rust = "crates/strategies"` under `[paths]`. Add
@@ -132,8 +132,8 @@ members = ["crates/strategies"]
 resolver = "3"
 ```
 
-The scaffold pins `ohlryn-provider` to the source commit and its Python
-build requirement to `ohlryn[provider]==0.1.0a2`. When updating an existing
+The scaffold pins `ohlryn-provider` to the source commit and the Python
+build requirement `ohlryn[provider]` to the same release version. When updating an existing
 project, use the new release version in both Python requirements, remove any
 Git or path override for `ohlryn` in `[tool.uv.sources]`, and set `rev` for
 `ohlryn-provider` and any direct `ohlryn-engine` dependency to the full

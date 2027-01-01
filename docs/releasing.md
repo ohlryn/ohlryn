@@ -74,17 +74,18 @@ Cut releases manually as needed.
    test suite and `cargo test`.
 2. Once the release changes are on `main`, use the reviewed release commit
    to create an annotated tag and build the distributions. The following
-   example uses the second alpha:
+   example uses the third alpha. Set `version` to the release you are cutting.
 
    ```bash
-   git tag -a v0.1.0a2 -m "Ohlryn 0.1.0a2"
+   version=0.1.0a3
+   git tag -a "v${version}" -m "Ohlryn ${version}"
    uv build
    ```
 
    Inspect the distributions and obtain release approval before pushing the tag.
 
    ```bash
-   git push origin refs/tags/v0.1.0a2
+   git push origin "refs/tags/v${version}"
    ```
 
 3. The tag push runs `release.yml`, which checks the sdist and wheel versions
@@ -98,7 +99,7 @@ Cut releases manually as needed.
 
 ## Updating live bots
 
-Pin the engine to an exact PyPI version, for example `ohlryn[deploy]==0.1.0a2`.
+Pin the engine to the exact PyPI version you are deploying using `ohlryn[deploy]==<version>`.
 Open a PR in each bot's repository to change the pin and update its lockfile.
 
 Run `uv run --locked ohlryn build-candidate --bot NAME` from the bot project.

@@ -39,14 +39,16 @@ Reuse the `IStrategy` you backtested. If a [callback is unsupported live](live-o
 
 ## Install Ohlryn
 
-After [installation and first run](installation.md), add the live connectors from PyPI.
+Use the same PyPI installation as [Install Ohlryn and create a project](installation.md).
+The `live` extra includes the exchange connectors. If you followed that guide,
+you already have them.
 
 ```bash
-python -m pip install 'ohlryn[live]==0.1.0a1'
+uv tool install --python 3.13 'ohlryn[live]'
 ```
 
 The offline example below needs the repository's `examples/live-walkthrough/` files.
-Run it from the checkout with the virtual environment active.
+Run it from the checkout with `ohlryn` available on your PATH.
 
 ## Run the offline example
 
