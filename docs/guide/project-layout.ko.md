@@ -141,6 +141,9 @@ git add pyproject.toml uv.lock
 
 ## Rust 전략
 
+Git이나 editable 체크아웃에서 설치한 Ohlryn은 `ohlryn init`으로 아래 Rust 구조를
+만듭니다. PyPI wheel은 Python 예제를 만들고 Rust 설정은 생략합니다.
+
 `[paths] rust`가 가리키는 폴더 `crates/strategies`가 프로젝트의 `rust` 백테스트
 엔진이다. 생성된 `pyproject.toml`이 `src/`의 Rust 포트를 provider 패키지로 빌드하고,
 프로젝트의 `pyproject.toml`은 초기화가 고정한 Ohlryn 커밋으로 그 패키지를 uv workspace

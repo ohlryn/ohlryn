@@ -23,6 +23,8 @@ against.
 Every resource has a stable identifier under
 `https://ohlryn.github.io/ohlryn/schemas/backtest/v1/`. These identifiers define
 schema identity and relative-reference bases; they are not fetch endpoints.
+The original IDs keep existing validators and absolute `$ref` references
+working after the documentation moved to `docs.ohlryn.dev`.
 The entry schema references `common.schema.json` relatively, so validators
 should register both packaged resources locally and perform no network
 retrieval.

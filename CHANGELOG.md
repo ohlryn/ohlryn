@@ -6,7 +6,17 @@ This file records user-facing changes to Ohlryn. It follows
 
 ## [Unreleased]
 
+## [0.1.0a1] - YYYY-MM-DD
+
 ### Added
+
+- First public alpha of the Python trading framework, installable from PyPI.
+- A Python strategy interface, candle and allocation backtests, and reports
+  from saved runs.
+- A CLI that checks the installation and creates a starter project with
+  synthetic data, example strategies and backtest configurations.
+- Paper trading and live execution, with optional exchange connectors.
+- Bilingual guides for strategy research, backtesting, and live operation.
 
 - Live runs log one status line a minute in `bot.log` at the level of their
   worst unresolved problem, log new problems at once, and log each recovery once.
@@ -94,18 +104,6 @@ This file records user-facing changes to Ohlryn. It follows
   server already holds what the candidate reads.
 - Two first candidate builds started at once against a new store no longer fail
   with `refuse unmanaged runtime root`; one waits for the other.
-
-## [0.1.0a1]
-
-<!-- Add the release date when cutting the first public alpha. -->
-
-### Added
-
-- First public alpha of the Python trading framework.
-- CLI commands to check an installation, initialize a workspace, and run the
-  bundled example backtest.
-- A Python strategy interface and configuration guides for research and
-  live trading.
 
 [Unreleased]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a1...HEAD
 [0.1.0a1]: https://github.com/ohlryn/ohlryn/releases/tag/v0.1.0a1

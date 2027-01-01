@@ -149,6 +149,10 @@ subsequently built candidates.
 
 ## Rust strategies
 
+`ohlryn init` creates this Rust layout when the CLI was installed from Git or
+an editable checkout. The PyPI wheel initializes the Python demo and skips
+Rust setup.
+
 The folder `[paths] rust` names, `crates/strategies`, is the project's `rust`
 backtest engine: its generated `pyproject.toml` builds the Rust ports in `src/`
 into a provider package, and the project's `pyproject.toml` installs that

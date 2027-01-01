@@ -57,7 +57,7 @@ ohlryn backtest --config configs/ensemble.json --strategy demo-trend grid
 
 ## Rust 포트로 더 빠르게 실행하기
 
-`ohlryn init`의 데모 전략에는 Rust 버전(`crates/strategies`)이 있습니다. 프로젝트를 설치하면 `rust` 엔진으로 빌드됩니다. 같은 데이터에서는 기준인 Python 전략과 거래가 일치해야 합니다.
+이 단계에서는 Git 리비전이나 editable 체크아웃에서 Ohlryn을 설치한 뒤 `ohlryn init`을 실행하세요. PyPI wheel은 Python 예제를 만들고 Rust 설정은 생략합니다. 소스로 설치한 Ohlryn이 만든 프로젝트는 `crates/strategies`의 데모 전략을 `rust` 엔진용으로 빌드합니다. 같은 데이터에서는 Python 전략과 거래가 일치해야 합니다.
 
 ```bash
 uv sync

@@ -26,8 +26,9 @@ checks that the uv and Cargo workspace member lists include it. A repository
 without `ohlryn.toml` is read from its uv workspace members instead, and
 `--crate` names the folder for `ohlryn provider init`.
 
-`ohlryn init` writes its build settings
-for a new project, and `ohlryn provider init` adds them to an existing
+With Ohlryn installed from Git or an editable checkout, `ohlryn init` writes
+the Rust build settings for a new project. The PyPI wheel initializes the
+Python demo and skips Rust setup. `ohlryn provider init` adds the settings to an existing
 repository -- to a crate it already has, or with starter strategies -- and
 prints what the repository's own `pyproject.toml` and Cargo workspace still
 need; it never edits those.

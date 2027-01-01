@@ -59,7 +59,7 @@ describes the separate strategy source and market-data paths.
 
 ## Run faster with a Rust port
 
-Installing a project created with `ohlryn init` builds the demo strategy in `crates/strategies` for the `rust` engine. On identical data its trades must match the Python strategy.
+For this step, install Ohlryn from a Git revision or an editable checkout before running `ohlryn init`. The PyPI wheel initializes the Python demo and skips Rust setup. With the source install, the generated project builds the demo strategy in `crates/strategies` for the `rust` engine. On identical data its trades must match the Python strategy.
 
 ```bash
 uv sync

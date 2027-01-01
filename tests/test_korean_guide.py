@@ -207,16 +207,17 @@ def test_the_guide_walks_one_example_end_to_end(guide: str) -> None:
 
 
 def test_the_install_step_covers_pypi_and_source_checkout() -> None:
-    installation = _pages("ko")["installation"]
-    data = _pages("ko")["data"]
-
-    source_install = installation.split("```bash", 1)[1].split("```", 1)[0]
-    assert "`python -m pip install ohlryn`" in installation
-    assert "ohlryn doctor\n" in source_install
-    assert "python -m pip install --pre ohlryn" in installation
-    assert "git clone https://github.com/ohlryn/ohlryn.git" in source_install
-    assert "python -m pip install -e .\n" in source_install
-    assert "--extra download" not in data
+    for locale in ("en", "ko"):
+        pages = _pages(locale)
+        installation = pages["installation"]
+        pypi_install = installation.split("```bash", 1)[1].split("```", 1)[0]
+        assert "python -m pip install ohlryn==0.1.0a1\n" in pypi_install
+        assert "ohlryn doctor\n" in pypi_install
+        assert "git clone" not in pypi_install
+        assert "python -m pip install --pre ohlryn" in installation
+        assert "git clone https://github.com/ohlryn/ohlryn.git" in installation
+        assert "python -m pip install -e ." in installation
+        assert "--extra download" not in pages["data"]
 
 
 def test_the_metric_set_list_is_the_registered_one(guide: str) -> None:
