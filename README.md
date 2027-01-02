@@ -1,19 +1,31 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://docs.ohlryn.dev/assets/logo-en-dark.svg">
-  <img src="https://docs.ohlryn.dev/assets/logo-en-light.svg" alt="Ohlryn" width="186">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-dark.png">
+    <img src="docs/assets/readme-light.png" alt="Ohlryn" width="244">
+  </picture>
+</p>
 
-**Backtest a Python strategy, then run the same file live.**
+<p align="center"><strong>Backtest, paper trade, and go live with the same Python strategy.</strong><br>
+Trace each trade from signal to fill and see what it cost.</p>
 
-For Python traders who already have a strategy and want to know what each trade cost.
+<p align="center"><a href="#quick-start">Quick start</a> · <a href="https://docs.ohlryn.dev/">Documentation</a> · <a href="https://docs.ohlryn.dev/ko/">한국어 가이드</a> · <a href="https://pypi.org/project/ohlryn/">PyPI</a></p>
 
-[![Performance summary and drawdown chart from a synthetic Ohlryn backtest](https://docs.ohlryn.dev/assets/backtest-preview.png)](https://docs.ohlryn.dev/assets/backtest-preview.png)
+![From a Python strategy to the backtest report and a sample paper position](docs/assets/tour.gif)
 
-Synthetic example · Charts by [TradingView Lightweight Charts](https://www.tradingview.com/lightweight-charts/).
+**24-second tour** · [Results](#backtest-results) · [Trade details](#inspect-a-trade) · [Paper console](#paper-trading-console)
 
-## Get started
+Historical Binance prices · Simulated fills and sample console position · [TradingView Lightweight Charts™](https://www.tradingview.com/)<br>
+Copyright (с) 2025 TradingView, Inc. · [Third-party notices](https://github.com/ohlryn/ohlryn/blob/main/NOTICE)
 
-With Git and [uv](https://docs.astral.sh/uv/getting-started/installation/) installed:
+## Why Ohlryn?
+
+- **Test on live prices.** Run your backtested code in paper mode before placing a real order.
+- **Check execution costs.** Compare the requested price with the fill and review commission and funding for the run.
+- **Share one account.** See how one strategy’s orders change the cash available to the next.
+
+## Quick start
+
+Install [Git](https://git-scm.com/downloads) and [uv](https://docs.astral.sh/uv/getting-started/installation/). The example uses public prices and needs no account or API key. **Live orders are off by default.**
 
 ```bash
 uv tool install --python 3.13 'ohlryn[live]'
@@ -22,45 +34,118 @@ ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024
 ohlryn backtest configs/my-strategy.jsonc --report
 ```
 
-With Ohlryn 0.1.0a3 or earlier, run `ohlryn backtest --config configs/my-strategy.jsonc --report` instead.
+The project’s `ohlryn.toml` sets the data directory. Use `--data` only to override it.
 
-Pre-alpha. Supports Python 3.12 and 3.13. Your first run uses public prices and needs no exchange account or API key.
+In **Overview**, select the March 22 trade and choose **View price chart**. Press `Ctrl+C` in the terminal to close the report. The run stays in `runs/`.
 
-[Installation help](https://docs.ohlryn.dev/guide/installation/) · [Edit your strategy](https://docs.ohlryn.dev/guide/writing-a-strategy/) · [Try paper trading](https://docs.ohlryn.dev/guide/paper-trading/) · [한국어 가이드](https://docs.ohlryn.dev/ko/)
+Alpha · Python 3.12–3.13 · [Installation help](https://docs.ohlryn.dev/guide/installation/) · [Offline example](https://docs.ohlryn.dev/guide/installation/#synthetic-walkthrough) · [Share feedback](https://github.com/ohlryn/ohlryn/issues/new?template=first-run.yml)
 
-[Share first-run feedback](https://github.com/ohlryn/ohlryn/issues/new?template=first-run.yml)
+## Write a strategy
 
-[![CI](https://github.com/ohlryn/ohlryn/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ohlryn/ohlryn/actions/workflows/ci.yml)
-[![Python 3.12 and 3.13](https://img.shields.io/badge/Python-3.12%20%7C%203.13-306998)](https://github.com/ohlryn/ohlryn/blob/main/pyproject.toml)
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-147d70)](https://github.com/ohlryn/ohlryn/blob/main/LICENSE)
+Open `strategies/my_strategy.py`. The starter uses the relative strength index (RSI) to enter below 30 and exit above 60.
 
-Ohlryn records orders, fills and costs separately. When a live trade differs from a simulation, you can check the signal, the cash available at order time and the fill price.
+```python
+import ohlryn.indicators as indicators
+from ohlryn.strategy import IStrategy
 
-## From strategy to fill
 
-| Run a Python strategy in | Fills come from |
+class MyStrategy(IStrategy):
+    can_short = False
+    rsi_length = 14
+
+    async def calculate_indicators(self, pair, dataframe):
+        dataframe["rsi"] = indicators.rsi(dataframe, length=self.rsi_length)
+        return dataframe
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        dataframe["enter_long"] = (dataframe["rsi"] < 30).astype(int)
+        return dataframe
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        dataframe["exit_long"] = (dataframe["rsi"] > 60).astype(int)
+        return dataframe
+```
+
+Change the entry threshold from `30` to `35` and save the file. Run the same period again and compare the entry markers.
+
+```bash
+ohlryn backtest configs/my-strategy.jsonc --run-id revised-strategy --report
+```
+
+[Strategy guide](https://docs.ohlryn.dev/guide/writing-a-strategy/) · [Indicator reference](https://docs.ohlryn.dev/indicators/) · [Try paper trading](https://docs.ohlryn.dev/guide/paper-trading/)
+
+## Backtest results
+
+The example runs on hourly BTC/USDT perpetual futures prices. Start with the number of trades and the largest drawdown, then check how much the account paid in commission and funding.
+
+![Ohlryn Overview with 12 simulated trades, drawdown and costs](docs/assets/overview.png)
+
+## Inspect a trade
+
+Find the entry on March 22 at 14:00 UTC in **Trades (net PnL)**. Choose **View price chart** to see the blue entry and the green exit on March 23.
+
+![The selected trade on the BTC hourly chart](docs/assets/chartfocus.png)
+
+Select the blue marker. In this example, the order requested 63,097.10 USDT and filled at 63,109.72 USDT. The fill already reflects slippage. The difference between gross and net profit was 14.97 USDT, including commission and funding.
+
+The cost breakdown and separate requested and filled prices were added after 0.1.0a4. See the [changelog](https://github.com/ohlryn/ohlryn/blob/main/CHANGELOG.md).
+
+![Order details for the March 22 entry](docs/assets/inspect.png)
+
+## Paper trading console
+
+[Start a paper run](https://docs.ohlryn.dev/guide/paper-trading/) to watch your strategy on live prices. In the console, check the open position, its average entry price and unrealized profit or loss.
+
+![Console preview with a sample BTC position](docs/assets/bot.png)
+
+This console example uses historical candles and a sample position. It illustrates the controls and does not represent a live account.
+
+## How it works
+
+The Python file defines entry and exit signals. The run configuration determines where prices and fills come from.
+
+| Mode | Prices | Fills |
+| --- | --- | --- |
+| Backtest | Historical candles | Simulated |
+| Paper trading | Live feed | Simulated |
+| Live trading | Live feed | Exchange or broker |
+
+Before enabling live orders, [review the account requirements](https://docs.ohlryn.dev/guide/account-and-trading/). Actual fills can differ from a simulation.
+
+For backtests, you can also [port a strategy to Rust](https://docs.ohlryn.dev/rust-providers/). Shared test scenarios compare the Python and Rust engines.
+
+## Execution model
+
+| What happens if… | Ohlryn’s rule |
 | --- | --- |
-| Backtest | Simulation on historical data |
-| Live run in paper mode | Simulation on live data |
-| Live run with orders enabled | The exchange |
+| Two strategies share 100 USDT and the first spends 70? | The second has 30 USDT left before costs. [Shared accounts](https://docs.ohlryn.dev/design/#multiple-strategies-share-one-account) |
+| A candle touches both the stop and the target? | The candle cannot tell us which came first. The backtest checks the stop first. [Event order](https://docs.ohlryn.dev/execution-policy/) |
+| A connection drops after order submission? | The bot checks order and fill records. If it cannot confirm the outcome, the order needs reconciliation. [Order recovery](https://docs.ohlryn.dev/live-execution/#order-identity-and-state) |
 
-The same Python strategy can run against historical or live data. A backtest can also use a [Rust port](https://docs.ohlryn.dev/rust-providers/) of the strategy. Shared test scenarios compare the Python and Rust engines.
+## Supported markets
 
-| Scenario | How Ohlryn handles it |
-| --- | --- |
-| Two strategies share 100 in cash | If the first spends 70, the second has 30 left before costs. [Shared accounts](https://docs.ohlryn.dev/design/#multiple-strategies-share-one-account) |
-| One candle hits a stop at 95 and a target at 105 | A low of 94 and a high of 106 leave the sequence unknown. The backtest checks the stop before the target. [Event order](https://docs.ohlryn.dev/execution-policy/) |
-| The connection drops after submission | On restart, the bot checks the original order ID and the amount already filled to avoid a duplicate order. [Order recovery](https://docs.ohlryn.dev/live-execution/#order-identity-and-state) |
+| Venue | Download and backtest | Paper and live trading |
+| --- | --- | --- |
+| Binance | Spot and USDⓈ-M futures | USDⓈ-M futures |
+| Bybit | Spot and linear futures | V5 linear futures |
+| OKX | Spot and perpetual swaps | No built-in connector |
+| Hyperliquid | USDC perpetuals, candles only | No built-in connector |
+| Korea Investment & Securities (KIS) | US stocks via separate historical data sources | US stocks, cash accounts, limit orders only |
 
-## Build your own project
+**US stocks.** Use [EODHD or Massive](https://docs.ohlryn.dev/guide/data-sources/) for historical prices. A KIS bot can refresh recent daily bars and dividends. KIS is not a standalone `download --source` option. Even in [paper mode](https://docs.ohlryn.dev/guide/paper-trading/), KIS quotes require an app key and secret.
 
-Follow the [new project guide](https://docs.ohlryn.dev/guide/) to download public prices, edit your strategy and try paper trading. To run without downloading market data, use the [repository walkthrough](https://docs.ohlryn.dev/guide/installation/#synthetic-walkthrough).
+**Other data sources.** The [download command](https://docs.ohlryn.dev/guide/data-sources/) also supports dividends and splits from Massive and macroeconomic series from FRED. EODHD, Massive and FRED each require an API key.
 
-- [Write a strategy](https://docs.ohlryn.dev/guide/writing-a-strategy/) · [Prepare data](https://docs.ohlryn.dev/guide/data/) · [Configure a backtest](https://docs.ohlryn.dev/guide/configuration/)
-- [Check supported markets and limits](https://docs.ohlryn.dev/#current-support) · [Trading calendars](https://docs.ohlryn.dev/trading-calendar/) ([source](https://github.com/ohlryn/ohlryn/blob/main/docs/trading-calendar.md))
-- [Try paper trading](https://docs.ohlryn.dev/guide/paper-trading/) · [Monitor a bot](https://docs.ohlryn.dev/guide/monitoring-and-notifications/)
+**Crypto.** [Funding history](https://docs.ohlryn.dev/guide/market-data/) is available for Binance, Bybit and OKX. For Hyperliquid, turn off funding downloads. Crypto spot is for research only.
 
-**Live orders are disabled by default.** Before connecting an account, review the [live trading requirements](https://docs.ohlryn.dev/guide/account-and-trading/).
+[Market coverage and limits](https://docs.ohlryn.dev/#current-support) · [Trading calendars](https://docs.ohlryn.dev/trading-calendar/) ([source](https://github.com/ohlryn/ohlryn/blob/main/docs/trading-calendar.md))
+
+## Documentation
+
+[English](https://docs.ohlryn.dev/) · [한국어](https://docs.ohlryn.dev/ko/)
+
+- **Research** · [Market data](https://docs.ohlryn.dev/guide/market-data/) · [Configuration](https://docs.ohlryn.dev/guide/configuration/) · [Read results](https://docs.ohlryn.dev/guide/reading-results/)
+- **Operations** · [Paper trading](https://docs.ohlryn.dev/guide/paper-trading/) · [Monitor a bot](https://docs.ohlryn.dev/guide/monitoring-and-notifications/)
 
 <details>
 <summary>Load a strategy from a trusted Python workspace</summary>
