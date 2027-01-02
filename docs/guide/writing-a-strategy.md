@@ -13,10 +13,10 @@ relative strength index (RSI) is below 30 and exits when it is above 60.
 Try changing the entry threshold from 30 to 35. Save the file and run:
 
 ```bash
-ohlryn backtest --config configs/my-strategy.jsonc --data ./data --run-id revised-strategy
+ohlryn backtest configs/my-strategy.jsonc --run-id revised-strategy
 ```
 
-The new result is saved to `runs/revised-strategy`. If you change the market or
+With 0.1.0a3 or earlier, put `--config` before the path. The new result is saved to `runs/revised-strategy`. If you change the market or
 candle length in `configs/my-strategy.jsonc`, [download the matching data](market-data.md)
 before backtesting.
 

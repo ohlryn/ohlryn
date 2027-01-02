@@ -34,14 +34,14 @@ Bybit V5 선물, KIS 미국 주식을 지원**합니다. 암호화폐 현물·OK
 설정되어 있습니다. 다운로드는 이 설정을 읽어 백테스트에 필요한 펀딩 비율도 받습니다.
 
 ```bash
-ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01 --data ./data
+ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01
 ```
 
 봉은 `data/binance/futures/BTC_USDT_USDT-1h-futures.feather`에 저장됩니다.
 종료 코드가 `0`이면 요청한 자료를 사용할 수 있습니다. 오류나 누락이 있으면
 백테스트 전에 확인하세요.
 
-다음 명령도 같은 `./data` 폴더를 읽습니다. 다운로드는 기존 파일에 자료를
+다음 명령도 프로젝트의 같은 `data` 폴더를 읽습니다. 다운로드는 기존 파일에 자료를
 합칩니다. 다른 기간만 따로 시험하려면 새 폴더를 만들고 두 명령에 같은
 `--data` 경로를 지정하세요.
 

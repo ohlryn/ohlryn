@@ -36,14 +36,14 @@ candles. The command reads those settings and also fetches the funding rates
 the strategy’s backtest uses.
 
 ```bash
-ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01 --data ./data
+ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01
 ```
 
 The candles are saved to `data/binance/futures/BTC_USDT_USDT-1h-futures.feather`.
 Exit code `0` means the requested data is available. Check any errors or gaps
 before running the backtest.
 
-The next command will read the same `./data` directory. Downloads merge with
+The next command reads the same project `data` directory. Downloads merge with
 existing files. To test a different period in isolation, use a fresh directory
 and pass it as `--data` to both commands.
 

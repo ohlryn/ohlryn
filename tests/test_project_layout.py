@@ -12,6 +12,7 @@ from ohlryn.application.live.bot_document import assemble_bot_document, publish_
 from ohlryn.application.live.config import load_live_run_config
 from ohlryn.application.live.deploy import load_deploy_manifest
 from ohlryn.application.root import resolve_ohlryn_root
+from ohlryn.backtest import ArtifactReader
 from ohlryn.cli import main
 from ohlryn.config import load_backtest_spec_file
 from ohlryn.project import find_project
@@ -569,3 +570,48 @@ def test_doctor_names_a_runtime_dependency_this_environment_lacks(
     assert "runtime dependency numpy<1 is installed here as numpy" in out
     assert "numpy>=1" not in out
     assert "python_version" not in out
+
+
+def test_backtest_config_path_alone_matches_explicit_config_and_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "sample"
+    monkeypatch.delenv("OHLRYN_ROOT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert main(["init", str(project)]) == 0
+    monkeypatch.chdir(project)
+    config = "configs/crossover-spot.json"
+    common = ["--no-report", "--created-at", "2026-07-01T00:00:00Z", "--run-id", "run"]
+
+    assert main(["backtest", config, *common]) == 0
+    explicit_inputs = ["--config", config, "--data", "./data", "--output", "explicit"]
+    assert main(["backtest", *explicit_inputs, *common]) == 0
+
+    direct = ArtifactReader().read(project / "runs/run")
+    explicit = ArtifactReader().read(project / "explicit/run")
+    assert len(direct.trades) > 0
+    assert direct.trades == explicit.trades
+    assert list(direct.equity) == list(explicit.equity)
+    assert direct.costs == explicit.costs
+    direct_manifest, explicit_manifest = (
+        json.loads((project / root / "run/manifest.json").read_text())
+        for root in ("runs", "explicit")
+    )
+    assert direct_manifest == explicit_manifest
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ([], "one of the arguments CONFIG --config is required"),
+        (["configs/one.json", "--config", "configs/two.json"], "not allowed with argument CONFIG"),
+    ],
+)
+def test_backtest_refuses_missing_or_competing_config_paths(
+    arguments: list[str], message: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as refused:
+        main(["backtest", *arguments])
+
+    assert refused.value.code == 2
+    assert message in capsys.readouterr().err

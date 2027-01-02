@@ -156,13 +156,24 @@ def build_parser() -> argparse.ArgumentParser:
             "same run wherever it is checked out."
         ),
     )
-    backtest.add_argument(
+    backtest_config = backtest.add_mutually_exclusive_group(required=True)
+    backtest_config.add_argument(
+        "config_path",
+        type=Path,
+        nargs="?",
+        metavar="CONFIG",
+        help="Config to run, such as configs/my-strategy.jsonc.",
+    )
+    backtest_config.add_argument(
         "--config",
         type=Path,
         nargs="+",
         action="extend",
-        required=True,
-        help="Candle configs sharing one account; repeat or pass several paths.",
+        metavar="PATH",
+        help=(
+            "Use instead of CONFIG to run several candle configs in one shared "
+            "account; repeat or pass several paths. A single path also works."
+        ),
     )
     backtest.add_argument(
         "--strategy",
@@ -178,7 +189,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Execution backend: python (default) or an installed provider name.",
     )
     backtest.add_argument(
-        "--data", type=Path, help="Override the candle directory the config declares."
+        "--data",
+        type=Path,
+        help="Override the data directory. A project with ohlryn.toml uses its own by default.",
     )
     backtest.add_argument(
         "--workspace",
@@ -2164,7 +2177,7 @@ def run_backtest_command(args: argparse.Namespace) -> int:
     from ohlryn.project import ProjectSettingsError, find_project
 
     _route_diagnostics_to_stderr()
-    configs = args.config
+    configs = args.config or [args.config_path]
     config = configs[0]
     # One command for both kinds of backtest, because "backtest" is one idea to
     # whoever runs it. Which engine is an implementation detail, and it is read
