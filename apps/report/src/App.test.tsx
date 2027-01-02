@@ -163,10 +163,10 @@ const responses = {
         entry_date: '2026-08-02T00:00:00Z', exit_date: '2026-08-03T00:00:00Z',
         entry_price: 100, exit_price: 102.5, pnl: 25, pnl_pct: 2.5,
         stake_amount: 200, entry_equity: 1000,
-        r_multiple: 1.8, fees: 1.2, funding_fee: 0.3,
+        r_multiple: 1.8, total_cost: 1.5, commission: 1.2, funding_fee: 0.3,
         orders: [
           { order_id: 'open-1', timestamp: '2026-08-02T00:00:00Z', position_effect: 'OPEN', side: 'LONG', price: 100, avg_price: 100, amount: 2, stake_amount: 200, fees: 0.4, slippage: 0.1, realized_pnl: 0 },
-          { order_id: 'add-1', timestamp: '2026-08-02T01:00:00Z', position_effect: 'ADD', side: 'LONG', price: 101, avg_price: 101, amount: 1, stake_amount: 101, fees: 0.2, slippage: 0.05, realized_pnl: 0 },
+          { order_id: 'add-1', timestamp: '2026-08-02T01:00:00Z', position_effect: 'ADD', side: 'LONG', price: 100.95, avg_price: 101, amount: 1, stake_amount: 101, fees: 0.2, slippage: 0.05, realized_pnl: 0 },
           { order_id: 'reduce-1', timestamp: '2026-08-02T02:00:00Z', position_effect: 'REDUCE', side: 'LONG', price: 102, avg_price: 102, amount: 1, stake_amount: 102, fees: 0.2, slippage: 0.05, realized_pnl: 2 },
           { order_id: 'close-1', timestamp: '2026-08-03T00:00:00Z', position_effect: 'CLOSE', side: 'LONG', price: 102.5, avg_price: 102.5, amount: 2, stake_amount: 205, fees: 0.4, slippage: 0.1, realized_pnl: 23 },
         ],
@@ -963,7 +963,12 @@ it('shows complete order details from generate_chart markers and supports time f
   expect(document.querySelector('.modal-backdrop')).not.toBeInTheDocument()
   expect(screen.getByLabelText('Chart trade detail')).toHaveTextContent('ADD')
   expect(screen.getByLabelText('Chart trade detail')).toHaveTextContent('Position 10.10%')
-  expect(screen.getByLabelText('Chart trade detail')).toHaveTextContent('Fee 0.20')
+  expect(screen.getByLabelText('Chart trade detail')).toHaveTextContent('Commission 0.20')
+  expect(tradeDetail).toHaveTextContent('Total cost1.50Commission 1.20 · Funding 0.30')
+  expect(tradeDetail).toHaveTextContent('First entry fill 100.00')
+  expect(tradeDetail).toHaveTextContent('Average exit fill 102.50')
+  expect(tradeDetail).toHaveTextContent('Requested 100.95 · Filled 101.00')
+  expect(tradeDetail).toHaveTextContent('Slippage 0.05 (included in fill)')
   expect(screen.getByLabelText('Chart trade detail')).toHaveTextContent('2026-08-02 01:00 UTC')
   expect(screen.getByLabelText('Chart trade detail')).not.toHaveTextContent('+00:00')
 
@@ -996,6 +1001,25 @@ it('keeps same-time chart markers attached to their own trades', async () => {
   act(() => chartMocks.clickHandlers[0]({ hoveredObjectId: 'order-1-0' }))
 
   expect(await screen.findByRole('dialog', { name: 'Chart trade detail' })).toHaveTextContent('-0.70R')
+})
+
+it('separates unrecorded trade costs from recorded zeros and keeps small values visible', async () => {
+  const trade = {
+    ...responses.trades.data[0], entry_price: 0.123456, exit_price: 0.2,
+    total_cost: 0.0042, commission: null, funding_fee: 0,
+  }
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+    const name = new URL(String(input)).pathname.split('/').at(-1) as keyof typeof responses
+    const body = name === 'trades' ? { ...responses.trades, data: [trade] } : responses[name]
+    return Promise.resolve({ ok: true, json: () => Promise.resolve(body) })
+  }))
+  render(<App />)
+  await screen.findByText('bt_20260823T093000Z_deadbeef')
+  fireEvent.click(await screen.findByText('2026-08-02 00:00 UTC'))
+
+  const detail = screen.getByLabelText('Trade detail')
+  expect(detail).toHaveTextContent('Entry fill 0.123456 → Exit fill 0.200000')
+  expect(detail).toHaveTextContent('Total cost 0.0042 · Commission Not recorded · Funding 0')
 })
 
 it('closes the trade inspector when its chart leaves the active filter scope', async () => {

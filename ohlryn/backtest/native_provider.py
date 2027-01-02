@@ -1250,6 +1250,7 @@ def _trades(run_id: str, trades: list[dict]) -> list[dict]:
             "initial_stop_loss": trade["initial_stop_loss"],
             "gross_pnl": trade["pnl"],
             "net_pnl": trade["pnl"] - trade["commission"] - trade["funding_fee"],
+            "funding": trade["funding_fee"],
         }
         if trade["exit_date"] is not None:
             record["exit_time"] = _timestamp(trade["exit_date"])
@@ -1293,6 +1294,8 @@ def _order_records(
             "fill_price": order["price"],
             "quantity": order["amount"],
             "realized_pnl": order["realized_pnl"],
+            "commission": order["fees"],
+            "slippage": order["slippage"],
         }
         | quantity_rule(order, trades[index]["pair"])
         for position, (order, index) in enumerate(fills)

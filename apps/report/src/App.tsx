@@ -33,13 +33,13 @@ type Trade = {
   side?: string
   entry_date?: string
   exit_date?: string
-  entry_price?: number
-  exit_price?: number
+  entry_price?: number | null
+  exit_price?: number | null
   pnl?: number
   pnl_pct?: number
-  commission?: number
-  fees?: number
-  funding_fee?: number
+  total_cost?: number | null
+  commission?: number | null
+  funding_fee?: number | null
   r_multiple?: number
   stake_amount?: number
   entry_equity?: number
@@ -53,12 +53,12 @@ type TradeOrder = {
   timestamp?: string
   position_effect?: string
   side?: string
-  price?: number
-  avg_price?: number
-  amount?: number
+  price?: number | null
+  avg_price?: number | null
+  amount?: number | null
   stake_amount?: number
-  fees?: number
-  slippage?: number
+  fees?: number | null
+  slippage?: number | null
   realized_pnl?: number
   tag?: string | null
 }
@@ -170,6 +170,44 @@ function valueText(value: number | string | null | undefined, suffix = ''): stri
     ? value.toLocaleString()
     : value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
   return `${formatted}${suffix}`
+}
+
+const NOT_RECORDED = 'Not recorded'
+
+function amountText(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return NOT_RECORDED
+  if (value !== 0 && Math.abs(value) < 0.01) return value.toLocaleString(undefined, { maximumSignificantDigits: 3 })
+  return valueText(value)
+}
+
+function quantityText(value: number | null | undefined): string {
+  return value === null || value === undefined ? '—' : value.toLocaleString(undefined, { maximumFractionDigits: 8 })
+}
+
+function priceText(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return NOT_RECORDED
+  const digits = pricePrecision(Math.abs(value))
+  return value.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits })
+}
+
+function hasEffect(trade: Trade, ...effects: string[]): boolean {
+  return trade.orders?.some((order) => effects.includes(order.position_effect?.toUpperCase() ?? '')) ?? false
+}
+
+function entryFillLabel(trade: Trade): string {
+  return hasEffect(trade, 'ADD') ? 'First entry fill' : 'Entry fill'
+}
+
+function exitFillLabel(trade: Trade): string {
+  return hasEffect(trade, 'REDUCE') ? 'Average exit fill' : 'Exit fill'
+}
+
+function exitFillText(trade: Trade): string {
+  return trade.exit_date ? priceText(trade.exit_price) : 'Open'
+}
+
+function costSplitText(trade: Trade): string {
+  return `Commission ${amountText(trade.commission)} · Funding ${amountText(trade.funding_fee)}`
 }
 
 function semanticTone(key: string, value: unknown): string {
@@ -327,8 +365,8 @@ function TradesTable({ trades, timezone, onViewChart }: { trades: Trade[]; timez
       {selected && (
         <aside className="trade-detail" aria-label="Trade detail">
           <strong>{selected.pair} · {selected.strategy_id ?? '—'}</strong>
-          <span>Entry {valueText(selected.entry_price)} → Exit {valueText(selected.exit_price)}</span>
-          <span>Commission {valueText(selected.commission ?? selected.fees)} · Funding {valueText(selected.funding_fee)}</span>
+          <span>{entryFillLabel(selected)} {priceText(selected.entry_price)} → {exitFillLabel(selected)} {exitFillText(selected)}</span>
+          <span>Total cost {amountText(selected.total_cost)} · {costSplitText(selected)}</span>
           <button type="button" onClick={() => onViewChart(selected)}>View price chart</button><button type="button" onClick={() => setSelected(null)}>Close</button>
         </aside>
       )}
@@ -795,8 +833,8 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
     payload.trades.forEach((trade, tradeIndex) => {
       const side = trade.side?.toLowerCase() === 'short' ? 'short' : 'long'
       const orders = trade.orders?.length ? trade.orders : [
-        { order_id: 'entry', timestamp: trade.entry_date, position_effect: 'OPEN', side: trade.side, price: trade.entry_price, stake_amount: trade.stake_amount },
-        ...(trade.exit_date ? [{ order_id: 'exit', timestamp: trade.exit_date, position_effect: 'CLOSE', side: trade.side, price: trade.exit_price, realized_pnl: trade.pnl }] : []),
+        { order_id: 'entry', timestamp: trade.entry_date, position_effect: 'OPEN', side: trade.side, avg_price: trade.entry_price, stake_amount: trade.stake_amount },
+        ...(trade.exit_date ? [{ order_id: 'exit', timestamp: trade.exit_date, position_effect: 'CLOSE', side: trade.side, avg_price: trade.exit_price, realized_pnl: trade.pnl }] : []),
       ]
       orders.forEach((order, orderIndex) => {
         const time = timeValue(order.timestamp)
@@ -808,8 +846,8 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
         const ratio = trade.entry_equity && order.stake_amount !== undefined
           ? order.stake_amount / trade.entry_equity * 100
           : null
-        const price = order.avg_price ?? order.price
-        const priceLabel = price === undefined ? '' : ` $${price.toFixed(precision)}`
+        const price = order.avg_price
+        const priceLabel = price === undefined || price === null ? '' : ` $${price.toFixed(precision)}`
         const ratioLabel = ratio === null ? '' : ` (${ratio.toFixed(2)}%)`
         const label = `${side === 'long' ? 'L' : 'S'}${tradeIndex + 1}`
         const realizedPct = trade.entry_equity && order.realized_pnl !== undefined
@@ -1057,15 +1095,15 @@ function ChartTradeModal({ selection, onClose, timezone }: { selection: ChartTra
         <span>Side<strong>{selection.trade.side?.toUpperCase() ?? '—'}</strong></span>
         <span>R multiple<strong>{valueText(selection.trade.r_multiple, 'R')}</strong></span>
         <span>PnL<strong className={semanticTone('pnl', selection.trade.pnl)}>{valueText(selection.trade.pnl)} ({valueText(selection.trade.pnl_pct, '%')})</strong></span>
-        <span>Costs<strong>{valueText(selection.trade.commission ?? selection.trade.fees)} fee · {valueText(selection.trade.funding_fee)} funding</strong></span>
+        <span>Total cost<strong>{amountText(selection.trade.total_cost)}</strong>{costSplitText(selection.trade)}</span>
       </div>
-      <p className="trade-route">{compactTimestamp(selection.trade.entry_date, timezone)} @ {valueText(selection.trade.entry_price)} → {selection.trade.exit_date ? compactTimestamp(selection.trade.exit_date, timezone) : 'Open'} @ {valueText(selection.trade.exit_price)}</p>
+      <p className="trade-route">{entryFillLabel(selection.trade)} {priceText(selection.trade.entry_price)} ({compactTimestamp(selection.trade.entry_date, timezone)}) → {exitFillLabel(selection.trade)} {exitFillText(selection.trade)}{selection.trade.exit_date && ` (${compactTimestamp(selection.trade.exit_date, timezone)})`}</p>
       <div className="order-details">{selection.orders.map((order, index) => {
         const positionRatio = selection.trade.entry_equity && order.stake_amount !== undefined ? order.stake_amount / selection.trade.entry_equity * 100 : null
         return <div className="order-detail" key={order.order_id ?? index}>
           <strong>{order.position_effect ?? 'ORDER'} · {compactTimestamp(order.timestamp, timezone)}</strong>
-          <span>Price {valueText(order.price ?? order.avg_price)} · Amount {valueText(order.amount)} · Position {valueText(positionRatio, '%')}</span>
-          <span>Fee {valueText(order.fees)} · Slippage {valueText(order.slippage)} · Realized PnL {valueText(order.realized_pnl)}</span>
+          <span>Requested {priceText(order.price)} · Filled {priceText(order.avg_price)} · Amount {quantityText(order.amount)} · Position {valueText(positionRatio, '%')}</span>
+          <span>Commission {amountText(order.fees)} · Slippage {amountText(order.slippage)}{typeof order.slippage === 'number' && ' (included in fill)'} · Realized PnL {valueText(order.realized_pnl)}</span>
           {order.tag && <span>Tag {order.tag}</span>}
         </div>
       })}</div>
