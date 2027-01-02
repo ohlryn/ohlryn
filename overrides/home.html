@@ -16,8 +16,9 @@
     <div class="md-typeset home-commands">
       <pre><code>uv tool install --python 3.13 'ohlryn[live]'
 ohlryn init my-project &amp;&amp; cd my-project
-ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01 --data ./data
-ohlryn backtest --config configs/my-strategy.jsonc --data ./data --report</code></pre>
+ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01
+ohlryn backtest configs/my-strategy.jsonc --report</code></pre>
+      <p>{{ '0.1.0a3 이하에서는 마지막 명령을 이렇게 실행하세요.' if ko else 'With 0.1.0a3 or earlier, use this as the last command:' }} <code>ohlryn backtest --config configs/my-strategy.jsonc --report</code></p>
     </div>
     <figure class="home-preview">
       <a href="{{ 'assets/backtest-preview.png' | url }}">

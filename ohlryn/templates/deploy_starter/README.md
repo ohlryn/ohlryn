@@ -14,8 +14,8 @@ From this directory, download three months of public candles and run the strateg
 No exchange account or API key is required.
 
 ```sh
-ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01 --data ./data
-ohlryn backtest --config configs/my-strategy.jsonc --data ./data --report
+ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01
+ohlryn backtest configs/my-strategy.jsonc --report
 ```
 
 `--report` opens the results in your browser. If the browser doesn't open, visit

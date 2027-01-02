@@ -12,11 +12,14 @@ inspect its trades and results.
 ## Run and read the result
 
 ```bash
-ohlryn backtest --config configs/my-strategy.jsonc --data ./data --run-id first-backtest
+ohlryn backtest configs/my-strategy.jsonc --run-id first-backtest
 ohlryn report runs/first-backtest --open
 ```
 
-The backtest reads `./data` from the previous step and saves its records in
+With 0.1.0a3 or earlier, put `--config` before the path:
+`ohlryn backtest --config configs/my-strategy.jsonc --run-id first-backtest`.
+
+The backtest reads the project's `data` directory from the previous step and saves its records in
 `runs/first-backtest`. The terminal shows a summary. Open the browser report to
 see individual trades. Press Ctrl+C to close it. [Reading results](reading-results.md)
 explains the trade count, profit and loss, drawdown and costs.
@@ -24,6 +27,10 @@ explains the trade count, profit and loss, drawdown and costs.
 **Next** · [Edit the strategy and run it again](writing-a-strategy.md).
 
 ## Backtest options
+
+Pass one config path directly. To read data from another directory, add
+`--data PATH`. `--config` still works and accepts
+[several configs](#several-configs-and-a-local-browser-report).
 
 To run only part of an ensemble, pass its strategy IDs after `--strategy`:
 

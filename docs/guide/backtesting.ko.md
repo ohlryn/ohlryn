@@ -12,11 +12,14 @@ open_sections: 2
 ## 실행하고 결과 읽기
 
 ```bash
-ohlryn backtest --config configs/my-strategy.jsonc --data ./data --run-id first-backtest
+ohlryn backtest configs/my-strategy.jsonc --run-id first-backtest
 ohlryn report runs/first-backtest --open
 ```
 
-백테스트는 앞 단계에서 시세를 받은 `./data`를 읽고 `runs/first-backtest`에
+0.1.0a3 이하에서는 경로 앞에 `--config`를 붙이세요.
+`ohlryn backtest --config configs/my-strategy.jsonc --run-id first-backtest`
+
+백테스트는 앞 단계에서 시세를 받은 프로젝트의 `data` 폴더를 읽고 `runs/first-backtest`에
 결과를 저장합니다. 터미널에서 요약을, 브라우저 보고서에서 개별 거래를 볼 수
 있습니다. Ctrl+C로 보고서를 닫으세요. 거래 수, 손익, 최대 낙폭, 비용의 뜻은
 [결과 읽기](reading-results.md)에 있습니다.
@@ -24,6 +27,10 @@ ohlryn report runs/first-backtest --open
 **다음** · [전략을 고쳐 다시 실행하기](writing-a-strategy.md).
 
 ## 백테스트 옵션
+
+설정 파일 하나는 경로만 적습니다. 다른 폴더의 데이터를 읽으려면 `--data 경로`를
+붙이세요. 기존 `--config`도 쓸 수 있으며
+[설정 여러 개](#여러-설정과-로컬-브라우저-보고서)를 받습니다.
 
 앙상블 중 일부 전략만 실행하려면 `--strategy` 뒤에 전략 ID를 지정합니다.
 

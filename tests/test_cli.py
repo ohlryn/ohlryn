@@ -681,7 +681,7 @@ def test_backtest_report_is_boolean_and_old_named_metric_arguments_are_rejected(
             ["backtest", "--config", "a.json", "--report", "gross-attribution"]
         )
     assert raised.value.code == 2
-    assert "unrecognized arguments: gross-attribution" in capsys.readouterr().err
+    assert "argument CONFIG: not allowed with argument --config" in capsys.readouterr().err
 
 
 def test_a_run_can_publish_without_printing_a_metric_set(tmp_path: Path, capsys) -> None:

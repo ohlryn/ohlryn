@@ -65,10 +65,10 @@ cargo test
    준비합니다. 이번 변경 사항을 해당 버전 제목으로 옮기고 릴리스 날짜를 적습니다.
    Python 테스트 전체와 `cargo test`를 실행합니다.
 2. 릴리스 변경이 `main`에 들어가면 검토한 릴리스 커밋에 주석이 있는 태그를 달고
-   배포 파일을 빌드합니다. 아래는 세 번째 알파의 예시입니다. `version`에 출시할 버전을 적습니다.
+   배포 파일을 빌드합니다. 아래는 네 번째 알파의 예시입니다. `version`에 출시할 버전을 적습니다.
 
    ```bash
-   version=0.1.0a3
+   version=0.1.0a4
    git tag -a "v${version}" -m "Ohlryn ${version}"
    uv build
    ```

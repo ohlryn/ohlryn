@@ -18,9 +18,11 @@ With Git and [uv](https://docs.astral.sh/uv/getting-started/installation/) insta
 ```bash
 uv tool install --python 3.13 'ohlryn[live]'
 ohlryn init my-project && cd my-project
-ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01 --data ./data
-ohlryn backtest --config configs/my-strategy.jsonc --data ./data --report
+ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01
+ohlryn backtest configs/my-strategy.jsonc --report
 ```
+
+With Ohlryn 0.1.0a3 or earlier, run `ohlryn backtest --config configs/my-strategy.jsonc --report` instead.
 
 Pre-alpha. Supports Python 3.12 and 3.13. Your first run uses public prices and needs no exchange account or API key.
 

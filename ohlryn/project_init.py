@@ -488,7 +488,7 @@ def init_project(destination: Path) -> int:
         "Next:\n"
         f"  cd {shlex.quote(directory)}\n"
         "  ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01\n"
-        "  ohlryn backtest --config configs/my-strategy.jsonc --report\n"
+        "  ohlryn backtest configs/my-strategy.jsonc --report\n"
         "Then edit strategies/my_strategy.py"
     )
     if provider is None:

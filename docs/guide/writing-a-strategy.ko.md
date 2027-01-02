@@ -13,10 +13,10 @@ purpose: "진입과 청산 조건을 작성하고 설정에서 사용할 클래�
 저장하고 다시 실행하세요.
 
 ```bash
-ohlryn backtest --config configs/my-strategy.jsonc --data ./data --run-id revised-strategy
+ohlryn backtest configs/my-strategy.jsonc --run-id revised-strategy
 ```
 
-새 결과는 `runs/revised-strategy`에 저장됩니다. `configs/my-strategy.jsonc`의
+0.1.0a3 이하에서는 경로 앞에 `--config`를 붙이세요. 새 결과는 `runs/revised-strategy`에 저장됩니다. `configs/my-strategy.jsonc`의
 종목이나 봉 길이를 바꿨다면 백테스트 전에 [그 설정으로 시세를 다시 받으세요](market-data.md).
 
 **다음** · [수정한 전략으로 모의 거래하기](paper-trading.md).

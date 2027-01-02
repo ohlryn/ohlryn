@@ -6,6 +6,21 @@ This file records user-facing changes to Ohlryn. It follows
 
 ## [Unreleased]
 
+## [0.1.0a4] - 2027-01-02
+
+### Added
+
+- `ohlryn backtest` accepts one config path directly, as in
+  `ohlryn backtest configs/my-strategy.jsonc --report`. `--config` still works,
+  including repeated and multiple paths, and `--data` still overrides the data
+  directory. Passing both a direct path and `--config` is an error.
+
+### Changed
+
+- The `ohlryn init` instructions, starter README and first-run guides use the
+  direct path and omit `--data`, because a new project already reads and writes
+  its own `data` directory.
+
 ## [0.1.0a3] - 2027-01-01
 
 ### Added
@@ -157,7 +172,8 @@ This file records user-facing changes to Ohlryn. It follows
 - Two first candidate builds started at once against a new store no longer fail
   with `refuse unmanaged runtime root`; one waits for the other.
 
-[Unreleased]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a3...HEAD
+[Unreleased]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a4...HEAD
+[0.1.0a4]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a3...v0.1.0a4
 [0.1.0a3]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a2...v0.1.0a3
 [0.1.0a2]: https://github.com/ohlryn/ohlryn/compare/v0.1.0a1...v0.1.0a2
 [0.1.0a1]: https://github.com/ohlryn/ohlryn/releases/tag/v0.1.0a1

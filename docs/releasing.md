@@ -74,10 +74,10 @@ Cut releases manually as needed.
    test suite and `cargo test`.
 2. Once the release changes are on `main`, use the reviewed release commit
    to create an annotated tag and build the distributions. The following
-   example uses the third alpha. Set `version` to the release you are cutting.
+   example uses the fourth alpha. Set `version` to the release you are cutting.
 
    ```bash
-   version=0.1.0a3
+   version=0.1.0a4
    git tag -a "v${version}" -m "Ohlryn ${version}"
    uv build
    ```

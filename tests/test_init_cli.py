@@ -38,7 +38,7 @@ def test_init_creates_committed_demo_project(
         "Next:\n"
         "  cd sample\n"
         "  ohlryn download --config configs/my-strategy.jsonc --start 2024-01-01 --end 2024-04-01\n"
-        "  ohlryn backtest --config configs/my-strategy.jsonc --report\n"
+        "  ohlryn backtest configs/my-strategy.jsonc --report\n"
         "Then edit strategies/my_strategy.py\n"
     )
     assert (project / "strategies/crossover.py").is_file()
