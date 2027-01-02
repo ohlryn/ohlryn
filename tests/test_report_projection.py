@@ -42,6 +42,82 @@ def test_summary_annual_r_and_trade_details_retain_canonical_basis(report):
         assert t["gross_return_pct"] == pytest.approx(t["gross_pnl"] / t["entry_equity"] * 100)
 
 
+def test_engine_run_reconciles_recorded_trade_and_order_costs(report):
+    trades = report.query("trades", {})["data"]
+    assert any(t["funding_fee"] for t in trades)
+    assert any(t["funding_fee"] == 0 for t in trades)
+    for t in trades:
+        assert t["commission"] == pytest.approx(sum(o["fees"] for o in t["orders"]))
+        assert t["total_cost"] == pytest.approx(t["commission"] + t["funding_fee"])
+        assert all(o["slippage"] > 0 for o in t["orders"])
+
+
+def _simultaneous_trades(tmp_path, *, recorded_costs):
+    from test_run_artifact import _equity, _manifest
+
+    from ohlryn.backtest import ArtifactDataset, LocalRunArtifactStore, RunArtifact
+
+    opened, closed = "2026-07-18T00:00:00.000000Z", "2026-07-18T01:00:00.000000Z"
+    costs = {"first": (1.0, 0.25, 0.0), "second": (4.0, 0.5, -3.0)}
+    trades, orders = [], []
+    for name, (commission, slippage, funding) in costs.items():
+        trades.append(
+            {
+                "trade_id": name,
+                "strategy_id": "alpha",
+                "instrument_id": "BTC-USDT",
+                "side": "long",
+                "entry_time": opened,
+                "exit_time": closed,
+                "gross_pnl": 20.0,
+                "net_pnl": 20.0 - 2 * commission - funding,
+            }
+            | ({"funding": funding} if recorded_costs else {})
+        )
+        for effect, moment in (("open", opened), ("close", closed)):
+            orders.append(
+                {
+                    "trade_id": name,
+                    "timestamp": moment,
+                    "effect": effect,
+                    "requested_price": 100.0,
+                    "fill_price": 100.5,
+                    "quantity": 1.0,
+                    "realized_pnl": 0.0,
+                }
+                | ({"commission": commission, "slippage": slippage} if recorded_costs else {})
+            )
+    orders.sort(key=lambda order: order["timestamp"])
+    artifact = RunArtifact(
+        _manifest(),
+        trades=ArtifactDataset.present(trades),
+        orders=ArtifactDataset.present(
+            [{"event_id": f"order-{index}", **order} for index, order in enumerate(orders)]
+        ),
+        equity=_equity(10000, 10040),
+    )
+    projection = ReportProjection(LocalRunArtifactStore(tmp_path).write(artifact))
+    return {t["trade_id"]: t for t in projection.query("trades", {})["data"]}
+
+
+def test_simultaneous_trades_keep_their_own_costs(tmp_path):
+    trades = _simultaneous_trades(tmp_path, recorded_costs=True)
+    assert {
+        name: (t["total_cost"], t["commission"], t["funding_fee"]) for name, t in trades.items()
+    } == {"first": (2.0, 2.0, 0.0), "second": (5.0, 8.0, -3.0)}
+    assert [o["slippage"] for o in trades["first"]["orders"]] == [0.25, 0.25]
+    assert [o["fees"] for o in trades["second"]["orders"]] == [4.0, 4.0]
+
+
+def test_run_without_trade_cost_fields_keeps_only_the_provable_total(tmp_path):
+    trades = _simultaneous_trades(tmp_path, recorded_costs=False)
+    assert {name: t["total_cost"] for name, t in trades.items()} == {"first": 2.0, "second": 5.0}
+    for t in trades.values():
+        assert t["commission"] is None
+        assert t["funding_fee"] is None
+        assert all(o["fees"] is None and o["slippage"] is None for o in t["orders"])
+
+
 def test_yearly_risk_rows_use_calendar_equity_and_closed_trade_counts(report):
     rows = report.query("yearly-detail", {})
     canonical = REPORT_DEFINITIONS.build("annual-drawdown-profile", report.model).metrics

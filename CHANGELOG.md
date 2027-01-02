@@ -6,6 +6,14 @@ This file records user-facing changes to Ohlryn. It follows
 
 ## [Unreleased]
 
+### Changed
+
+- New backtests record commission and slippage on each fill and funding on each
+  trade. Trade results and PnL calculations are unchanged.
+- The browser report shows requested and filled prices separately and breaks
+  down each trade's costs. Runs recorded before this change show the total cost
+  and mark the missing parts "Not recorded". Rerun the backtest to fill them in.
+
 ## [0.1.0a4] - 2027-01-02
 
 ### Added

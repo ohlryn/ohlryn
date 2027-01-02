@@ -137,11 +137,11 @@ _CASES: dict[str, dict[str, object]] = {
 # only strategy_fingerprints and artifact_content_fingerprint in manifest.json move.
 # Synthetic fixture rename: all dataset bytes match; the source fingerprints move.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "contract_multiplier": "8f598483badebe46bc7f226e9e5a2eea106ef0aca11d50a2fa62f4413f8294e7",
-    "levered_liquidation": "240fd7845dcf8fa11dd4837b90762d31f669d1812297440372c5a3b394c4dbfb",
-    "scale_in": "c251e8165846b12c19bcc52478b07e6dfb58afcf1013ea21257314bf4dadc269",
-    "short_round_trip": "4d930e46658d1b5023d41b668bf0d883b3f042c4d472e1551611511918c2b200",
-    "signal_entry_and_exit": "e4fc87dbf79e949afb62735d65e177bcdfbf05c04b889f54264d4ffe00421cde",
+    "contract_multiplier": "032b19c127d46cd0bef22802df3a8ff2d595f817bf636c93532639800548101e",
+    "levered_liquidation": "e8c7a815f1aa1ca11f3b6f5c2544a7abf3e90764499382242214bc14c5254b0e",
+    "scale_in": "495ea9a8567e77a2dc4b279018dafa162fc29d859cec5f496c3790788959df21",
+    "short_round_trip": "7fe542c3f32b15c60c93e48f92b714601b8df7c7ecf198b77dba027829b4e8d0",
+    "signal_entry_and_exit": "50533273acd783ec102c09cf8cbc25373b9c0a1e512e19a0cc7e2fd0d5277a30",
 }
 
 

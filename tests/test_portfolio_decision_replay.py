@@ -551,6 +551,8 @@ def native_rules(trades, instruments):
                     "price": order.avg_price,
                     "amount": order.amount,
                     "realized_pnl": order.realized_pnl,
+                    "fees": order.fees,
+                    "slippage": order.slippage,
                 }
                 for order in trade.orders
             ],

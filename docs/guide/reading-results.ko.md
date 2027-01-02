@@ -74,6 +74,7 @@ runs/walkthrough/data/liquidations.parquet
   "entry_time": "2026-02-10T00:00:00.000000Z",
   "exit_reason": "signal",
   "exit_time": "2026-03-04T00:00:00.000000Z",
+  "funding": 0.0,
   "gross_pnl": -7.110439398897446,
   "initial_entry_price": 116.113218,
   "initial_quantity": 34.4491356703248,
@@ -101,12 +102,14 @@ runs/walkthrough/data/liquidations.parquet
 
 ```json
 {
+  "commission": 2.3999999999999995,
   "effect": "open",
   "event_id": "walkthrough:order:00000000",
   "fill_price": 116.113218,
   "quantity": 34.4491356703248,
   "realized_pnl": 0.0,
   "requested_price": 116.09,
+  "slippage": 0.7999999999999986,
   "timestamp": "2026-02-10T00:00:00.000000Z",
   "trade_id": "walkthrough:trade:00000000"
 }

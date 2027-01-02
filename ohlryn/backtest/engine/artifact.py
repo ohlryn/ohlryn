@@ -946,6 +946,7 @@ def _trade_records(
             # subtracted for the net.
             "gross_pnl": _number(trade.pnl),
             "net_pnl": _number(trade.pnl - trade.fees - trade.funding_fee),
+            "funding": _number(trade.funding_fee),
         }
         if fx:
             assert engine is not None
@@ -976,6 +977,7 @@ def _trade_records(
                 {
                     "gross_pnl": _number(gross),
                     "net_pnl": _number(net),
+                    "funding": _number(funding.get(position_id, 0)),
                     "realized_net_pnl": _number(realized_net),
                     "unrealized_net_pnl": _number(
                         open_unrealized.get(position_id, 0) - remaining_entry_fee
@@ -1069,6 +1071,8 @@ def _order_records(
             "realized_pnl": _number(
                 account_fills[id(order)].realized_pnl if fx else order.realized_pnl
             ),
+            "commission": _number(account_fills[id(order)].commission if fx else order.fees),
+            "slippage": _number(account_fills[id(order)].slippage if fx else order.slippage),
             **(
                 {
                     "native_realized_pnl": _number(order.realized_pnl),

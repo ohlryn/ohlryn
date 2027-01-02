@@ -143,6 +143,7 @@ class ReportProjection:
             if quantity
             else None
         )
+        commissions = [order.commission for order in orders]
         return {
             "trade_id": trade.trade_id,
             "pair": trade.instrument_id,
@@ -154,6 +155,11 @@ class ReportProjection:
             "exit_price": exit_price if trade.closed_at is not None else None,
             "pnl": trade.net_pnl,
             "gross_pnl": trade.gross_pnl,
+            "total_cost": trade.gross_pnl - trade.net_pnl
+            if trade.gross_pnl is not None and trade.net_pnl is not None
+            else None,
+            "commission": sum(commissions) if commissions and None not in commissions else None,
+            "funding_fee": trade.funding,
             "entry_equity": entry_equity,
             "pnl_pct": trade.net_pnl / entry_equity * 100
             if trade.net_pnl is not None and entry_equity
@@ -176,6 +182,8 @@ class ReportProjection:
                     "avg_price": order.fill_price,
                     "amount": order.quantity,
                     "realized_pnl": order.realized_pnl,
+                    "fees": order.commission,
+                    "slippage": order.slippage,
                 }
                 for order in orders
             ],

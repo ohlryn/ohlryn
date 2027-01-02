@@ -360,6 +360,7 @@ class TradeResult:
     initial_entry_price: int | float | None = None
     initial_stop_loss: int | float | None = None
     entry_execution_price: int | float | None = None
+    funding: int | float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,6 +387,8 @@ class OrderRecord:
     fill_price: int | float | None
     quantity: int | float | None
     realized_pnl: int | float | None
+    commission: int | float | None = None
+    slippage: int | float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1062,6 +1065,7 @@ def _read_v1_trades(
                     record.get("entry_execution_price"),
                     "trade entry_execution_price",
                 ),
+                funding=_optional_number(record.get("funding"), "trade funding"),
             )
         )
     return tuple(trades)
@@ -1092,6 +1096,11 @@ def _read_v1_orders(payload: list[Any]) -> tuple[OrderRecord, ...]:
                     record.get("realized_pnl"),
                     "order realized_pnl",
                 ),
+                commission=_optional_number(
+                    record.get("commission", record.get("account_commission")),
+                    "order commission",
+                ),
+                slippage=_optional_number(record.get("slippage"), "order slippage"),
             )
         )
     return tuple(orders)

@@ -209,10 +209,17 @@ reader가 모르는 데이터셋 이름은 거부됩니다. equity 레코드 키
 | `fill_price` | what it got |
 | `quantity` | how much filled |
 | `realized_pnl` | what this fill banked |
+| `commission` | 선택: 이 체결이 낸 수수료(계좌 통화) |
+| `slippage` | 선택: `fill_price`에 이미 들어 있는 슬리피지 금액(계좌 통화). 다시 차감하지 않습니다 |
 | `quantity_rule` | only on a portfolio order whose instrument has a `rule_history`: the lot rule it was sized by (see the portfolio rebalance guide) |
 
 `requested_price`와 `fill_price`를 **둘 다** 유지합니다. 둘의 차이가 그 체결에서
 런이 물린 슬리피지이고, 어느 하나만 두면 그것을 잃습니다.
+
+거래 레코드는 그 포지션에 정산된 펀딩인 `funding`도 지닐 수 있습니다. 양수는 낸
+금액, 음수는 받은 금액입니다. 이 필드들이 생기기 전의 실행에는 값이 없습니다. 그때
+브라우저 리포트는 거래의 총비용(`gross_pnl - net_pnl`)만 보여 주고, 비용 레코드를
+시간으로 거래에 배정하는 대신 빠진 항목을 "Not recorded"로 표시합니다.
 
 `realized_pnl`은 포지션이 **그 순간에** 지니고 있던 평균가로 값매겨집니다. 한
 거래의 체결들에 대해 합하면 정확히 그 거래의 `gross_pnl`이 되므로, 리포트는

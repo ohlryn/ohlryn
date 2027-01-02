@@ -222,10 +222,18 @@ unwinds in pieces has its whole behavior inside a trade.
 | `fill_price` | what it got |
 | `quantity` | how much filled |
 | `realized_pnl` | what this fill banked |
+| `commission` | optional: the commission this fill paid, in the account currency |
+| `slippage` | optional: the slippage amount already inside `fill_price`, in the account currency; never deduct it again |
 | `quantity_rule` | only on a portfolio order whose instrument has a `rule_history`: the lot rule it was sized by (see the portfolio rebalance guide) |
 
 `requested_price` and `fill_price` are both kept: they differ by whatever the
 run charged in slippage on that fill, and either alone loses it.
+
+A trade record may also carry `funding`, the funding settled against that
+position: positive is paid, negative is received. Runs written before these
+fields existed omit them. The browser report then shows only the trade's total
+cost (`gross_pnl - net_pnl`) and marks the missing parts "Not recorded" instead
+of assigning cost records to trades by time.
 
 `realized_pnl` is priced against the average the position held **at that
 moment**. Summed over a trade's fills it is exactly that trade's `gross_pnl`, so
